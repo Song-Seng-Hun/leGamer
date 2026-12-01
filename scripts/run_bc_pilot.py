@@ -46,39 +46,18 @@ def evaluate(policy,dataset,torch):
 
 
 def closed_loop(policy,torch):
-    results=[]; assembler=ObservationAssembler(); timings=[]
+    from legamer.runtime.synthetic_rollout import rollout
+    results=[];timings=[]
+    def predict(sample):
+        torch.cuda.synchronize()
+        with torch.no_grad(),torch.amp.autocast('cuda',dtype=torch.float16): step=policy.predict(sample)
+        torch.cuda.synchronize();return step
     for task in ('click','toggle','drag'):
         for seed in (100,101):
-            env=SyntheticUIEnv(); env.reset(seed,'eval',task)
-            ex=VirtualExecutor(lease_until_ms=10_000)
-            frames=[]; pictures={}; history=0; false=0; rejected=0; success=False
-            now=0
-            for turn in range(8):
-                obs=env.observe(); fid=f'{task}-{seed}-{turn}'
-                # Same assembler; live uint8 pixels retain the expected archive-compression domain difference.
-                record=FrameRecord(fid,'live','screen',turn,now,now,obs.target_version)
-                frames.append(record); pictures[fid]=obs.image
-                state=replace(ex.snapshot(cursor_uv=obs.cursor_uv),supported=(True,)+(False,)*62,last_executed=(0.,0.,0.))
-                sample=assembler.assemble('live',now,frames,pictures.__getitem__,goal_text=obs.goal_text,state=state)
-                torch.cuda.synchronize(); start=time.perf_counter()
-                with torch.no_grad(),torch.amp.autocast('cuda',dtype=torch.float16): step=policy.predict(sample)
-                torch.cuda.synchronize(); timings.append((time.perf_counter()-start)*1000)
-                # Explicit component boundary; never return H-nets objects to the core.
-                converted=ActionStep(str(turn),0,step.dx,step.dy,tuple(step.commands),step.wheel_y,step.text,step.kind)
-                ex.obs_id=obs.obs_id
-                chunk=ActionChunk(f'live-{turn}',(converted,),1,obs_id=obs.obs_id,start_ms=ex.now_ms,
-                                  available_at_ms=ex.now_ms,lease_until_ms=10_000)
-                try:
-                    ex.submit(chunk); ex.advance(ex.now_ms+50)
-                except ValueError:
-                    rejected+=1; ex.advance(ex.now_ms+50)
-                events=tuple(ex.history[history:]); history=len(ex.history)
-                effect=env.apply_events(events); false+=effect.false_click; now=ex.now_ms*1_000_000
-                if effect.task_done: success=True; break
-            ex.hard_cancel()
-            cleanup=tuple(ex.history[history:])
-            if cleanup: env.apply_events(cleanup)
-            results.append(dict(task=task,seed=seed,success=success,false_clicks=false,stuck_holds=sum(ex.held),chunks=turn+1,rejected=rejected))
+            env=SyntheticUIEnv();env.reset(seed,'eval',task)
+            result=rollout(env,predict,max_chunks=8,episode_id=f'{task}-{seed}')
+            timings.extend(result.pop('latencies_ms'));result.pop('trace')
+            result.update(task=task,seed=seed);results.append(result)
     return dict(episodes=results,success_by_task={t:sum(r['success'] for r in results if r['task']==t)/2 for t in ('click','toggle','drag')},
         macro_success=sum(r['success'] for r in results)/6,false_clicks=sum(r['false_clicks'] for r in results),
         stuck_holds=sum(r['stuck_holds'] for r in results),inference_ms_mean=float(np.mean(timings)),inference_ms_p95=float(np.quantile(timings,.95)))

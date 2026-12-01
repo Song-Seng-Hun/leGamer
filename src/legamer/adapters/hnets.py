@@ -40,13 +40,13 @@ class HNetBCPolicy(nn.Module):
                                       platon_fusion=self.fusion,max_center_tokens=256)
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None):
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon).to(device)  # No half conversion: lattice weights must stay FP32.
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg).to(device)  # No half conversion: lattice weights must stay FP32.
         model.source_step=checkpoint['step']
         return model
 

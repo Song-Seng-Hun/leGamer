@@ -254,21 +254,27 @@ class OracleRelativePolicy:
         self._overshot=False
         ex=VirtualExecutor(lease_until_ms=100_000)
         history=0; false_clicks=0; success=False
+        def apply_history():
+            nonlocal history,false_clicks,success
+            from itertools import groupby
+            events=tuple(ex.history[history:]); history=len(ex.history)
+            # Observe each executed timestamp, not only the end of a trajectory.
+            # Otherwise intermediate tick labels see stale pre-movement cursors.
+            for _,group in groupby(events,key=lambda e:e.time_ms):
+                batch=tuple(group)
+                effect=on_events(batch) if on_events is not None else env.apply_events(batch)
+                false_clicks+=effect.false_click
+                success=success or effect.task_done
         try:
             for i in range(max_chunks):
                 obs=env.observe(); ex.obs_id=obs.obs_id
                 state=ex.snapshot(cursor_uv=obs.cursor_uv)
                 chunk=self.chunk(obs,env.oracle_info(),state,chunk_id=f'oracle-{i}',now_ms=ex.now_ms)
-                ex.submit(chunk); ex.advance(chunk.start_ms+chunk.steps[-1].offset_ms+50)
-                events=tuple(ex.history[history:]); history=len(ex.history)
-                effect=on_events(events) if on_events is not None else env.apply_events(events)
-                false_clicks+=effect.false_click
-                if effect.task_done: success=True; break
+                ex.submit(chunk)
+                for step in chunk.steps[:chunk.commit_prefix]:
+                    ex.advance(chunk.start_ms+step.offset_ms); apply_history()
+                ex.advance(chunk.start_ms+chunk.steps[-1].offset_ms+50); apply_history()
+                if success: break
         finally:
-            ex.hard_cancel()
-            cleanup=tuple(ex.history[history:])
-            if cleanup:
-                if on_events is not None: on_events(cleanup)
-                else: env.apply_events(cleanup)
+            ex.hard_cancel(); apply_history()
         return dict(success=success,false_clicks=false_clicks,stuck_holds=sum(ex.held),chunks_used=i+1)
-

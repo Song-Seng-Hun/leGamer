@@ -99,3 +99,33 @@ print('OPTIONAL_ADAPTER_CPU_GRADIENT_PASS')
 '''
     r=subprocess.run([sys.executable,'-I','-B','-c',program,root],capture_output=True,text=True,timeout=30)
     assert r.returncode==0,r.stderr
+
+
+def test_recorded_microsteps_have_correct_cursor_labels(tmp_path):
+    """Old chunk-end capture gives stale cursor to intermediate action targets."""
+    from legamer.core.codec import Event
+    e=SyntheticUIEnv();e.reset(3,'train','drag')
+    with EpisodeRecorder(tmp_path,e) as writer:
+        OracleRelativePolicy(overshoot_recovery=True).run(e,on_events=writer.record_events)
+        writer.finalize()
+    dataset=LeGamerWindowDataset(tmp_path,split='train')
+    for i in range(len(dataset)):
+        sample=dataset[i]; ep=dataset.episodes[sample['episode_id']]['replay']
+        actual=SyntheticUIEnv();actual.reset(ep.meta.seed,ep.meta.split,ep.meta.task_type)
+        actual.apply_events([Event(r.occurred_ns//1000000,r.kind,r.channel,r.value,r.step_id) for r in ep.raw if r.occurred_ns<sample['decision_ns']])
+        assert np.allclose(np.array(sample['state'].cursor_uv)*255,actual.cursor,atol=1e-6)
+
+
+def test_rollout_has_no_oracle_input_and_cleans_callback_failure():
+    from legamer.runtime.synthetic_rollout import rollout
+    from legamer.core.codec import ActionStep
+    e=SyntheticUIEnv();e.reset(0)
+    calls=[]
+    def predict(sample):
+        assert not {'oracle','target_bbox','target_center'} & set(sample)
+        calls.append(1)
+        if len(calls)==2:raise RuntimeError('model failure')
+        commands=[0]*63;commands[0]=1
+        return ActionStep('hold',0,commands=tuple(commands))
+    with pytest.raises(RuntimeError,match='model failure'):rollout(e,predict)
+    assert not e._left_down
