@@ -1,0 +1,122 @@
+"""Ordered media observations and explicit evaluator-only deterministic replay."""
+import hashlib
+import json
+from pathlib import Path
+import re
+from dataclasses import fields
+import numpy as np
+import pyarrow.parquet as pq
+from ..core.codec import Event
+from ..core.schema import EpisodeMeta, FrameRecord, RawInputEvent
+from ..core.profiles import StreamSettings
+from ..envs.synthetic_ui import SyntheticUIEnv, UIObservation
+from .recorder import digest,state_snapshot
+from .video import ffmpeg_path,decode_frames,video_settings,verify_quality
+
+
+def list_episodes(root):
+    result=[]
+    for p in sorted((Path(root)/'meta'/'episodes').glob('*.parquet')):
+        rows=pq.read_table(p).to_pylist()
+        if len(rows)!=1 or rows[0].get('episode_id')!=p.stem or rows[0].get('finalized') is not True:
+            raise ValueError('invalid episode commit marker')
+        result.append(p.stem)
+    return result
+
+
+class ReplayEnv:
+    """Read committed assets only. observations() never returns oracle labels.
+
+    validate() reconstructs the synthetic dynamics and compares saved effects;
+    it is an evaluator, not a counterfactual environment for altered actions.
+    """
+    def __init__(self,root,episode_id,*,ffmpeg=None):
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',episode_id): raise ValueError('unsafe episode ID')
+        self.root=Path(root).resolve(); self.episode_id=episode_id
+        marker=self.root/'meta'/'episodes'/f'{episode_id}.parquet'
+        if not marker.exists(): raise ValueError('episode is not committed')
+        rows=pq.read_table(marker).to_pylist()
+        if len(rows)!=1 or rows[0]['episode_id']!=episode_id or not rows[0]['finalized']: raise ValueError('invalid commit marker')
+        self.marker=rows[0]
+        if 'video_json' not in self.marker: raise ValueError('unsupported pre-profile Step1 format')
+        self.video=json.loads(self.marker['video_json'])
+        if self.video!=video_settings(self.video['video_profile'],self.video['crf']):
+            raise ValueError('invalid video metadata')
+        meta=json.loads(self.marker['meta_json'])
+        meta['optional_streams']={k:StreamSettings(**v) for k,v in meta['optional_streams'].items()}
+        self.meta=EpisodeMeta(**meta)
+        if self.meta.episode_id!=episode_id: raise ValueError('episode metadata FK')
+        expected=[f'{folder}/{episode_id}.{ext}' for folder,ext in (
+            ('videos/screen','mp4'),('frames/screen','parquet'),('signals','parquet'),
+            ('annotations/outcomes','parquet'),('raw/events','jsonl'))]
+        assets=json.loads(self.marker['assets_json'])
+        if set(assets)!=set(expected): raise ValueError('invalid asset manifest paths')
+        for relative,checksum in assets.items():
+            p=(self.root/relative).resolve()
+            if not p.is_relative_to(self.root) or not p.is_file() or digest(p)!=checksum:
+                raise ValueError('asset checksum/path mismatch')
+        self.frames=pq.read_table(self.root/'frames'/'screen'/f'{episode_id}.parquet').to_pylist()
+        self.outcomes=pq.read_table(self.root/'annotations'/'outcomes'/f'{episode_id}.parquet').to_pylist()
+        raw_path=self.root/'raw'/'events'/f'{episode_id}.jsonl'
+        self.raw=[RawInputEvent(**json.loads(line)) for line in raw_path.read_text(encoding='utf-8').splitlines()]
+        self.ffmpeg=ffmpeg_path(ffmpeg)
+        if len(self.frames)!=self.marker['frame_count'] or len(self.raw)!=self.marker['event_count'] or len(self.outcomes)!=len(self.frames):
+            raise ValueError('episode count mismatch')
+        if not self.frames: raise ValueError('empty episode')
+        ids=set(); previous=-1; stop=0
+        names={f.name for f in fields(FrameRecord)}
+        for i,(row,outcome) in enumerate(zip(self.frames,self.outcomes)):
+            f=FrameRecord(**{k:row[k] for k in names})
+            if f.episode_id!=episode_id or f.frame_id in ids or f.frame_seq!=i or row['video_index']!=i or f.available_ns<previous:
+                raise ValueError('frame PK/order mismatch')
+            if row['event_begin']!=stop or not stop<=row['event_stop']<=len(self.raw) or outcome['frame_id']!=f.frame_id:
+                raise ValueError('frame/event/outcome FK mismatch')
+            ids.add(f.frame_id); previous=f.available_ns; stop=row['event_stop']
+        if stop!=len(self.raw): raise ValueError('unreferenced raw events')
+        for row in self.frames:
+            batch=self.raw[row['event_begin']:row['event_stop']]
+            if batch and batch[-1].available_ns>=row['available_ns']:
+                raise ValueError('post-effect frame available before its event batch')
+        ids=set(); previous=-1
+        for i,r in enumerate(self.raw):
+            if r.episode_id!=episode_id or r.sequence!=i or r.event_id in ids or r.available_ns<previous:
+                raise ValueError('raw PK/order mismatch')
+            if r.occurred_ns%1_000_000: raise ValueError('synthetic replay expects exact codec milliseconds')
+            ids.add(r.event_id); previous=r.available_ns
+
+    def observations(self):
+        count=0
+        for image in decode_frames(self.root/'videos'/'screen'/f'{self.episode_id}.mp4',ffmpeg=self.ffmpeg):
+            if count>=len(self.frames): raise ValueError('extra video frames')
+            r=self.frames[count]
+            if hashlib.sha256(image.transpose(1,2,0).tobytes()).hexdigest()!=r['decoded_image_sha256']:
+                raise ValueError('decoded frame checksum mismatch')
+            yield UIObservation(image,r['goal_text'],f"{r['target_version']}:f{r['env_frame_seq']}",r['env_frame_seq'],r['target_version'],
+                                True,True,(r['cursor_u'],r['cursor_v']))
+            count+=1
+        if count!=len(self.frames): raise ValueError('missing video frames')
+
+    def validate(self):
+        env=SyntheticUIEnv(); env.reset(self.meta.seed,self.meta.split,self.meta.task_type)
+        min_psnr=float('inf'); sum_mae=0.; exact=True
+        for i,obs in enumerate(self.observations()):
+            r=self.frames[i]
+            raw=self.raw[r['event_begin']:r['event_stop']]
+            events=[Event(e.occurred_ns//1_000_000,e.kind,e.channel,e.value,e.step_id) for e in raw]
+            effect=env.apply_events(events)
+            expected=self.outcomes[i]
+            for key,value in vars(effect).items():
+                if value!=expected[key]: raise ValueError('replay effect mismatch: '+key)
+            if json.loads(json.dumps(state_snapshot(env),sort_keys=True))!=json.loads(expected['state_json']):
+                raise ValueError('replay state mismatch')
+            original=env.observe()
+            if hashlib.sha256(original.image.transpose(1,2,0).tobytes()).hexdigest()!=r['raw_image_sha256']:
+                raise ValueError('raw reference checksum mismatch')
+            metrics=verify_quality(original.image,obs.image,self.video['video_profile'])
+            min_psnr=min(min_psnr,metrics['psnr_db']); sum_mae+=metrics['mae']
+            exact &= np.array_equal(original.image,obs.image)
+            if any(getattr(original,k)!=getattr(obs,k) for k in ('goal_text','obs_id','frame_seq','target_version','cursor_uv','profile','width','height','cursor_visible','cursor_position_valid')):
+                raise ValueError('replay observation mismatch')
+        return dict(effects_equal=True,state_equal=True,frames_valid=True,frames_equal=bool(exact),
+                    min_psnr_db=min_psnr,mean_mae=sum_mae/len(self.frames),video_profile=self.video['video_profile'],
+                    frame_count=len(self.frames),task_done=env._done,event_count=len(self.raw))

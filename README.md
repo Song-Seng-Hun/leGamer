@@ -76,3 +76,65 @@ dataset_root/
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
+
+## Step 1: CPU synthetic episode record/replay
+
+The core contracts and codec do not import torch. NumPy UI and dataset support
+are optional extras; no screen capture, microphone, GPU or OS input is started.
+
+```powershell
+python -m pip install -e ".[dataset,dev]"
+# Set LEGAMER_FFMPEG to a verified FFmpeg executable with libx264/libx264rgb.
+$env:LEGAMER_FFMPEG = '<absolute path to ffmpeg.exe>'
+$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = '1'
+python -m pytest -q -p no:cacheprovider
+```
+
+```python
+from tempfile import TemporaryDirectory
+from legamer.envs.synthetic_ui import SyntheticUIEnv, OracleRelativePolicy
+from legamer.dataset import EpisodeRecorder, ReplayEnv
+
+env = SyntheticUIEnv()
+env.reset(seed=7, split='eval', task_type='drag')
+with TemporaryDirectory() as root:
+    with EpisodeRecorder(root, env) as writer:
+        score = OracleRelativePolicy(overshoot_recovery=True).run(
+            env, on_events=writer.record_events)
+        episode_id = writer.finalize()
+    check = ReplayEnv(root, episode_id).validate()
+    assert score['success'] and check['effects_equal']
+```
+
+Step 1 defaults to CPU compressed H.264 (`video_profile='h264_yuv420p'`,
+libx264, CRF20, fast, GOP10, B0). `EpisodeRecorder(..., crf=...)` changes the
+compressed CRF. Use `video_profile='lossless_rgb'` for exact pixel regression
+(libx264rgb, CRF0). Dataset metadata pins profile, pixel format, effective CRF
+and GOP; one dataset root uses one configuration. Old pre-profile Step1 datasets
+are rejected explicitly, not silently reinterpreted.
+
+Both profiles verify frame count/shape and MP4/decoded-frame checksums. Lossless
+requires exact raw-pixel parity; compressed frames require per-frame PSNR >=30dB
+against the raw reference. `ReplayEnv.validate()` returns `frames_valid` for
+profile validation and `frames_equal` for actual pixel equality; lossy validity
+must not be described as exact equality. State, effects and observation metadata
+remain exact. This gate is an RGB quality check, not an OCR/click accuracy test.
+MP4 PTS is a storage-frame index; capture/availability ns in the Parquet index is
+the physical timeline. Synthetic post-effect frames use a +1ns phase to avoid
+feeding a consequence into its own decision tick.
+
+Only `meta/episodes/<id>.parquet` publishes a completed episode. Assets and
+checksums are written before that commit marker. `.pending/` and orphan assets
+are not replayable episodes. A killed writer leaves `.writer.lock`; reconcile
+its process and staged data before manually removing that lock. Never remove a
+live writer's lock. This is process-crash visibility, not a power-loss guarantee.
+Successful finalization removes the raw RGB spool and its empty episode staging
+directory; failed episodes preserve
+staging for diagnosis. Optional streams default OFF; no empty media/text files
+are generated. Recording is bounded to 2400 frames by default.
+
+Codec/virtual-executor code was ported from H-nets as the leGamer implementation.
+H-nets consumers have **not** switched in this task (that repository is read-only).
+The remaining migration is a separate atomic consumer switch to thin imports;
+until then, H-nets' legacy codec must not be treated as a synchronized second
+implementation. This Step 1 provides virtual replay, not the live handover daemon.
