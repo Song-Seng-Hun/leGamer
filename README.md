@@ -138,3 +138,43 @@ H-nets consumers have **not** switched in this task (that repository is read-onl
 The remaining migration is a separate atomic consumer switch to thin imports;
 until then, H-nets' legacy codec must not be treated as a synchronized second
 implementation. This Step 1 provides virtual replay, not the live handover daemon.
+
+## Step 2: causal windows and explicit H-nets BC
+
+`legamer.dataset.window` stays torch-free. `LeGamerWindowDataset(root,
+split='train', horizon=4)` uses the same `ObservationAssembler` as live inference.
+It returns uint8 `[4,3,256,256]` frames, frame IDs, `frame_pad_mask`, and
+`frame_age_ns` (capture staleness relative to each requested slot). Missing
+pre-episode slots are zero/PAD with age -1 and ID None; repeated older frames
+carry padding flags. No future frame fills an earlier slot. Action targets use
+future 20Hz ticks, with terminal and raw compiler ambiguity masks.
+
+Statistics can only be computed on a train reader. Decode caching is a bounded,
+per-reader uint8 LRU; this first version sequentially decodes an episode on a
+miss. Short synthetic episodes fit the cache. Long-video random seek throughput
+and multi-worker total RAM are not validated. The first pilot uses no DataLoader
+worker pool and keeps CPU storage separate from GPU tensors.
+
+The optional adapter loads torch/H-nets **only** on explicit import. Install
+H-nets separately or set `LEGAMER_HNETS_SOURCE` to its source root. Missing model
+dependencies raise an error; no replacement model is selected. Tests that import
+all core modules exclude this one opt-in module and separately verify the model
+boundary in a fresh subprocess.
+
+```powershell
+$env:LEGAMER_HNETS_SOURCE = '<H-nets source root>'
+$env:LEGAMER_FFMPEG = '<FFmpeg executable>'
+$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = '1'
+python -m pytest -q -p no:cacheprovider
+# GPU pilot: use a fresh output directory and a read-only official checkpoint.
+python scripts/run_bc_pilot.py --out '<new pilot output>' --checkpoint '<base.pt>' --hnets '<H-nets root>'
+```
+
+`HNetBCPolicy` freezes the FP32 LM, trains the small VisionHiT/action/bridge/fusion
+modules, and uses caller-controlled CUDA FP16 autocast. Each decision replays a
+bounded four-frame tape through MultimodalSession in both training and live
+inference; it does not retain unbounded cross-decision KV. UI-only action profile
+conversion at the H-nets boundary is explicit. The pilot records 80 optimizer
+attempts, including AMP skips, and reports held-out loss separately from virtual
+closed-loop success/false clicks/holds, inference latency and peak VRAM. Virtual
+20Hz time is not a claim that wall-clock inference meets a 50ms deadline.

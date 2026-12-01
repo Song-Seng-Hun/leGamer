@@ -1,0 +1,101 @@
+"""Named Step2 failures: future/padding, terminal masks, split leakage and optional imports."""
+import os,sys,subprocess
+os.environ['CUDA_VISIBLE_DEVICES']=''
+import numpy as np
+import pytest
+from pathlib import Path
+from legamer.core.schema import FrameRecord
+from legamer.dataset.window import ObservationAssembler,LeGamerWindowDataset,DecodedFrameCache
+from legamer.dataset import EpisodeRecorder
+from legamer.envs.synthetic_ui import SyntheticUIEnv,OracleRelativePolicy
+
+
+def test_asof_padding_age_and_no_future():
+    rows=[FrameRecord('a','ep','screen',0,0,0,'v'),FrameRecord('b','ep','screen',1,100,110,'v')]
+    pictures={'a':np.zeros((3,256,256),np.uint8),'b':np.full((3,256,256),255,np.uint8)}
+    assemble=ObservationAssembler(offsets_ns=(-150,-100,-50,0))
+    result=assemble.assemble('ep',100,rows,pictures.__getitem__,goal_text='goal')
+    assert result['frame_ids']==(None,'a','a','a')
+    assert result['frame_pad_mask'].tolist()==[True,False,True,True]
+    assert result['frame_age_ns'].tolist()==[-1,0,50,100]
+    assert result['images'].dtype==np.uint8 and result['images'].shape==(4,3,256,256)
+    later=assemble.assemble('ep',110,rows,pictures.__getitem__)
+    assert later['frame_ids'][-1]=='b'
+    with pytest.raises(ValueError): assemble.assemble('other',110,rows,pictures.__getitem__)
+    with pytest.raises(ValueError): ObservationAssembler(offsets_ns=(-10,1))
+
+
+def test_dataset_live_equivalence_masks_and_train_stats(tmp_path):
+    for split,seed in [('train',0),('eval',101)]:
+        e=SyntheticUIEnv(); e.reset(seed,split,'drag')
+        with EpisodeRecorder(tmp_path,e) as writer:
+            OracleRelativePolicy(overshoot_recovery=True).run(e,on_events=writer.record_events)
+            writer.finalize()
+    # Double-click inside one tick is a real raw/compiler collision; its target
+    # must not become a valid BC label merely because the window is in bounds.
+    from legamer.core.codec import Event
+    e=SyntheticUIEnv(); e.reset(200,'train','click')
+    with EpisodeRecorder(tmp_path,e) as writer:
+        writer.record_events(tuple(Event(t,k,'LMB') for t,k in [(0,'down'),(10,'up'),(20,'down'),(30,'up')]))
+        collision_episode=writer.finalize()
+    train=LeGamerWindowDataset(tmp_path,split='train',horizon=4,cache_bytes=4*1024*1024)
+    collision_index=next(i for i,(eid,tick) in enumerate(train.index) if eid==collision_episode and tick==0)
+    assert not train[collision_index]['action_loss_mask'][0]
+    evaluate=LeGamerWindowDataset(tmp_path,split='eval',horizon=4)
+    assert set(train.episode_ids).isdisjoint(evaluate.episode_ids)
+    for i in (0,len(train)-1):
+        sample=train[i]
+        live=train.assembler.assemble(sample['episode_id'],sample['decision_ns'],train.episodes[sample['episode_id']]['frame_records'],
+            lambda frame_id:train.frame_image(sample['episode_id'],frame_id),goal_text=sample['goal_text'],state=sample['state'])
+        assert np.array_equal(live['images'],sample['images'])
+        assert np.array_equal(live['frame_pad_mask'],sample['frame_pad_mask'])
+        assert live['frame_ids']==sample['frame_ids']
+    assert not train[len(train)-1]['action_loss_mask'][-1]
+    opens=train.cache.decoder_opens
+    train[0]; train[0]
+    assert train.cache.decoder_opens==opens
+    assert train.cache.bytes_used<=train.cache.budget
+    stats=train.compute_stats()
+    assert stats['split']=='train' and stats['episode_ids']==train.episode_ids
+    with pytest.raises(ValueError): evaluate.compute_stats()
+    small=DecodedFrameCache(budget=1)
+    small.put(('ep',0),np.zeros((3,256,256),np.uint8))
+    assert small.bytes_used<=1
+
+
+def test_optional_hnets_boundary_in_fresh_process():
+    root=str(Path(__file__).resolve().parents[1]/'src')
+    code="import sys;sys.path.insert(0,sys.argv[1]);import legamer,legamer.core,legamer.dataset,legamer.envs,legamer.runtime;assert 'torch' not in sys.modules and 'hnets' not in sys.modules;print('CORE_TORCH_HNETS_FREE')"
+    r=subprocess.run([sys.executable,'-I','-B','-c',code,root],capture_output=True,text=True,timeout=20)
+    assert r.returncode==0,r.stderr
+
+
+def test_explicit_adapter_tiny_cpu_gradients():
+    """Opt-in module loads H-nets only here; gradients traverse its frozen LM."""
+    source=os.environ.get('LEGAMER_HNETS_SOURCE')
+    if not source:
+        raise RuntimeError('Set LEGAMER_HNETS_SOURCE for the required adapter CPU integration test')
+    root=str(Path(__file__).resolve().parents[1]/'src')
+    program=r'''
+import sys,os,numpy as np
+sys.path.insert(0,sys.argv[1])
+import legamer
+assert 'torch' not in sys.modules and 'hnets' not in sys.modules
+from legamer.adapters.hnets import HNetBCPolicy
+import torch
+from hnets.model import HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec
+from hnets.vision_hit import VisionHiTConfig
+from legamer.core.codec import ActionState,ActionStep
+cfg=HierarchicalHNetConfig(stages=(StageSpec(dim=32,enc_layers=1,dec_layers=1,target_ratio=.5,head_dim=16,gdn_chunk_size=8,gate_rank=16,skip_dropout=0.),),center=CenterSpec(dim=64,pattern='GA',head_dim=16,kv_ratio=2,n_sinks=2,gdn_chunk_size=8,gate_rank=16,lattice_dim=16),n_depth_regs=2,attnres_dyn_rank=8)
+torch.set_num_threads(1);torch.manual_seed(1)
+vc=VisionHiTConfig(patch_size=32,d_lv1=32,d_lv2=48,d_lv3=64,heads_lv1=4,heads_lv2=4,heads_lv3=4,num_slots=2,window_size=2,ffn_mult=2.)
+p=HNetBCPolicy(HierarchicalHNetLM(cfg),vision_cfg=vc)
+s=dict(images=np.zeros((4,3,256,256),np.uint8),frame_ids=(None,None,None,'f'),goal_text='Click red.',state=ActionState(supported=(True,)+(False,)*62),target_steps=(ActionStep('a',0),ActionStep('b',50),ActionStep('c',100),ActionStep('d',150)),action_loss_mask=np.ones(4,dtype=bool))
+r=p.loss(s);r['loss'].backward()
+assert not any(x.grad is not None for x in p.lm.parameters())
+assert any(x.grad is not None and x.grad.abs().sum()>0 for x in p.vision.parameters())
+assert any(x.grad is not None and x.grad.abs().sum()>0 for x in p.fusion.parameters())
+print('OPTIONAL_ADAPTER_CPU_GRADIENT_PASS')
+'''
+    r=subprocess.run([sys.executable,'-I','-B','-c',program,root],capture_output=True,text=True,timeout=30)
+    assert r.returncode==0,r.stderr
