@@ -378,3 +378,140 @@ class VisionBacklogProbe(nn.Module):
         q=self.query(query).unsqueeze(1)
         read,_=self.read(q,tokens,tokens,need_weights=False)
         return self.head((read+q).squeeze(1))
+
+class SpatialVisionReadout(nn.Module):
+    """Content-preserving global/local grid readout, public query only.
+
+    Centered keys expose spatial contrast; pooled values retain absolute content
+    (brightness remains visible). Shared attention avoids fixed-location weights.
+    Hidden normalization + LeakyReLU avoids the measured all-negative GELU trap.
+    No fixed query-token residual or task/category-specific geometric logic.
+    """
+    def __init__(self,channels,width=64):
+        super().__init__()
+        self.pair=nn.Conv2d(channels*3,width,1)
+        self.query=nn.Sequential(nn.Linear(15,64),nn.LeakyReLU(.1))
+        self.key=nn.Conv2d(width,width,1)
+        self.appearance=nn.Linear(64,width)
+        self.focus=nn.Linear(64,1)
+        nn.init.zeros_(self.focus.weight);nn.init.constant_(self.focus.bias,2.)
+        self.head=nn.Sequential(nn.Linear(4*width+64,1024),nn.LayerNorm(1024),nn.LeakyReLU(.1),
+                                nn.Linear(1024,512),nn.LayerNorm(512),nn.LeakyReLU(.1),nn.Linear(512,19))
+
+    def compress(self,features,query,coords,cursor):
+        b,t,c,h,w=features.shape
+        paired=self.pair(torch.cat([features[:,1],features[:,0],features[:,1]-features[:,0]],dim=1))
+        paired=F.leaky_relu(paired,.1)
+        mean=paired.mean((-2,-1),keepdim=True)
+        centered=paired-mean
+        centered=centered/centered.float().square().mean((1,2,3),keepdim=True).add(.01).sqrt().to(centered.dtype)
+        keys=self.key(centered).flatten(2).transpose(1,2)
+        scores=(keys.float()*self.appearance(query).float()[:,None]).sum(-1)/(keys.shape[-1]**.5)
+        distance=(coords-cursor[:,None]).square().sum(-1)
+        scores=scores-F.softplus(self.focus(query).float())*distance*8
+        attention=scores.softmax(-1)
+        values=paired.flatten(2).transpose(1,2)
+        pooled=(attention[:,:,None].to(values.dtype)*values).sum(1)
+        maxima=values.amax(1)
+        return torch.cat([pooled,maxima],dim=1),centered.flatten(2).transpose(1,2),scores,attention
+
+    def forward(self,global_features,local_features,query,global_coords,local_coords):
+        q=self.query(query)
+        a,slots,scores,attn=self.compress(global_features,q,global_coords,query[:,-2:])
+        b,_,_,_=self.compress(local_features,q,local_coords,query[:,-2:])
+        xy=(attn[:,:,None]*global_coords).sum(1).clamp(1e-5,1-1e-5)
+        return torch.cat([torch.logit(xy),self.head(torch.cat([a,b,q],dim=1))],dim=-1),slots,scores,global_coords
+
+
+class OverlappingVisionPatchEmbed(nn.Module):
+    """Overlapping RGB stem returning the native HiT patch-token contract."""
+    def __init__(self):
+        super().__init__()
+        self.proj=nn.Conv2d(3,32,3,stride=2,padding=1)
+        self.rest=nn.Sequential(nn.GroupNorm(8,32),nn.LeakyReLU(.1),
+            nn.Conv2d(32,64,3,stride=2,padding=1),nn.GroupNorm(8,64),nn.LeakyReLU(.1),
+            nn.Conv2d(64,64,3,padding=1),nn.GroupNorm(8,64),nn.LeakyReLU(.1))
+
+    def forward(self,images):
+        x=self.rest(self.proj(images));h,w=x.shape[-2:]
+        return x.flatten(2).transpose(1,2),(1,h,w)
+
+
+class AwakeSpatialHiT(nn.Module):
+    """Native HiT patch/window hierarchy, retained spatial cells before slots.
+
+    Adapter-only architecture variant, not a claim of weight/checkpoint parity
+    with the 19.5M Step7 probe. Overlapping stride4 stem retains small glyphs.
+    """
+    def __init__(self):
+        super().__init__()
+        from hnets.vision_hit import WindowVisionStage
+        self.patch_embed=OverlappingVisionPatchEmbed()
+        self.lv1_stage=WindowVisionStage(64,4,window_size=2,ffn_mult=2.)
+        self.down=nn.Linear(64,96,bias=False)
+        self.lv2_stage=WindowVisionStage(96,4,window_size=2,ffn_mult=2.)
+        self.channels=160
+        # Stem centers 0+4*j; fixed2x2 pooling centers 2+8*j.
+        self.pixel_stride=8;self.pixel_offset=2
+
+    def forward(self,images):
+        x,(_,h,w)=self.patch_embed(images);b=x.shape[0]
+        # Content hierarchy stays translation-shared; exact coordinates enter
+        # once, at the spatial readout, rather than dominating visual values.
+        x=self.lv1_stage(x,(h,w))
+        pooled=x.reshape(b,h//2,2,w//2,2,64).mean((2,4)).reshape(b,(h//2)*(w//2),64)
+        y=self.down(pooled)
+        y=self.lv2_stage(y,(h//2,w//2))
+        return torch.cat([pooled,y],dim=-1).transpose(1,2).reshape(b,160,h//2,w//2)
+
+
+class AwakeVisionProbe(nn.Module):
+    """Universal Conv control or spatial HiT with the same public observations.
+
+    A 128px local crop is sampled from the SAME global256 frame, not source512.
+    All tasks use the same crop/readout path. No labels, masks or hidden target
+    coordinates enter forward. Output21 keeps the Step7 supervised contract.
+    """
+    def __init__(self,kind='conv',*,priors=False):
+        super().__init__()
+        if kind not in ('conv','hit'):raise ValueError('kind must be conv or hit')
+        self.kind=kind;self.priors=UniversalVisionPriors() if priors else None
+        if kind=='conv':
+            blocks=[];inc=3
+            for width,stride in ((32,2),(64,2),(96,2),(128,1)):
+                blocks.extend([nn.Conv2d(inc,width,3,stride=stride,padding=1),nn.GroupNorm(8,width),nn.LeakyReLU(.1)])
+                inc=width
+            self.encoder=nn.Sequential(*blocks);channels=128
+            self.encoder.pixel_stride=8;self.encoder.pixel_offset=0
+        else:
+            self.encoder=AwakeSpatialHiT();channels=self.encoder.channels
+        self.readout=SpatialVisionReadout(channels)
+
+    @staticmethod
+    def local_crop(frames,cursor,size=128):
+        b,t,c,h,w=frames.shape
+        yy,xx=torch.meshgrid(torch.linspace(-(size-1)/(h-1),(size-1)/(h-1),size,device=frames.device),
+                             torch.linspace(-(size-1)/(w-1),(size-1)/(w-1),size,device=frames.device),indexing='ij')
+        grid=torch.stack([xx,yy],-1)[None]+(cursor.float()*2-1)[:,None,None,:]
+        grid=grid[:,None].expand(-1,t,-1,-1,-1).reshape(b*t,size,size,2)
+        return F.grid_sample(frames.flatten(0,1),grid.to(frames.dtype),mode='bilinear',padding_mode='border',align_corners=True).reshape(b,t,c,size,size)
+
+    def forward_details(self,frames,roi,boxes,query):
+        if frames.ndim!=5 or frames.shape[1:3]!=(2,3) or frames.shape[-2:]!=(256,256):
+            raise ValueError('expected previous/current global256 RGB, [B,2,3,256,256]')
+        if self.priors is not None:
+            frames=torch.stack([self.priors(frames[:,0],frames[:,0]),self.priors(frames[:,1],frames[:,0])],1)
+        local=self.local_crop(frames,query[:,-2:]);b,t=frames.shape[:2]
+        a=self.encoder(frames.flatten(0,1));c=self.encoder(local.flatten(0,1))
+        def coordinates(feature,is_local):
+            h,w=feature.shape[-2:];stride=self.encoder.pixel_stride;offset=self.encoder.pixel_offset
+            yy,xx=torch.meshgrid(torch.arange(h,device=frames.device)*stride+offset,
+                                 torch.arange(w,device=frames.device)*stride+offset,indexing='ij')
+            pixels=torch.stack([xx,yy],-1).float().reshape(1,h*w,2)
+            if is_local:return (query[:,-2:,None].transpose(1,2)+(pixels-63.5)*2/511).clamp(0,1)
+            return ((pixels*2+.5)/511).expand(b,-1,-1)
+        return self.readout(a.reshape(b,t,*a.shape[1:]),c.reshape(b,t,*c.shape[1:]),query,coordinates(a,False),coordinates(c,True))
+
+    def forward_with_slots(self,*args):return self.forward_details(*args)[:2]
+
+    def forward(self,*args):return self.forward_with_slots(*args)[0]
