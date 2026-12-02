@@ -147,9 +147,9 @@ class HNetBCPolicy(nn.Module):
         super().__init__()
         self.lm=lm.requires_grad_(False).eval()
         d=lm.cfg.center.dim
-        if vision_backend not in ('hit','conv_precision'):raise ValueError('unknown vision backend')
+        if vision_backend not in ('hit','conv_precision','hit_precision'):raise ValueError('unknown vision backend')
         self.vision_backend=vision_backend
-        self.vision=ConvVisionBridge(d) if vision_backend=='conv_precision' else VisionHiTEncoder(vision_cfg or VisionHiTConfig(patch_size=32,d_lv1=64,d_lv2=96,d_lv3=d,
+        self.vision=HiTPrecisionBridge(d) if vision_backend=='hit_precision' else ConvVisionBridge(d) if vision_backend=='conv_precision' else VisionHiTEncoder(vision_cfg or VisionHiTConfig(patch_size=32,d_lv1=64,d_lv2=96,d_lv3=d,
             heads_lv1=4,heads_lv2=4,heads_lv3=16,num_slots=2,window_size=2,ffn_mult=2.))
         self.vision_adapter=CentralPrefixAdapter(d)
         self.action=ActionHNet(ActionHNetConfig(d_center=d,hidden_dim=64,horizon=horizon))
@@ -241,7 +241,7 @@ class HNetBCPolicy(nn.Module):
         timing={k:0. for k in ('vision','center','memory','action')}
         mark=self._clock()
         if sample['goal_text']!=self._goal_text:
-            if self.vision_backend=='conv_precision':
+            if self.vision_backend in ('conv_precision','hit_precision'):
                 # Goal representation already comes from frozen native byte
                 # embeddings. Dispatch its bounded token through the center;
                 # avoid re-running the outer byte hierarchy for every reset.
@@ -263,9 +263,12 @@ class HNetBCPolicy(nn.Module):
                 fid=sample['frame_ids'][i]
                 if fid not in self._seen:unique.append(i);self._seen[fid]=None
             while len(self._seen)>self.session.max_center_tokens:self._seen.popitem(last=False)
-            if self.vision_backend=='conv_precision':
+            if self.vision_backend in ('conv_precision','hit_precision'):
                 context=self.session.last_hidden[:,0] if self.session.last_hidden is not None else goal_token[:,0]*0
-                packet=self.vision(images[unique],goal,state.cursor_uv,context,state.cursor_visible)
+                if self.vision_backend=='hit_precision':
+                    previous=[max((j for j in eligible if j<i),default=i) for i in unique]
+                    packet=self.vision(images[unique],goal,state.cursor_uv,context,state.cursor_visible,previous_images=images[previous])
+                else:packet=self.vision(images[unique],goal,state.cursor_uv,context,state.cursor_visible)
             else:packet=self.vision(images[unique])
             tokens=self.vision_adapter.project_vision(packet).reshape(1,-1,self.lm.cfg.center.dim)
         else:tokens=self.fusion.modal_idle['vision'].view(1,1,-1)
@@ -659,18 +662,22 @@ class ConvVisionBridge(nn.Module):
         self.project=nn.Sequential(nn.Linear(133,dim),nn.LayerNorm(dim))
         self.role=nn.Parameter(torch.randn(4,dim)*.01)
 
+    def encode_images(self,images,query):
+        return self.encoder[3:](self.film(self.encoder[:3](images),query))
+
     def forward(self,images,goal,cursor,context,cursor_visible=True):
         n=images.shape[0]
         q=self.query(F.layer_norm(goal.float(),(64,)))+.1*self.context_query(F.layer_norm(context.float(),(context.shape[-1],)))
         q=q.expand(n,-1)
-        x=self.encoder[:3](images);x=self.film(x,q);x=self.encoder[3:](x)
+        x=self.encode_images(images,q)
         _,c,h,w=x.shape;values=x.flatten(2).transpose(1,2)
         scores=(self.key(x).flatten(2).transpose(1,2).float()*self.appearance(q).float()[:,None]).sum(-1)/8
         weights=scores.softmax(-1)
-        yy,xx=torch.meshgrid(torch.arange(h,device=x.device)*8/(images.shape[-2]-1),torch.arange(w,device=x.device)*8/(images.shape[-1]-1),indexing='ij')
+        stride=getattr(self,'spatial_stride',8);offset=getattr(self,'spatial_offset',0)
+        yy,xx=torch.meshgrid((torch.arange(h,device=x.device)*stride+offset)/(images.shape[-2]-1),(torch.arange(w,device=x.device)*stride+offset)/(images.shape[-1]-1),indexing='ij')
         coords=torch.stack([xx,yy],-1).float().reshape(1,h*w,2).expand(n,-1,-1)
         offsets=self.offset(x).float().tanh().flatten(2).transpose(1,2)
-        spacing=torch.tensor([8/(images.shape[-1]-1),8/(images.shape[-2]-1)],device=x.device)
+        spacing=torch.tensor([stride/(images.shape[-1]-1),stride/(images.shape[-2]-1)],device=x.device)
         peak=PeakSpatialReadout.peak_coordinates(scores,coords,offsets,spacing)
         index=scores.argmax(-1);batch=torch.arange(n,device=x.device)
         features=torch.stack([values.mean(1),(weights[:,:,None].to(values.dtype)*values).sum(1),values[batch,index],values.amax(1)],1)
@@ -682,3 +689,38 @@ class ConvVisionBridge(nn.Module):
         uniform=torch.full_like(weights,1/weights.shape[-1]);onehot=F.one_hot(index,h*w).to(weights.dtype)
         attention=torch.stack([uniform,weights,onehot,uniform],1)
         return VisionPacket(tokens,torch.ones(n,4,device=x.device,dtype=torch.bool),location,attention)
+
+
+class HiTPrecisionBridge(ConvVisionBridge):
+    """Own HiT eye; pool BEFORE window attention to16x16, four output tokens.
+
+    The overlapping stride4 stem is averaged4x4; physical centers become6+16j.
+    Native64/96-channel HiT window blocks keep compatible own-eye weights. All
+    temporal-prior inputs are preceding eligible observations, never future
+    frames or pre-boundary pictures. No external pretrained weights are loaded.
+    """
+    def __init__(self,dim):
+        nn.Module.__init__(self)
+        self.priors=UniversalVisionPriors();self.encoder=AwakeSpatialHiT()
+        self.query=nn.Linear(64,15);self.context_query=nn.Linear(dim,15,bias=False)
+        self.film=QueryFiLM(64);self.key=nn.Conv2d(160,64,1);self.appearance=nn.Linear(15,64)
+        self.offset=nn.Conv2d(160,2,3,padding=1)
+        nn.init.zeros_(self.offset.weight);nn.init.zeros_(self.offset.bias)
+        self.project=nn.Sequential(nn.Linear(165,dim),nn.LayerNorm(dim));self.role=nn.Parameter(torch.randn(4,dim)*.01)
+        self.spatial_stride=16;self.spatial_offset=6;self.use_checkpoint=True
+
+    def encode_images(self,images,query):
+        tokens,(_,h,w)=self.encoder.patch_embed(images);n=tokens.size(0)
+        features=tokens.transpose(1,2).reshape(n,64,h,w)
+        features=F.avg_pool2d(features,4,4);h,w=features.shape[-2:]
+        features=self.film(features,query);tokens=features.flatten(2).transpose(1,2)
+        if self.use_checkpoint and tokens.is_cuda and torch.is_grad_enabled() and tokens.requires_grad:
+            first=checkpoint(lambda x:self.encoder.lv1_stage(x,(h,w)),tokens,use_reentrant=False)
+            second=checkpoint(lambda x:self.encoder.lv2_stage(x,(h,w)),self.encoder.down(first),use_reentrant=False)
+        else:
+            first=self.encoder.lv1_stage(tokens,(h,w));second=self.encoder.lv2_stage(self.encoder.down(first),(h,w))
+        return torch.cat([first,second],-1).transpose(1,2).reshape(n,160,h,w)
+
+    def forward(self,images,goal,cursor,context,cursor_visible=True,*,previous_images=None):
+        previous=images if previous_images is None else previous_images
+        return super().forward(self.priors(images,previous),goal,cursor,context,cursor_visible)
