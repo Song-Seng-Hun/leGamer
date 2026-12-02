@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+    <img src="assets/banner-light.svg" width="640" alt="픽셀 아트 배너: 왼쪽 모니터에 작은 플랫폼 게임이 떠 있고, 사람 손이 키보드와 마우스 위에 있습니다. 모니터 위 트레이 아이콘이 파란 네모(대기)에서 빨간 원(REC)으로 바뀌면 녹화가 시작됩니다. 노란 주인공이 달리다 적을 뛰어넘고 동전을 먹는 동안 눌린 키와 마우스 버튼이 노랗게 켜지고, 화면은 MP4 필름 띠의 프레임으로, 키와 마우스 입력은 PARQUET 표의 줄(시간, 키, 마우스 좌표)로 하나씩 쌓입니다. 이어서 REPLAY로 필름 프레임과 표의 줄이 차례로 강조되며 다시 재생되고, 녹화본이 EP3 상자로 묶여 오른쪽 DATASET 선반에 꽂힙니다. TRAIN 단계에서는 선반의 데이터가 가운데 로봇에게 흘러가며 학습 막대가 차오르고, 로봇이 눈을 뜹니다. EVAL 단계에서는 사람 손 대신 로봇의 금속 손이 키보드와 마우스를 잡고 같은 게임을 플레이해 CLEAR를 띄웁니다. 아래의 RECORD, REPLAY, TRAIN, EVAL 표시가 차례로 켜진 뒤 처음으로 돌아갑니다.">
+  </picture>
+</p>
+
 # leGamer
 
 **A LeRobot-inspired data, capture, training, and safe execution pipeline for PC & game agents.**
