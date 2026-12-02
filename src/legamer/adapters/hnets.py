@@ -107,6 +107,36 @@ class RecurrentSlots(nn.Module):
 
 
 
+class NormalizedCondition(nn.Linear):
+    """Bound pre-tanh energy without clipping gradients or editing H-nets.
+
+    Unit-variance input removes accidental feature-scale mismatch. Output LN
+    removes learned common-mode projection growth. Gain is in(.5,1.5), so
+    mean squared output is at most2.25 and <9% of units can exceed abs5.
+    Existing Linear weight/bias names stay loadable; gain starts at1.
+    """
+    def __init__(self,in_features,out_features):
+        super().__init__(in_features,out_features)
+        nn.init.xavier_uniform_(self.weight,gain=.25);nn.init.zeros_(self.bias)
+        self.gain_logit=nn.Parameter(torch.tensor(0.))
+        self.register_buffer('feature_mean',torch.zeros(in_features))
+        self.register_buffer('feature_scale',torch.ones(in_features))
+    @torch.no_grad()
+    def calibrate(self,training_inputs):
+        """Fit once on frozen training features; never update from live/heldout."""
+        if training_inputs.ndim!=2 or training_inputs.size(1)!=self.in_features or training_inputs.size(0)<2:
+            raise ValueError('training calibration requires [N,in_features], N>=2')
+        x=training_inputs.float()
+        if not torch.isfinite(x).all():raise ValueError('nonfinite calibration features')
+        self.feature_mean.copy_(x.mean(0));self.feature_scale.copy_(x.std(0,unbiased=False).clamp_min(.01))
+    def forward(self,x):
+        whitened=(x.float()-self.feature_mean)/self.feature_scale
+        normalized=F.layer_norm(whitened,(self.in_features,))
+        projected=F.linear(normalized,self.weight,self.bias)
+        gain=.5+torch.sigmoid(self.gain_logit.float())
+        return (F.layer_norm(projected.float(),(self.out_features,))*gain).to(projected.dtype)
+
+
 class HNetBCPolicy(nn.Module):
     """B=1 causal window policy with explicitly bounded episode-local state.
 
@@ -121,6 +151,7 @@ class HNetBCPolicy(nn.Module):
             heads_lv1=4,heads_lv2=4,heads_lv3=16,num_slots=2,window_size=2,ffn_mult=2.))
         self.vision_adapter=CentralPrefixAdapter(d)
         self.action=ActionHNet(ActionHNetConfig(d_center=d,hidden_dim=64,horizon=horizon))
+        self.action.decoder.condition=NormalizedCondition(2*d,self.action.cfg.hidden_dim)
         self.fusion=PlatonSlotFusion(d)
         self.session=BoundedSession(self.lm,vision_adapter=self.vision_adapter,action_model=self.action,
                                       platon_fusion=self.fusion,max_center_tokens=max_center_tokens)

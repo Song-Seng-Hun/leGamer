@@ -34,24 +34,39 @@ from legamer.runtime.synthetic_rollout import rollout
 
 CHECKPOINT=Path('E:/dev/ml_proj/checkpoints/3L_150M_local_cont/step_05000.pt')
 
-RECIPE=dict(phase='Pilot',seed=777,goal_updates=120,goal_accum=4,memory_updates=24,train_delay=8,tbptt=16,
-
-    eval_delays=[8,12,20],eval_per_delay=12,primary='heldout first-choice closed-loop success',
-
-    lr=.001,goal_lr=.001,amp='cuda fp16 + GradScaler',trainable_memory='decoder + fusion + spatial + MEM; HiT/goal/state bridges frozen',
-
-    wait_loss_weight=.05,choice_loss_weight=1.,goal_loss='H0 motion +2x LMB CE +.25wheel +.1text',
-
-    memory_tokens=[0,0,8],arms=['A_stateless','B_persistent','C_mem8'],center_budget=256,peak_limit_mib=4800,
-
-    single_seed=True,balanced_cue_cross=True,center_checkpoint=True,wall_budget_minutes=65,minimum_effect='pilot only; no confirmatory claim',
-
-    train_cases='6layouts100..105 crossedcue0..3',heldout_seeds='3layouts10000..10002 +1000*delay_index crossedcue0..3; synthetic20000..20003; goal-grid30000..30003',
-
-    input_contract='pixels + goal + observed cursor/held + causal four-frame window; no phase/cue/target input')
-
-
-
+RECIPE={'phase': 'fixed-budget product-selection Pilot; fresh heldout after Gate1',
+ 'seed': 602,
+ 'memory_updates': 12,
+ 'train_delay': 8,
+ 'tbptt': 16,
+ 'eval_delays': [8, 12, 20],
+ 'eval_per_delay': 12,
+ 'primary': 'heldout first-choice closed-loop success',
+ 'lr': 0.001,
+ 'amp': 'cuda fp16 + GradScaler',
+ 'trainable_memory': 'decoder + MEM only; all feature encoders/bridges and training calibration frozen',
+ 'wait_loss_weight': 0.05,
+ 'choice_loss_weight': 1.0,
+ 'goal_loss': 'H0 motion +4x supported LMB CE +.25wheel +.1text',
+ 'memory_tokens': [0, 0, 8],
+ 'arms': ['A_stateless', 'B_persistent', 'C_mem8'],
+ 'center_budget': 256,
+ 'peak_limit_mib': 4800,
+ 'single_seed': True,
+ 'balanced_cue_cross': True,
+ 'center_checkpoint': True,
+ 'wall_budget_minutes': 65,
+ 'minimum_effect': 'predeclared descriptive target C-B >=4/36 clean successes, no clean goal regression; '
+                   'practical net-benefit assessed separately',
+ 'train_seed_base': 1600,
+ 'memory_eval_seed_base': 60000,
+ 'goal_eval_seeds': [52000, 52002, 52006, 52011],
+ 'synthetic_seed_base': 53000,
+ 'goal_cohort_selection': 'first4 seeds >=52000 with exactly3widgets by public RNG count only; no '
+                          'predictions/targets used',
+ 'input_contract': 'pixels + goal + observed cursor/held + causal four-frame window; no phase/cue/target '
+                   'input',
+ 'performance_scope': 'instrumented model predict, excludes host/env/reset; no isolated MEM speedup claim'}
 
 
 def write(path,value):path.write_text(json.dumps(value,indent=2,allow_nan=False),encoding='utf-8')
@@ -62,7 +77,8 @@ def emit(out,value):
 
     with (out/'events.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(value,allow_nan=False)+'\n')
 
-def seed():random.seed(777);np.random.seed(777);torch.manual_seed(777);torch.cuda.manual_seed_all(777)
+def seed():
+    value=RECIPE['seed'];random.seed(value);np.random.seed(value);torch.manual_seed(value);torch.cuda.manual_seed_all(value)
 
 def make(mem=0):
 
@@ -94,7 +110,7 @@ def head_loss(policy,s,target):
 
     ce=lambda key,value:F.cross_entropy(z[key][:,0].float(),torch.tensor([value],device='cuda'))
 
-    return (ce('dx_logits',target.dx)+ce('dy_logits',target.dy))/2+2*F.cross_entropy(z['channel_logits'][:,0,0].float(),torch.tensor([target.commands[0]],device='cuda'))+.25*ce('wheel_logits',1)+.1*F.binary_cross_entropy_with_logits(z['text_commit_gate'][:,0].float(),torch.zeros(1,device='cuda'))
+    return (ce('dx_logits',target.dx)+ce('dy_logits',target.dy))/2+4*F.cross_entropy(z['channel_logits'][:,0,0].float(),torch.tensor([target.commands[0]],device='cuda'))+.25*ce('wheel_logits',1)+.1*F.binary_cross_entropy_with_logits(z['text_commit_gate'][:,0].float(),torch.zeros(1,device='cuda'))
 
 def step_optimizer(policy,opt,scaler):
 
@@ -142,39 +158,19 @@ def warm_data(i,j):
 
 
 
-def train_warm(out,deadline,smoke=False):
+class ConditionMonitor:
+    def __init__(self,module):
+        self.device=module.weight.device;self.reset();self.handle=module.register_forward_hook(self.update)
+    def reset(self):
+        self.n=0;self.bad=torch.zeros((),device=self.device,dtype=torch.long);self.maximum=torch.zeros((),device=self.device);self.first=None
+    def update(self,module,inputs,output):
+        x=output.detach().float();self.n+=x.numel();self.bad=self.bad+(x.abs()>5).sum();self.maximum=torch.maximum(self.maximum,x.abs().max())
+        if self.first is None:self.first=x.clone()
+    def value(self):
+        return dict(values=self.n,abs_gt5_pct=float(self.bad)*100/self.n if self.n else None,max_abs=float(self.maximum),first_forward_pct=float((self.first.abs()>5).float().mean()*100) if self.first is not None else None)
+    def close(self):self.handle.remove()
 
-    p=make();p.train();torch.nn.init.xavier_uniform_(p.action.decoder.condition.weight,gain=.25);torch.nn.init.zeros_(p.action.decoder.condition.bias)
-
-    opt=torch.optim.AdamW([v for v in p.parameters() if v.requires_grad],lr=RECIPE['goal_lr']);scaler=torch.amp.GradScaler('cuda');skips=0
-
-    for i in range(2 if smoke else RECIPE['goal_updates']):
-
-        if time.monotonic()>deadline:raise TimeoutError('frozen wall budget reached')
-
-        opt.zero_grad(set_to_none=True);losses=[]
-
-        for j in range(RECIPE['goal_accum']):
-
-            p.reset_memory();s,t=warm_data(i,j)
-
-            with torch.autocast('cuda',dtype=torch.float16):loss=head_loss(p,s,t)/RECIPE['goal_accum']
-
-            if not torch.isfinite(loss):raise RuntimeError('nonfinite goal loss')
-
-            scaler.scale(loss).backward();losses.append(float(loss.detach())*RECIPE['goal_accum'])
-
-        skips+=step_optimizer(p,opt,scaler);capacity()
-
-        if (i+1)%10==0 or smoke:emit(out,dict(stage='goal_train',update=i+1,loss=float(np.mean(losses)),skips=skips,**capacity()))
-
-    torch.save(p.learned_state_dict(),out/'warm.pt');stats=dict(updates=i+1,skips=skips,**capacity())
-
-    p.reset_memory();del opt,p;gc.collect();torch.cuda.empty_cache();return stats
-
-
-
-def train_arm(out,arm,deadline,smoke=False):
+def train_arm(out,arm,deadline):
 
     mem=8 if arm.startswith('C') else 0;p=make(mem);loaded=p.load_state_dict(torch.load(out/'warm.pt',weights_only=True),strict=False)
 
@@ -182,14 +178,15 @@ def train_arm(out,arm,deadline,smoke=False):
 
     p.requires_grad_(False)
 
-    for m in (p.action.decoder,p.fusion,p.spatial_keys,p.spatial_query,p.spatial_projection,p.memory):m.requires_grad_(True)
+    for m in (p.action.decoder,p.memory):m.requires_grad_(True)
 
     p.train();opt=torch.optim.AdamW([v for v in p.parameters() if v.requires_grad],lr=RECIPE['lr']);scaler=torch.amp.GradScaler('cuda');skips=0
+    monitor=ConditionMonitor(p.action.decoder.condition)
 
     torch.cuda.reset_peak_memory_stats();oracle=MemoryCueOracle()
 
-    cases=balanced_memory_cases(RECIPE['memory_updates'],seed_base=100)
-    for update,(scene_seed,cue) in enumerate(cases[:1] if smoke else cases):
+    cases=balanced_memory_cases(RECIPE['memory_updates'],seed_base=RECIPE['train_seed_base'])
+    for update,(scene_seed,cue) in enumerate(cases):
 
         if time.monotonic()>deadline:raise TimeoutError('frozen wall budget reached')
 
@@ -219,9 +216,9 @@ def train_arm(out,arm,deadline,smoke=False):
 
         env.close();capacity()
 
-        if (update+1)%5==0 or smoke:emit(out,dict(stage='memory_train',arm=arm,update=update+1,loss=float(np.sum(losses)),skips=skips,**capacity()))
+        if (update+1)%5==0:emit(out,dict(stage='memory_train',arm=arm,update=update+1,loss=float(np.sum(losses)),skips=skips,**capacity()))
 
-    torch.save(p.learned_state_dict(),out/(arm+'.pt'));stats=dict(updates=update+1,skips=skips,**capacity())
+    torch.save(p.learned_state_dict(),out/(arm+'.pt'));stats=dict(updates=update+1,skips=skips,condition_saturation=monitor.value(),**capacity());monitor.close()
 
     p.reset_memory();del opt,p;gc.collect();torch.cuda.empty_cache();return stats
 
@@ -243,7 +240,7 @@ def metrics(results,timings):
 
 def eval_arm(out,arm,deadline):
 
-    p=make(8 if arm.startswith('C') else 0);p.load_state_dict(torch.load(out/(arm+'.pt'),weights_only=True),strict=False);p.eval();p.profile_latency=True
+    p=make(8 if arm.startswith('C') else 0);p.load_state_dict(torch.load(out/(arm+'.pt'),weights_only=True),strict=False);p.eval();p.profile_latency=True;monitor=ConditionMonitor(p.action.decoder.condition)
 
     torch.cuda.reset_peak_memory_stats();results=[];timings=[]
 
@@ -251,7 +248,7 @@ def eval_arm(out,arm,deadline):
 
         for index,delay in enumerate(RECIPE['eval_delays']):
 
-            for j,(scene_seed,cue) in enumerate(balanced_memory_cases(RECIPE['eval_per_delay'],seed_base=10000+1000*index)):
+            for j,(scene_seed,cue) in enumerate(balanced_memory_cases(RECIPE['eval_per_delay'],seed_base=RECIPE['memory_eval_seed_base']+1000*index)):
 
                 if time.monotonic()>deadline:raise TimeoutError('frozen wall budget reached')
 
@@ -277,6 +274,7 @@ def eval_arm(out,arm,deadline):
 
     summary['episodes']=results;summary['timings']=timings
 
+    summary['condition_saturation']=monitor.value();monitor.reset()
     write(out/(arm+'-memory.json'),summary)
 
     # Same-screen swapped goals: pixels must match before each goal trial.
@@ -291,7 +289,7 @@ def eval_arm(out,arm,deadline):
 
         goal_timings.append(dict(p.last_timings));return a
 
-    for seed_value in range(30000,30004):
+    for seed_value in RECIPE['goal_eval_seeds']:
 
         template=SyntheticUIEnv();template.reset(seed_value,'train','click');reference=template.observe().image.copy()
 
@@ -305,21 +303,21 @@ def eval_arm(out,arm,deadline):
 
             goal_results.append(dict(seed=seed_value,target=w.color_name,success=r['success'],false_clicks=r['false_clicks'],clicks=sum(e['kind']=='up' and e['channel']=='LMB' for turn in r['trace'] for e in turn['events'])))
 
-    summary['same_screen_goals']=metrics(goal_results,goal_timings);summary['same_screen_goals']['episodes']=goal_results
+    summary['same_screen_goals']=metrics(goal_results,goal_timings);summary['same_screen_goals']['episodes']=goal_results;summary['same_screen_goals']['condition_saturation']=monitor.value();monitor.reset()
 
     synthetic=[]
 
     for task in ('click','toggle','drag'):
 
-        for seed_value in range(20000,20004):
+        for seed_value in range(RECIPE['synthetic_seed_base'],RECIPE['synthetic_seed_base']+4):
 
             if time.monotonic()>deadline:raise TimeoutError('frozen wall budget reached')
 
             env=SyntheticUIEnv();env.reset(seed_value,'eval',task);p.reset_memory();r=rollout(env,predict,max_chunks=8,episode_id=f'{task}-{seed_value}')
 
-            synthetic.append(dict(task=task,seed=seed_value,success=r['success'],false_clicks=r['false_clicks'],chunks=r['chunks']))
+            synthetic.append(dict(task=task,seed=seed_value,success=r['success'],false_clicks=r['false_clicks'],chunks=r['chunks'],clicks=sum(e['kind']=='up' and e['channel']=='LMB' for turn in r['trace'] for e in turn['events'])))
 
-    summary['synthetic_ui']=dict(success=sum(r['success'] for r in synthetic),total=len(synthetic),false_clicks=sum(r['false_clicks'] for r in synthetic),episodes=synthetic)
+    summary['synthetic_ui']=dict(success=sum(r['success'] for r in synthetic),total=len(synthetic),false_clicks=sum(r['false_clicks'] for r in synthetic),episodes=synthetic,click_attempts=sum(r['clicks'] for r in synthetic),condition_saturation=monitor.value());monitor.close()
 
     summary.pop('timings');write(out/(arm+'-summary.json'),summary)
 
@@ -328,37 +326,24 @@ def eval_arm(out,arm,deadline):
 
 
 def main():
-
-    ap=argparse.ArgumentParser();ap.add_argument('--out',type=Path,required=True);ap.add_argument('--smoke',action='store_true');ap.add_argument('--warm-from',type=Path);args=ap.parse_args()
-
+    ap=argparse.ArgumentParser();ap.add_argument('--out',type=Path,required=True);ap.add_argument('--gate-file',type=Path,required=True);args=ap.parse_args()
+    gate=json.loads(args.gate_file.read_text(encoding='utf8'))
+    if gate.get('status')!='gate_pass' or gate['post_memory_goals']['clean']!=14 or gate['post_memory_goals']['total']!=14 or gate['memory_checks'][-1]['clean']<6 or gate['memory_checks'][-1]['total']!=8 or gate['memory_checks'][-1]['saturation']['abs_gt5_pct']>=10:
+        raise RuntimeError('Gate1 did not pass; heldout/model allocation refused')
+    warm=args.gate_file.parent/'gate-passed.pt'
+    if not warm.is_file():raise FileNotFoundError(warm)
     out=args.out;out.mkdir(exist_ok=False,parents=True);write(out/'recipe.json',RECIPE)
-
+    import shutil
+    shutil.copyfile(warm,out/'warm.pt')
     torch.set_num_threads(2);torch.cuda.set_per_process_memory_fraction(.80);torch.cuda.reset_peak_memory_stats()
-
-    deadline=time.monotonic()+RECIPE['wall_budget_minutes']*60;start=time.monotonic();summary=dict(phase='Pilot',status='running',smoke=args.smoke)
-
+    start=time.monotonic();deadline=start+RECIPE['wall_budget_minutes']*60
+    summary=dict(phase='fixed-budget Pilot',status='running',gate_file=str(args.gate_file),common_init=dict(path=str(warm),sha256=hashlib.sha256(warm.read_bytes()).hexdigest(),goal_updates=gate.get('source_goal_updates',0)+gate['goal_checks'][-1]['updates'],memory_updates=gate['memory_checks'][-1]['updates']))
     try:
-
-        if args.warm_from:
-            import shutil
-            if not args.warm_from.is_file():raise FileNotFoundError(args.warm_from)
-            shutil.copyfile(args.warm_from,out/'warm.pt')
-            summary['goal_train']=dict(reused_from=str(args.warm_from),updates=RECIPE['goal_updates'],sha256=hashlib.sha256((out/'warm.pt').read_bytes()).hexdigest())
-        else:summary['goal_train']=train_warm(out,deadline,args.smoke)
-
-        summary['train']={arm:train_arm(out,arm,deadline,args.smoke) for arm in RECIPE['arms']}
-
-        if not args.smoke:summary['eval']={arm:eval_arm(out,arm,deadline) for arm in RECIPE['arms']}
-
-        summary['status']='smoke_pass' if args.smoke else 'complete'
-
+        summary['train']={arm:train_arm(out,arm,deadline) for arm in RECIPE['arms']}
+        summary['eval']={arm:eval_arm(out,arm,deadline) for arm in RECIPE['arms']}
+        summary['status']='complete'
     except Exception as error:
-
         summary.update(status='failed_or_incomplete',error=repr(error));raise
-
     finally:
-
         summary['elapsed_s']=time.monotonic()-start;write(out/'summary.json',summary);emit(out,dict(stage='closed',status=summary['status'],elapsed_s=summary['elapsed_s']))
-
 if __name__=='__main__':main()
-
