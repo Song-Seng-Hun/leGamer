@@ -74,7 +74,7 @@ class LeGamerWindowDataset:
             if json.loads(marker['meta_json'])['split']!=split: continue
             replay=ReplayEnv(self.root,eid,ffmpeg=ffmpeg)
             signals=pq.read_table(self.root/'signals'/f'{eid}.parquet').to_pylist()
-            if any(r['episode_id']!=eid or r['tick_index']!=i or r['decision_ns']!=i*50_000_000 for i,r in enumerate(signals)):
+            if any(r['episode_id']!=eid or r['tick_index']!=i or r['decision_ns']!=replay.meta.start_ns+i*50_000_000 for i,r in enumerate(signals)):
                 raise ValueError('invalid signal episode/tick order')
             terminal=replay.meta.end_ns
             for frame,outcome in zip(replay.frames,replay.outcomes):
@@ -105,15 +105,19 @@ class LeGamerWindowDataset:
         eid,tick=self.index[index]; episode=self.episodes[eid]; row=episode['signals'][tick]
         frames=episode['frame_records']; decision=row['decision_ns']
         eligible=[r for r in episode['replay'].frames if r['available_ns']<=decision]
-        cursor=(eligible[-1]['cursor_u'],eligible[-1]['cursor_v']) if eligible else (0.,0.)
+        latest=eligible[-1] if eligible else None
+        cursor_valid=bool(latest and latest.get('cursor_valid',True))
+        cursor=(latest['cursor_u'],latest['cursor_v']) if cursor_valid else (0.,0.)
         held=tuple(row['held_before'])
-        state=ActionState(cursor_uv=cursor,cursor_position_valid=bool(eligible),held=held,owned=held,
-                          supported=(True,)+(False,)*62,last_executed=(0.,0.,0.))
+        state=ActionState(cursor_uv=cursor,cursor_position_valid=cursor_valid,cursor_visible=bool(latest and latest.get('cursor_visible',True)),
+                          width=latest.get('client_width',256) if latest else 256,height=latest.get('client_height',256) if latest else 256,held=held,owned=held,
+                          supported=(False,)*63 if episode['replay'].source_kind=='window_capture' else (True,)+(False,)*62,
+                          kind='SOURCE_MISSING' if episode['replay'].source_kind=='window_capture' else 'STATE',last_executed=(0.,0.,0.))
         sample=self.assembler.assemble(eid,decision,frames,lambda fid:self.frame_image(eid,fid),
             goal_text=episode['replay'].frames[0]['goal_text'],state=state)
         steps=[]; mask=[]
         for future in range(self.horizon):
-            j=tick+future; valid=j<len(episode['signals']) and j*50_000_000<=episode['terminal_ns']
+            j=tick+future; valid=j<len(episode['signals']) and episode['signals'][j]['decision_ns']<=episode['terminal_ns']
             label=episode['signals'][j] if j<len(episode['signals']) else None
             valid=bool(valid and label['loss_mask'])
             if valid:

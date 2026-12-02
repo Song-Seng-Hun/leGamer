@@ -38,6 +38,8 @@ class ReplayEnv:
         rows=pq.read_table(marker).to_pylist()
         if len(rows)!=1 or rows[0]['episode_id']!=episode_id or not rows[0]['finalized']: raise ValueError('invalid commit marker')
         self.marker=rows[0]
+        self.source_kind=self.marker.get('source_kind','synthetic')
+        if self.source_kind not in ('synthetic','window_capture'):raise ValueError('unsupported episode source')
         if 'video_json' not in self.marker: raise ValueError('unsupported pre-profile Step1 format')
         self.video=json.loads(self.marker['video_json'])
         if self.video!=video_settings(self.video['video_profile'],self.video['crf']):
@@ -45,6 +47,7 @@ class ReplayEnv:
         meta=json.loads(self.marker['meta_json'])
         meta['optional_streams']={k:StreamSettings(**v) for k,v in meta['optional_streams'].items()}
         self.meta=EpisodeMeta(**meta)
+        if (self.source_kind=='window_capture')!=(self.meta.task_type=='window_capture'):raise ValueError('episode source/task mismatch')
         if self.meta.episode_id!=episode_id: raise ValueError('episode metadata FK')
         expected=[f'{folder}/{episode_id}.{ext}' for folder,ext in (
             ('videos/screen','mp4'),('frames/screen','parquet'),('signals','parquet'),
@@ -81,7 +84,7 @@ class ReplayEnv:
         for i,r in enumerate(self.raw):
             if r.episode_id!=episode_id or r.sequence!=i or r.event_id in ids or r.available_ns<previous:
                 raise ValueError('raw PK/order mismatch')
-            if r.occurred_ns%1_000_000: raise ValueError('synthetic replay expects exact codec milliseconds')
+            if self.source_kind=='synthetic' and r.occurred_ns%1_000_000: raise ValueError('synthetic replay expects exact codec milliseconds')
             ids.add(r.event_id); previous=r.available_ns
 
     def observations(self):
@@ -92,11 +95,14 @@ class ReplayEnv:
             if hashlib.sha256(image.transpose(1,2,0).tobytes()).hexdigest()!=r['decoded_image_sha256']:
                 raise ValueError('decoded frame checksum mismatch')
             yield UIObservation(image,r['goal_text'],f"{r['target_version']}:f{r['env_frame_seq']}",r['env_frame_seq'],r['target_version'],
-                                True,True,(r['cursor_u'],r['cursor_v']))
+                                r.get('cursor_visible',True),r.get('cursor_valid',True),(r['cursor_u'] or 0.,r['cursor_v'] or 0.))
             count+=1
         if count!=len(self.frames): raise ValueError('missing video frames')
 
     def validate(self):
+        if self.source_kind=='window_capture':
+            count=sum(1 for _ in self.observations())
+            return dict(frames_valid=True,frame_count=count,event_count=len(self.raw),synthetic_replay=False)
         env=SyntheticUIEnv(); env.reset(self.meta.seed,self.meta.split,self.meta.task_type)
         min_psnr=float('inf'); sum_mae=0.; exact=True
         for i,obs in enumerate(self.observations()):

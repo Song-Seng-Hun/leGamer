@@ -1,0 +1,177 @@
+"""Read-only Windows capture boundary. No desktop capture or input synthesis."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import ctypes as C
+from ctypes import wintypes as W
+import os
+from typing import Protocol
+import numpy as np
+from PIL import Image
+from ..core.schema import ns
+
+
+@dataclass(frozen=True)
+class WindowState:
+    hwnd: int
+    pid: int
+    valid: bool = True
+    visible: bool = True
+    minimized: bool = False
+    foreground: bool = True
+    width: int = 0
+    height: int = 0
+    origin_x: int = 0
+    origin_y: int = 0
+    cursor_x: int | None = None
+    cursor_y: int | None = None
+    cursor_visible: bool = False
+
+    @property
+    def geometry(self):
+        return self.width,self.height,self.origin_x,self.origin_y
+
+    def rejection(self,pid):
+        if not self.valid or self.pid!=pid:return 'window_closed_or_replaced'
+        if self.minimized:return 'minimized'
+        if not self.visible:return 'hidden'
+        if self.width<2 or self.height<2:return 'empty_client'
+        if not self.foreground:return 'focus_lost'
+        return None
+
+    def cursor_metadata(self):
+        inside=(self.cursor_x is not None and self.cursor_y is not None and
+                self.origin_x<=self.cursor_x<self.origin_x+self.width and
+                self.origin_y<=self.cursor_y<self.origin_y+self.height)
+        valid=bool(inside and self.cursor_visible)
+        return dict(client_width=self.width,client_height=self.height,
+            client_origin_x=self.origin_x,client_origin_y=self.origin_y,
+            cursor_u=(self.cursor_x-self.origin_x)/(self.width-1) if valid else None,
+            cursor_v=(self.cursor_y-self.origin_y)/(self.height-1) if valid else None,
+            cursor_valid=valid,cursor_in_client=bool(inside),cursor_visible=self.cursor_visible)
+
+
+class CaptureBackend(Protocol):
+    def status(self,hwnd:int)->WindowState: ...
+    def capture_client(self,state:WindowState)->np.ndarray: ...
+
+
+class QPCClock:
+    def __init__(self):
+        if os.name!='nt':raise OSError('QPC requires Windows')
+        self.kernel=C.WinDLL('kernel32',use_last_error=True)
+        for name in ('QueryPerformanceFrequency','QueryPerformanceCounter'):
+            fn=getattr(self.kernel,name);fn.argtypes=[C.POINTER(C.c_longlong)];fn.restype=W.BOOL
+        value=C.c_longlong()
+        if not self.kernel.QueryPerformanceFrequency(C.byref(value)) or value.value<=0:raise C.WinError(C.get_last_error())
+        self.frequency=value.value
+        if not self.kernel.QueryPerformanceCounter(C.byref(value)):raise C.WinError(C.get_last_error())
+        self.origin_ticks=value.value;self.last_ns=0
+
+    def now_ns(self):
+        value=C.c_longlong()
+        if not self.kernel.QueryPerformanceCounter(C.byref(value)):raise C.WinError(C.get_last_error())
+        result=(value.value-self.origin_ticks)*1_000_000_000//self.frequency
+        ns(result)
+        if result<self.last_ns:raise RuntimeError('QPC went backwards')
+        self.last_ns=result;return result
+
+    def metadata(self):return dict(kind='qpc',frequency=self.frequency,origin_ticks=self.origin_ticks)
+
+
+class Win32Backend:
+    """PrintWindow to private DIB. A failed render is a drop, never a screen fallback."""
+    def __init__(self):
+        if os.name!='nt':raise OSError('Win32 capture requires Windows')
+        self.u=C.WinDLL('user32',use_last_error=True);self.g=C.WinDLL('gdi32',use_last_error=True)
+        signatures={
+            'IsWindow':([W.HWND],W.BOOL),'IsWindowVisible':([W.HWND],W.BOOL),'IsIconic':([W.HWND],W.BOOL),
+            'GetForegroundWindow':([],W.HWND),'GetClientRect':([W.HWND,C.POINTER(W.RECT)],W.BOOL),
+            'ClientToScreen':([W.HWND,C.POINTER(W.POINT)],W.BOOL),
+            'GetWindowThreadProcessId':([W.HWND,C.POINTER(W.DWORD)],W.DWORD),
+            'GetWindowTextLengthW':([W.HWND],C.c_int),'GetWindowTextW':([W.HWND,W.LPWSTR,C.c_int],C.c_int),
+            'GetDC':([W.HWND],W.HDC),'ReleaseDC':([W.HWND,W.HDC],C.c_int),
+            'PrintWindow':([W.HWND,W.HDC,W.UINT],W.BOOL),'GetAncestor':([W.HWND,W.UINT],W.HWND),
+        }
+        for name,(args,result) in signatures.items():
+            fn=getattr(self.u,name);fn.argtypes=args;fn.restype=result
+        self.callback_type=C.WINFUNCTYPE(W.BOOL,W.HWND,W.LPARAM)
+        self.u.EnumWindows.argtypes=[self.callback_type,W.LPARAM];self.u.EnumWindows.restype=W.BOOL
+        self.u.SetThreadDpiAwarenessContext.argtypes=[C.c_void_p];self.u.SetThreadDpiAwarenessContext.restype=C.c_void_p
+        class CursorInfo(C.Structure):
+            _fields_=[('cbSize',W.DWORD),('flags',W.DWORD),('hCursor',W.HANDLE),('ptScreenPos',W.POINT)]
+        self.CursorInfo=CursorInfo;self.u.GetCursorInfo.argtypes=[C.POINTER(CursorInfo)];self.u.GetCursorInfo.restype=W.BOOL
+        for name,args,result in (
+            ('CreateCompatibleDC',[W.HDC],W.HDC),('DeleteDC',[W.HDC],W.BOOL),
+            ('SelectObject',[W.HDC,W.HANDLE],W.HANDLE),('DeleteObject',[W.HANDLE],W.BOOL),
+            ('CreateDIBSection',[W.HDC,C.c_void_p,W.UINT,C.POINTER(C.c_void_p),W.HANDLE,W.DWORD],W.HANDLE)):
+            fn=getattr(self.g,name);fn.argtypes=args;fn.restype=result
+
+    @contextmanager
+    def dpi(self):
+        previous=self.u.SetThreadDpiAwarenessContext(C.c_void_p(-4))
+        if not previous:raise C.WinError(C.get_last_error())
+        try:yield
+        finally:self.u.SetThreadDpiAwarenessContext(previous)
+
+    def status(self,hwnd):
+        with self.dpi():
+            if not self.u.IsWindow(hwnd):return WindowState(hwnd,0,valid=False)
+            pid=W.DWORD();self.u.GetWindowThreadProcessId(hwnd,C.byref(pid))
+            rect=W.RECT();point=W.POINT();ci=self.CursorInfo();ci.cbSize=C.sizeof(ci)
+            if not self.u.GetClientRect(hwnd,C.byref(rect)) or not self.u.ClientToScreen(hwnd,C.byref(point)):
+                return WindowState(hwnd,pid.value,valid=False)
+            cursor=bool(self.u.GetCursorInfo(C.byref(ci)))
+            return WindowState(hwnd,pid.value,visible=bool(self.u.IsWindowVisible(hwnd)),minimized=bool(self.u.IsIconic(hwnd)),
+                foreground=self.u.GetForegroundWindow()==hwnd,width=rect.right-rect.left,height=rect.bottom-rect.top,
+                origin_x=point.x,origin_y=point.y,cursor_x=ci.ptScreenPos.x if cursor else None,
+                cursor_y=ci.ptScreenPos.y if cursor else None,cursor_visible=bool(cursor and ci.flags&1))
+
+    def list_windows(self):
+        result=[]
+        def visit(hwnd,unused):
+            state=self.status(hwnd)
+            if state.visible:
+                size=self.u.GetWindowTextLengthW(hwnd)+1;title=C.create_unicode_buffer(size)
+                self.u.GetWindowTextW(hwnd,title,size)
+                result.append(dict(hwnd=int(hwnd),title=title.value,pid=state.pid,
+                    client_rect=state.geometry,visible=state.visible,minimized=state.minimized))
+            return True
+        callback=self.callback_type(visit)
+        if not self.u.EnumWindows(callback,0):raise C.WinError(C.get_last_error())
+        return result
+
+    def capture_client(self,state):
+        current=self.status(state.hwnd)
+        if current.rejection(state.pid) or current.geometry!=state.geometry:raise OSError('target not admitted for capture')
+        return self._render_client(current)
+
+    def _render_client(self,state):
+        # Test-only direct render is used solely for a self-owned HWND when focus is contested.
+        class BitmapHeader(C.Structure):
+            _fields_=[('size',W.DWORD),('width',W.LONG),('height',W.LONG),('planes',W.WORD),
+                ('bits',W.WORD),('compression',W.DWORD),('image_size',W.DWORD),('xppm',W.LONG),
+                ('yppm',W.LONG),('used',W.DWORD),('important',W.DWORD)]
+        class BitmapInfo(C.Structure):_fields_=[('header',BitmapHeader),('colors',W.DWORD*3)]
+        with self.dpi():
+            dc=self.u.GetDC(state.hwnd)
+            if not dc:raise C.WinError(C.get_last_error())
+            memory=None;bitmap=None;previous=None
+            try:
+                memory=self.g.CreateCompatibleDC(dc)
+                if not memory:raise C.WinError(C.get_last_error())
+                info=BitmapInfo();info.header=BitmapHeader(C.sizeof(BitmapHeader),state.width,-state.height,1,32,0,0,0,0,0,0)
+                bits=C.c_void_p();bitmap=self.g.CreateDIBSection(dc,C.byref(info),0,C.byref(bits),None,0)
+                if not bitmap or not bits.value:raise C.WinError(C.get_last_error())
+                previous=self.g.SelectObject(memory,bitmap)
+                if not previous or previous==C.c_void_p(-1).value:raise C.WinError(C.get_last_error())
+                C.memset(bits,0,state.width*state.height*4)
+                if not self.u.PrintWindow(state.hwnd,memory,3):raise OSError('PrintWindow client render failed')
+                raw=C.string_at(bits,state.width*state.height*4)
+                rgb=np.frombuffer(raw,np.uint8).reshape(state.height,state.width,4)[:,:,:3][:,:,::-1]
+                resized=Image.fromarray(rgb).resize((256,256),Image.Resampling.BILINEAR)
+                return np.asarray(resized,dtype=np.uint8).transpose(2,0,1).copy()
+            finally:
+                if previous and previous!=C.c_void_p(-1).value:self.g.SelectObject(memory,previous)
+                if bitmap:self.g.DeleteObject(bitmap)
+                if memory:self.g.DeleteDC(memory)
+                self.u.ReleaseDC(state.hwnd,dc)

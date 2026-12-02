@@ -267,7 +267,7 @@ class EpisodeMeta:
     def __post_init__(self):
         identity(self.dataset_id,self.episode_id,self.session_epoch,self.task_id)
         ns(self.start_ns); ns(self.end_ns); ActionProfile(self.profile)
-        if self.end_ns<self.start_ns or type(self.seed) is not int or self.split not in ('train','eval') or self.task_type not in ('click','toggle','drag'):
-            raise ValueError('invalid synthetic episode')
+        if self.end_ns<self.start_ns or type(self.seed) is not int or self.split not in ('train','eval') or self.task_type not in ('click','toggle','drag','window_capture'):
+            raise ValueError('invalid episode metadata')
         if set(self.optional_streams)!=set(OPTIONAL_STREAMS) or any(not isinstance(s,StreamSettings) for s in self.optional_streams.values()):
             raise ValueError('all optional stream settings required')

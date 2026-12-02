@@ -178,3 +178,18 @@ conversion at the H-nets boundary is explicit. The pilot records 80 optimizer
 attempts, including AMP skips, and reports held-out loss separately from virtual
 closed-loop success/false clicks/holds, inference latency and peak VRAM. Virtual
 20Hz time is not a claim that wall-clock inference meets a 50ms deadline.
+
+## Windows selected-window capture (Step 3)
+
+Install the optional `capture` dependencies and provide a working CPU FFmpeg executable through `LEGAMER_FFMPEG`.
+
+```powershell
+python scripts/record_window.py --list-windows
+python scripts/record_window.py --hwnd 0x123456 --output-dir E:\datasets\sandbox-session --duration 30 --segment-frames 120
+```
+
+Pick your local sandbox HWND explicitly, or use `--title-contains` (exactly one match required). The target must remain visible, non-minimized and foreground. Focus loss or client geometry changes discard the current observation and split continuity. Capture failures stop that observation; there is no desktop/screen fallback. `PrintWindow` can block or return black content in unsupported GPU-rendered applications.
+
+Default recording is **screen only**: no keyboard/mouse hooks, audio, microphone or webcam. The optional `InputObserver` interface accepts explicitly supplied, HWND/PID/epoch-bound physical observations; it has no native global-hook implementation in v0.1. Capture segments have `source_kind=window_capture`, physical client geometry and cursor validity. All action loss masks are false (`SOURCE_MISSING` state), so screen-only frames never become expert KEEP labels.
+
+Segments reuse the Step1 H.264 yuv420p CRF20/GOP10/bf0 and fixed 30dB PSNR gate. Session QPC nanoseconds are authoritative; MP4 PTS indexes stored frames, not real-time cadence. `sessions/*.jsonl` records drops and continuity. Completed `meta/episodes` markers expose only fully verified assets; `.pending` and a stale `.writer.lock` after a killed process require explicit operator reconciliation. Do not automatically delete pending media or steal a writer lock. `ReplayEnv.validate()` checks capture media integrity, without claiming synthetic dynamics replay.

@@ -136,6 +136,9 @@ class EpisodeRecorder:
                 action_json=json.dumps(asdict(step),ensure_ascii=False) if step else None))
         return rows
 
+    def _marker_fields(self):
+        return {}
+
     def finalize(self):
         try:
             return self._finalize()
@@ -190,7 +193,7 @@ class EpisodeRecorder:
         tmp=self.stage/'tasks.parquet'; write_table(tmp,rows); os.replace(tmp,tasks)
         meta=asdict(replace(self.meta,end_ns=self.frames[-1]['available_ns']))
         marker=dict(episode_id=self.episode_id,finalized=True,meta_json=json.dumps(meta),assets_json=json.dumps(manifest),
-                    frame_count=len(self.frames),event_count=len(self.raw),video_json=json.dumps(self.video))
+                    frame_count=len(self.frames),event_count=len(self.raw),video_json=json.dumps(self.video),**self._marker_fields())
         tmp=self.stage/'episode.parquet'; write_table(tmp,[marker])
         target=self.root/'meta'/'episodes'/f'{self.episode_id}.parquet'; target.parent.mkdir(parents=True,exist_ok=True)
         self.rgb.unlink()  # Temporary raw media is not part of the committed dataset.
