@@ -215,3 +215,59 @@ Esc, Ctrl+C or closing the sandbox requests STOP. Physical input yields control.
 **Native limits:** SendInput is global. Strict foreground gating also applies to cleanup; if focus/UIPI/driver failure prevents an owned key-up, `pending_cleanup` remains nonempty and the CLI exits 2. Refocus the own sandbox before closing/retrying host cleanup. Never declare those holds released. Process hard-kill, OS/API failure, a focus switch racing the OS dispatch, or a failed native hook are not covered by a same-process guarantee. No native input or live hook installation was exercised in pytest; that separate supervised validation and independent review remain pending. Do not use this version on important applications.
 
 Tests set `LEGAMER_TEST_NO_OS_INPUT=1`, prohibiting real native input/hook startup even in child processes. Structural tests use explicit API stubs. `capture/` stays read-only and unchanged.
+
+## Step 5: Windows tray and input HUD
+
+```powershell
+python scripts/legamer_tray.py --demo-hud
+python scripts/legamer_tray.py --output-dir E:\datasets\legamer_ui
+```
+
+The first command is an animated preview: it creates no recording or native input
+resources. The normal command stays in the tray; nothing opens at startup.
+Left- or right-click the icon for a plain system menu, choose 대상 창 선택 ▸ a
+window, then 녹화 / 재개. Ctrl+Shift+F9 records/resumes, F10 saves/stops, F11 discards
+only the current uncommitted segment, and F12 pauses immediately. All shortcuts
+include Ctrl+Shift; unavailable global shortcuts are reported in the tray tooltip.
+The mouse side button also toggles recording (옆 버튼으로 녹화 ▸ 위 = X2 default,
+아래 = X1, 끔): a press records when idle and saves while recording or paused, once
+per press with a 400 ms lockout. It is polled, not hooked, so the game still receives the button.
+Previously committed segments survive discard. Clicking the tray pauses the
+focus-gated recorder; returning to the target starts a new segment. Closing from
+종료 saves the remaining segment before exiting.
+
+Two overlays appear only while recording (hidden at idle, after save/discard, on
+emergency stop and on error; the demo starts recording so it still shows them), both without a background card: a
+bottom-center subtitle strip (outlined text, nothing drawn when there is no live
+text) and a bottom-right input cluster (left-hand block Esc–5 / Tab–T / Caps–G /
+Shift–V / Ctrl Alt Space, mouse L/R/wheel/X1/X2, fading motion arrow, recording
+dot). Idle keys are faint outlines and held keys glow; other keys (F-keys,
+arrows, Enter, ...) flash as small text. The cluster fades after 2 s without
+input. Size variants A/B/C: `InputOverlay(..., variant='A')` (default A, user pick 2026-12-02). The
+input cluster is a **read-only polling preview**, not recorded expert input
+labels. Wheel notches cannot be polled, so the wheel flash has no live source yet.
+`TrayApp.feed_subtitle(TextEvent, now_ns)` provides a live-STT display slot with
+revision/retraction handling; no ASR engine is started.
+
+The tray menu's "기록할 항목" submenus pick system audio (off/on), mic
+(off / text only / audio+text) and webcam (off / face rig only / video+face rig).
+They are saved to `%LOCALAPPDATA%\legamer\recording_prefs.json` only: the capture
+path is still screen-only, and these media pipelines connect in the next
+milestone. The demo never writes this file. Qt dependencies are optional (`ui`
+extra) and isolated under `ui/`.
+
+On Windows, each overlay verifies `WDA_EXCLUDEFROMCAPTURE` and click-through/no-focus
+styles before display. If protection fails, it stays hidden and reports the
+failure in the tray tooltip; restart to retry. Windows display affinity is not
+an absolute guarantee for every third-party capture implementation. Native
+protection and global-shortcut behavior still need an interactive Windows smoke
+check. Automated UI tests use offscreen widgets and stub Win32 APIs.
+
+For a safe exported preview:
+```powershell
+$env:QT_QPA_PLATFORM='offscreen'
+$env:LEGAMER_TEST_NO_OS_INPUT='1'
+python scripts/legamer_tray.py --demo-hud --export-preview E:\preview.png --quit-after 1
+```
+The export paints a mock game scene under the real overlay widgets; add
+`--preview-empty-subtitle` to check that the subtitle strip vanishes.

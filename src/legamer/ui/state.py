@@ -1,0 +1,132 @@
+"""Qt-free state and single-I/O-owner recording bridge."""
+from dataclasses import dataclass,field
+from enum import Enum
+import math,threading,time
+from ..core.schema import TextEvent,asof_text
+
+class TrayStatus(str,Enum):
+    IDLE='idle';RECORDING='recording';PAUSED_FOCUS='paused_focus';EXECUTING='executing';ERROR='error'
+
+def overlays_wanted(state):
+    """Game overlays show only during a live recording (incl. a focus pause), never at idle, emergency stop or error."""
+    return bool(state.get('active')) and not state.get('emergency') and state.get('status') in (TrayStatus.RECORDING.value,TrayStatus.PAUSED_FOCUS.value)
+
+def fading(since_ns,now_ns,window_ns):
+    """1.0 at `since_ns`, linear to 0 after `window_ns`."""
+    return max(0.,1-max(0,now_ns-since_ns)/window_ns)
+
+@dataclass
+class InputHudState:
+    pressed:set=field(default_factory=set)
+    vector:tuple=(0.,0.)
+    motion_ns:int=0
+    focused:bool=False
+    status:TrayStatus=TrayStatus.IDLE
+    decay_ns:int=250_000_000
+    seen_ns:dict=field(default_factory=dict)   # key -> last monotonic ns it was seen held
+    wheel_ns:dict=field(default_factory=dict)  # 'up'/'down' -> last notch
+    input_ns:int=0                             # last press, motion or wheel notch
+    def press(self,key,now_ns=None):
+        now=time.monotonic_ns() if now_ns is None else now_ns
+        self.pressed.add(key);self.seen_ns[key]=now;self.input_ns=now
+    def release(self,key):self.pressed.discard(key)
+    def set_pressed(self,keys,now_ns):
+        """Replace the held set from one poll; held keys refresh activity and their last-seen time."""
+        self.pressed=set(keys)
+        for key in self.pressed:self.seen_ns[key]=now_ns
+        if self.pressed:self.input_ns=now_ns
+    def wheel(self,direction,now_ns):
+        if direction not in ('up','down'):raise ValueError('wheel direction must be up or down')
+        self.wheel_ns[direction]=now_ns;self.input_ns=now_ns
+    def clear(self):
+        self.pressed.clear();self.vector=(0.,0.);self.motion_ns=0;self.seen_ns.clear();self.wheel_ns.clear();self.input_ns=0
+    def motion(self,dx,dy,now_ns):
+        if not all(math.isfinite(v) for v in (dx,dy)):raise ValueError('finite vector required')
+        self.vector=(self.vector[0]*.3+dx*.7,self.vector[1]*.3+dy*.7);self.motion_ns=now_ns;self.input_ns=now_ns
+    def idle_ns(self,now_ns):return 0 if self.pressed else max(0,now_ns-self.input_ns)
+    def recent(self,now_ns,window_ns,exclude=()):
+        """Keys held now (1.0) or released within `window_ns` (fading), newest first; drops expired entries."""
+        for key in [k for k,t in self.seen_ns.items() if k not in self.pressed and now_ns-t>=window_ns]:del self.seen_ns[key]
+        rows=[(t,k) for k,t in self.seen_ns.items() if k not in exclude]
+        return [(k,1. if k in self.pressed else fading(t,now_ns,window_ns)) for t,k in sorted(rows,reverse=True)]
+    def wheel_flash(self,direction,now_ns,window_ns):
+        return fading(self.wheel_ns[direction],now_ns,window_ns) if direction in self.wheel_ns else 0.
+    def current_vector(self,now_ns):
+        age=max(0,now_ns-self.motion_ns)
+        if age>=self.decay_ns:return (0.,0.)
+        fade=1-age/self.decay_ns;return (self.vector[0]*fade,self.vector[1]*fade)
+
+@dataclass
+class SubtitleState:
+    active:bool=False
+    text:str=''
+    status:str='final'
+    rows:list=field(default_factory=list)
+    episode_id:str|None=None
+    visible:bool=False
+    def feed(self,event:TextEvent,now_ns):
+        if self.episode_id is not None and event.episode_id!=self.episode_id:raise ValueError('cross-episode subtitle')
+        if event.origin!='live_stt' or event.available_ns is None:raise ValueError('only live STT belongs in subtitle feed')
+        if any(e.text_event_id==event.text_event_id for e in self.rows):return
+        if len(self.rows)>=1024:raise ValueError('subtitle preview buffer full; clear before next utterance')
+        self.episode_id=event.episode_id;self.rows.append(event)
+        try:self.refresh(now_ns)
+        except ValueError:self.rows.pop();raise
+    def refresh(self,now_ns):
+        selected=asof_text(self.rows,self.episode_id,now_ns) if self.episode_id else ()
+        if not self.active:self.text='';self.visible=False;return
+        eligible=[e for e in self.rows if e.available_ns<=now_ns]
+        if not eligible:self.text='';self.visible=False;return
+        newest=max(eligible,key=lambda e:(e.available_ns,e.revision_seq))
+        self.text='' if newest.status=='retracted' else newest.text;self.status=newest.status;self.visible=bool(self.text)
+    def set_active(self,active,now_ns=0):self.active=bool(active);self.refresh(now_ns)
+    def clear(self):self.rows.clear();self.episode_id=None;self.text='';self.visible=False
+
+class SessionController:
+    """Sync methods belong to one I/O worker. GUI may set the Emergency Event."""
+    def __init__(self,output_dir,*,backend=None,clock_factory=None,session_factory=None,executor=None):
+        self.output_dir=output_dir;self.backend=backend;self.clock_factory=clock_factory;self.session_factory=session_factory
+        self.executor=executor;self.session=None;self.target=None;self.target_pid=None;self.status=TrayStatus.IDLE;self.error=''
+        self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0
+    def select_target(self,hwnd):
+        if self.session is not None:raise RuntimeError('stop recording before changing target')
+        state=self.backend.status(hwnd)
+        if not state.valid:raise ValueError('invalid selected window')
+        self.target=hwnd;self.target_pid=state.pid;return state
+    def list_windows(self):return self.backend.list_windows()
+    def start(self):
+        if self.session is not None:
+            self.emergency.clear();return
+        if self.target is None:raise ValueError('select a target window')
+        selected=self.backend.status(self.target)
+        if not selected.valid or selected.pid!=self.target_pid:raise ValueError('selected window was replaced; select it again')
+        from .session import UiCaptureSession
+        from ..capture.backend import QPCClock
+        factory=self.session_factory or UiCaptureSession;clock=(self.clock_factory or QPCClock)()
+        self.session=factory(self.output_dir,self.target,backend=self.backend,clock=clock)
+        self.emergency.clear();self.error='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING
+    def request_emergency(self):
+        self.emergency.set()
+        if self.executor is not None:self.executor.request_stop('stopped')
+    def poll(self):
+        if self.session is None or self.status==TrayStatus.ERROR:return
+        if self.emergency.is_set():
+            if self.session.discontinuity!='emergency':self.session._drop('emergency')
+            self.status=TrayStatus.PAUSED_FOCUS;return
+        try:
+            accepted=self.session.poll();self.status=TrayStatus.RECORDING if accepted else TrayStatus.PAUSED_FOCUS
+        except Exception as error:self.status=TrayStatus.ERROR;self.error=str(error)
+        self.last_drop_count=self.session.drop_count;self.last_segments=getattr(self.session,'committed_count',self.session.segment_index)
+    def stop(self):
+        if self.session is None:self.status=TrayStatus.IDLE;return
+        session=self.session
+        try:session.close()
+        finally:
+            self.last_drop_count=session.drop_count;self.last_segments=getattr(session,'committed_count',session.segment_index)
+            self.session=None;self.status=TrayStatus.IDLE
+    def cancel(self):
+        if self.session is None:return None
+        discarded=self.session.cancel_current_segment();self.stop();return discarded
+    def snapshot(self):
+        return dict(status=self.status.value,target=self.target,target_pid=self.target_pid,error=self.error,drop_count=self.last_drop_count,
+            segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set())

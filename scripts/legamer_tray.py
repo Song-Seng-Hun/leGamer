@@ -1,0 +1,25 @@
+"""Windows tray recorder; --demo-hud previews without capture, hooks or STT service."""
+import argparse,sys
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output-dir',type=Path,default=Path('E:/datasets/legamer_ui'))
+    parser.add_argument('--demo-hud',action='store_true');parser.add_argument('--export-preview',type=Path)
+    parser.add_argument('--quit-after',type=float)
+    parser.add_argument('--preview-empty-subtitle',action='store_true',help='export the preview with no live subtitle')
+    args=parser.parse_args()
+    if (args.export_preview or args.quit_after is not None) and not args.demo_hud:parser.error('preview export/timed exit require --demo-hud')
+    if args.preview_empty_subtitle and not args.export_preview:parser.error('--preview-empty-subtitle requires --export-preview')
+    from PyQt5.QtWidgets import QApplication
+    from PyQt5.QtCore import QTimer
+    from legamer.ui.app import TrayApp
+    application=QApplication(sys.argv[:1]);shell=TrayApp(args.output_dir,demo=args.demo_hud)
+    if args.export_preview:
+        args.export_preview.parent.mkdir(parents=True,exist_ok=True)
+        extra={'subtitle_text':''} if args.preview_empty_subtitle else {}
+        QTimer.singleShot(100,lambda:shell.export_preview(args.export_preview,**extra))
+    if args.quit_after is not None:QTimer.singleShot(max(200,int(args.quit_after*1000)),application.quit)
+    raise SystemExit(application.exec_())
+if __name__=='__main__':main()
