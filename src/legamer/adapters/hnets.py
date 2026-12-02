@@ -143,11 +143,13 @@ class HNetBCPolicy(nn.Module):
     Frozen text LM stays FP32/eval. Caller uses CUDA FP16 autocast. Synthetic UI
     exposes LMB only; profile conversion is an explicit old-H-nets boundary.
     """
-    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit'):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center'):
         super().__init__()
         self.lm=lm.requires_grad_(False).eval()
         d=lm.cfg.center.dim
         if vision_backend not in ('hit','conv_precision','hit_precision'):raise ValueError('unknown vision backend')
+        if mem_placement not in ('pre_center','post_center'):raise ValueError('invalid memory placement')
+        self.mem_placement=mem_placement
         self.vision_backend=vision_backend
         self.vision=HiTPrecisionBridge(d) if vision_backend=='hit_precision' else ConvVisionBridge(d) if vision_backend=='conv_precision' else VisionHiTEncoder(vision_cfg or VisionHiTConfig(patch_size=32,d_lv1=64,d_lv2=96,d_lv3=d,
             heads_lv1=4,heads_lv2=4,heads_lv3=16,num_slots=2,window_size=2,ffn_mult=2.))
@@ -165,6 +167,8 @@ class HNetBCPolicy(nn.Module):
             self.goal_text_projection=nn.Linear(lm.embed.embedding_dim,64)
             self.goal_projection=nn.Linear(64,d)
         self.memory=RecurrentSlots(d,num_mem_tokens);self.num_mem_tokens=num_mem_tokens
+        if mem_placement=='post_center' and num_mem_tokens:
+            nn.init.zeros_(self.memory.read_scale)
         self.reset_count=0;self.reset_history=deque(maxlen=64);self._in_chunk=False;self.profile_latency=False
         self.reset_memory()
 
@@ -211,13 +215,13 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit'):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center'):
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend).to(device)  # No half conversion: lattice weights must stay FP32.
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,mem_placement=mem_placement).to(device)  # No half conversion: lattice weights must stay FP32.
         model.reset_memory();model.source_step=checkpoint['step']
         return model
 
@@ -285,16 +289,31 @@ class HNetBCPolicy(nn.Module):
             tokens=torch.cat([tokens,spatial],1)
         tokens=tokens+goal_token
         timing['vision']+=(self._clock()-mark)*1000
-        mark=self._clock();tokens=self.memory.read(tokens,self.mem_state);timing['memory']+=(self._clock()-mark)*1000
+        mark=self._clock()
+        if self.mem_placement=='pre_center':tokens=self.memory.read(tokens,self.mem_state)
+        timing['memory']+=(self._clock()-mark)*1000
         mark=self._clock()
         action_token=self.action.central_adapter.project(self.action.state_encoder([state]))
         self.session.consume_aligned_slot({'vision':tokens,'action':action_token},self.session.stamp(at_ms,source='window'),idle_modalities=('audio',))
         self.session.consume_action(state,self.session.stamp(at_ms,source='snapshot'))
         hidden=self.session.action_readout()+goal_token
         timing['center']+=(self._clock()-mark)*1000
-        mark=self._clock();self.mem_state=self.memory.write(hidden,self.mem_state);timing['memory']+=(self._clock()-mark)*1000
+        mark=self._clock()
+        if self.mem_placement=='post_center':hidden=self.read_write_memory(hidden)
+        else:self.mem_state=self.memory.write(hidden,self.mem_state)
+        timing['memory']+=(self._clock()-mark)*1000
         timing['total']=(self._clock()-started)*1000;self.last_timings=timing
         return hidden,state
+
+    def read_write_memory(self,base_hidden):
+        """Post-center causal residual. Shared by live inference and cached TBPTT.
+
+        The current base writes only NEXT tick's state; it never writes its own
+        residual back into the frozen center or the next memory update.
+        """
+        hidden=self.memory.read(base_hidden,self.mem_state)
+        self.mem_state=self.memory.write(base_hidden,self.mem_state)
+        return hidden
 
     def loss(self,sample):
         hidden,state=self.features(sample)
