@@ -238,9 +238,16 @@ class ExecutionReceipt:
     actual_ns: int
     executed_step_ids: Tuple[str,...] = ()
     reason: Optional[str] = None
+    accepted: Optional[bool] = None
+    driver_calls: Tuple[dict,...] = ()
+    observed_effect: Optional[dict] = None
+    driver_kind: str = ''
     def __post_init__(self):
+        if self.accepted is not None and type(self.accepted) is not bool:raise ValueError('accepted must be bool or null')
+        if self.status=='executed' and self.accepted is False:raise ValueError('rejected proposal cannot execute')
+        if self.driver_calls and self.status!='executed':raise ValueError('driver calls require an executed receipt')
         identity(self.receipt_id,self.episode_id,self.proposal_id); ns(self.actual_ns)
-        if self.status not in ('accepted','rejected','executed','dropped'): raise ValueError('unknown receipt state')
+        if self.status not in ('proposed','accepted','rejected','executed','effect','dropped'): raise ValueError('unknown receipt state')
 
     def validate_proposal(self,p):
         if (p.proposal_id,p.episode_id)!=(self.proposal_id,self.episode_id): raise ValueError('receipt proposal FK')

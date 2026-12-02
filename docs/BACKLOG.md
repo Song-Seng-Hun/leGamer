@@ -77,3 +77,12 @@
 | **Selective transcript retention** | 실패·교정 구간 텍스트 보존은 사전 규칙으로만 적용 (사후 유리한 사례 선별 금지) |
 | **Evidence-linked plans** | 계획 추출 근거인 `text_event_id`/오디오 구간을 역추적해 잘못된 의도 추론 교정 |
 | **Task / participant / template splits** | UI 목표·화면 템플릿·사용자 중 어떤 일반화를 평가하는지 manifest에 명시 |
+
+## 6. 데스크톱 트레이 UX & 실시간 오버레이 HUD (Step 5)
+
+| 후보 | 얻는 것 / 검증할 조건 |
+|---|---|
+| **우측 하단 시스템 트레이 + 아이콘 컨트롤 바** | 긴 한글 메뉴 대신 0.1초 만에 인식되는 아이콘(`●` 녹화 / `■` 저장·중지 / `✕` 취소 / `⊞` 창 선택 / `🛑` 긴급 정지 / `🔊🎤📷` 옵셔널 트랙 토글)과 상태 색 표시(회색/빨강/노랑/파랑) + 전역 단축키 |
+| **하단 실시간 입력 HUD (Input Overlay)** | 녹화 중 눌린 키·마우스 버튼 하이라이트 및 마우스 이동 방향 화살표를 실시간 표시해 입력 기록 정상 여부를 눈으로 즉시 확인 |
+| **하단 실시간 STT 자막 바** | STT 활성화 시 `partial`(흐림) → `final`(선명) 텍스트를 하단 자막으로 표시 (`intents/text_events` 슬롯 연동) |
+| **클릭 통과 + 캡처 제외 오버레이** | `WS_EX_TRANSPARENT`로 게임 조작 비방해 + `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`로 오버레이가 학습용 녹화 영상에 절대 찍히지 않도록 차단 |

@@ -193,3 +193,25 @@ Pick your local sandbox HWND explicitly, or use `--title-contains` (exactly one 
 Default recording is **screen only**: no keyboard/mouse hooks, audio, microphone or webcam. The optional `InputObserver` interface accepts explicitly supplied, HWND/PID/epoch-bound physical observations; it has no native global-hook implementation in v0.1. Capture segments have `source_kind=window_capture`, physical client geometry and cursor validity. All action loss masks are false (`SOURCE_MISSING` state), so screen-only frames never become expert KEEP labels.
 
 Segments reuse the Step1 H.264 yuv420p CRF20/GOP10/bf0 and fixed 30dB PSNR gate. Session QPC nanoseconds are authoritative; MP4 PTS indexes stored frames, not real-time cadence. `sessions/*.jsonl` records drops and continuity. Completed `meta/episodes` markers expose only fully verified assets; `.pending` and a stale `.writer.lock` after a killed process require explicit operator reconciliation. Do not automatically delete pending media or steal a writer lock. `ReplayEnv.validate()` checks capture media integrity, without claiming synthetic dynamics replay.
+
+## Opt-in own-sandbox execution (Step 4, independent review pending)
+
+Default mode performs no OS input and does not create a native target:
+
+```powershell
+python scripts/eval_sandbox_exec.py --ledger E:\datasets\legamer-dry-run.jsonl
+```
+
+The following **live** command is for explicit, user-supervised evaluation only after independent review. It opens its own Tk sandbox; it cannot target an arbitrary external HWND. BOTH flags and a click on the sandbox's **Arm** button are required:
+
+```powershell
+python scripts/eval_sandbox_exec.py --allow-os-input --confirm-sandbox --ledger E:\datasets\legamer-live.jsonl
+```
+
+Esc, Ctrl+C or closing the sandbox requests STOP. Physical input yields control. The native monitor installs keyboard/mouse low-level hooks only while explicitly armed; own injected events are tagged, physical events only signal takeover, and keystroke text is not recorded. The demo uses one immutable 3-second host lease and permits LMB only. `game_raw_counts`, TEXT_COMMIT and policy Escape injection are unsupported. Native driver calls recheck HWND/PID, foreground, geometry, channel support and client bounds. Mouse clicks/wheel require observed acknowledgement of a commanded move.
+
+`VirtualExecutor` is the sole step compiler. Receipts distinguish proposed/accepted/actual dispatched calls/observed effect; absent observations remain null. Rejected and dry-run proposals have no executed records. `driver_kind=fake` means simulation, not OS success. Cancellation records dropped suffixes; release calls remain attributed to the proposal which owned that channel. Disk flush and effect callbacks run outside the execution safety lock. Host receipt errors stop further dispatch.
+
+**Native limits:** SendInput is global. Strict foreground gating also applies to cleanup; if focus/UIPI/driver failure prevents an owned key-up, `pending_cleanup` remains nonempty and the CLI exits 2. Refocus the own sandbox before closing/retrying host cleanup. Never declare those holds released. Process hard-kill, OS/API failure, a focus switch racing the OS dispatch, or a failed native hook are not covered by a same-process guarantee. No native input or live hook installation was exercised in pytest; that separate supervised validation and independent review remain pending. Do not use this version on important applications.
+
+Tests set `LEGAMER_TEST_NO_OS_INPUT=1`, prohibiting real native input/hook startup even in child processes. Structural tests use explicit API stubs. `capture/` stays read-only and unchanged.
