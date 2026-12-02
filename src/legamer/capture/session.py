@@ -24,7 +24,7 @@ class ObservedInput:
     def __post_init__(self):
         ns(self.occurred_ns);ns(self.available_ns)
         if self.available_ns<self.occurred_ns:raise ValueError('input available before observation')
-        if self.kind not in ('move','down','up','wheel'):raise ValueError('unsupported observed input')
+        if self.kind not in ('move','down','up','wheel','input_state','boundary','unsupported'):raise ValueError('unsupported observed input')
         if self.kind in ('down','up') and self.channel not in CHANNELS:raise ValueError('unknown input channel')
         if self.kind=='move' and (not isinstance(self.value,(tuple,list)) or len(self.value)!=2 or not all(math.isfinite(x) for x in self.value)):raise ValueError('invalid observed motion')
         if self.kind=='wheel' and not math.isfinite(self.value):raise ValueError('invalid wheel')
@@ -50,7 +50,7 @@ class WindowSegment(EpisodeRecorder):
         self.frames=[];self.outcomes=[];self.raw=[];self._closed=False;self._committed=False
         self.env=SimpleNamespace(goal_text=session.goal_text)
         self.meta=EpisodeMeta('window-capture',self.episode_id,session.session_id,
-            hashlib.sha256(session.goal_text.encode()).hexdigest()[:24],0,'train','window_capture',start_ns=start_ns,end_ns=start_ns)
+            hashlib.sha256(session.goal_text.encode()).hexdigest()[:24],0,session.split,'window_capture',start_ns=start_ns,end_ns=start_ns)
         self.info=session.info
         p=self.stage/'raw'/'events'/f'{self.episode_id}.jsonl';p.parent.mkdir(parents=True)
         self._raw_fp=p.open('x',encoding='utf-8',newline='\n')
@@ -69,9 +69,14 @@ class WindowSegment(EpisodeRecorder):
         row.update(video_index=index,pts=index,time_base_num=1,time_base_den=20,event_begin=begin,event_stop=len(self.raw),
             raw_image_sha256=hashlib.sha256(payload).hexdigest(),goal_text=self.env.goal_text,env_frame_seq=index,
             **state.cursor_metadata())
+        if self.owner.input_enabled:
+            row['input_observed_until_ns']=self.owner.observer.observed_until_ns
         self.frames.append(row);self.outcomes.append(dict(frame_id=row['frame_id'],task_done=False,state_json=None))
 
     def _signals(self):
+        if self.owner.input_enabled:
+            from ..core.window_labels import compile_window_labels
+            return compile_window_labels(self.raw,self.frames,start_ns=self.meta.start_ns,input_enabled=True)
         # Screen-only or optional raw observations are not executed expert labels.
         # Never silently turn absence/discontinuity into supervised KEEP targets.
         count=(self.frames[-1]['available_ns']-self.meta.start_ns)//50_000_000+1
@@ -92,6 +97,8 @@ class WindowSegment(EpisodeRecorder):
             clock=self.owner.clock.metadata(),hwnd=self.owner.hwnd,pid=self.owner.pid,
             drop_count_session=self.owner.drop_count,discontinuity=self.owner.discontinuity,
             input_capture_enabled=not isinstance(self.owner.observer,NoInputObserver),
+            supervised_input_enabled=self.owner.input_enabled,
+            labeler_version=self.owner.info['labeler_version'],compiler_config_id=self.owner.info.get('compiler_config_id'),
             tracks={k:'disabled' for k in self.meta.optional_streams})))
 
     def close(self):
@@ -103,18 +110,23 @@ class WindowSegment(EpisodeRecorder):
 
 class CaptureSession:
     def __init__(self,root,hwnd,*,backend,clock,observer=None,goal_text='',segment_max_frames=120,
-                 segment_max_seconds=10.,video_profile='h264_yuv420p',crf=20,ffmpeg=None):
+                 segment_max_seconds=10.,video_profile='h264_yuv420p',crf=20,ffmpeg=None,split='train'):
         if type(hwnd) is not int or hwnd<=0:raise ValueError('explicit positive HWND required')
         if type(segment_max_frames) is not int or segment_max_frames<1 or not math.isfinite(segment_max_seconds) or segment_max_seconds<=0:raise ValueError('invalid segment budget')
+        if split not in ('train','eval'):raise ValueError('invalid capture split')
+        self.split=split;self.observer=observer or NoInputObserver();self.input_enabled=getattr(self.observer,'capture_input',False) is True
         state=backend.status(hwnd)
         if not state.valid or not state.pid:raise ValueError('selected window does not exist')
         self.root=Path(root).resolve();self.root.mkdir(parents=True,exist_ok=True)
         self.video=video_settings(video_profile,crf);self.ffmpeg=ffmpeg_path(ffmpeg)
         self.info=dict(format='legamer-step3',schema_version='0.3',dataset_id='window-capture',profile='ui_client_px',
             fps=20,video_codec='h264',labeler_version='window-unlabeled-v1',quality_psnr_min=MIN_PSNR_DB,**self.video)
+        if self.input_enabled:
+            from ..core.window_labels import LABELER_VERSION,CONFIG,CONFIG_ID
+            self.info.update(schema_version='0.4',labeler_version=LABELER_VERSION,compiler_config=CONFIG,compiler_config_id=CONFIG_ID)
         info=self.root/'meta'/'info.json'
         if info.exists() and json.loads(info.read_text(encoding='utf-8'))!=self.info:raise ValueError('dataset schema/config mismatch')
-        self.hwnd=hwnd;self.pid=state.pid;self.backend=backend;self.clock=clock;self.observer=observer or NoInputObserver()
+        self.hwnd=hwnd;self.pid=state.pid;self.backend=backend;self.clock=clock
         self.goal_text=goal_text;self.max_frames=segment_max_frames;self.max_ns=int(segment_max_seconds*1e9)
         self.session_id=uuid4().hex;self.segment_index=0;self.previous_segment_id=None;self.segment=None
         self.geometry=None;self.discontinuity='session_start';self.drop_count=0;self.closed=False;self.epoch_ns=None;self.last_capture_ns=-1
@@ -131,14 +143,21 @@ class CaptureSession:
     def _seal(self):
         segment=self.segment;self.segment=None
         if segment is None:return
+        if self.input_enabled:self.observer.reset()
         eid=segment.finalize();self.previous_segment_id=eid;self.segment_index+=1
         self._log('segment_committed',episode_id=eid,frame_count=len(segment.frames))
 
     def _drop(self,reason,*,count=1):
+        if self.input_enabled and self.segment is not None and self.segment.frames:
+            self.segment.frames[-1]['input_end_reason']=reason
         self.drop_count+=count;self.discontinuity=reason;self.observer.reset();self.epoch_ns=None
         self._log('drop',reason=reason,count=count,total=self.drop_count)
         self._seal();self.geometry=None
         return False
+
+    def set_control_source(self,source):
+        if not self.input_enabled:raise ValueError('control-source tags require input capture')
+        self.observer.set_control_source(source)
 
     def record_drop(self,reason,count=1):
         if type(count) is not int or count<1:raise ValueError('positive drop count required')
@@ -182,7 +201,12 @@ class CaptureSession:
 
     def close(self):
         if self.closed:return
-        try:self._seal();self._log('stop',drop_count=self.drop_count)
+        try:
+            if self.input_enabled:self.observer.close()
+            self._seal();self._log('stop',drop_count=self.drop_count)
+        except BaseException:
+            if self.segment is not None:self.segment.close()
+            raise
         finally:
             self.journal.close();os.close(self.lock_fd)
             if self.lock.read_text()==self.session_id:self.lock.unlink()

@@ -76,6 +76,14 @@ class LeGamerWindowDataset:
             signals=pq.read_table(self.root/'signals'/f'{eid}.parquet').to_pylist()
             if any(r['episode_id']!=eid or r['tick_index']!=i or r['decision_ns']!=replay.meta.start_ns+i*50_000_000 for i,r in enumerate(signals)):
                 raise ValueError('invalid signal episode/tick order')
+            if replay.source_kind=='window_capture':
+                from ..core.window_labels import LABELER_VERSION,CONFIG_ID
+                for row in signals:
+                    if row['labeler_version']==LABELER_VERSION:
+                        if row.get('compiler_config_id')!=CONFIG_ID:raise ValueError('unknown window label compiler')
+                        if len(row.get('supported',()))!=63 or any(type(x) is not bool for x in row['supported']):raise ValueError('invalid supported mask')
+                        if row['loss_mask'] and not row.get('input_state_known'):raise ValueError('label without causal held state')
+                    elif row['labeler_version']!='window-unlabeled-v1':raise ValueError('unknown window label version')
             terminal=replay.meta.end_ns
             for frame,outcome in zip(replay.frames,replay.outcomes):
                 if outcome['task_done']:
@@ -109,10 +117,12 @@ class LeGamerWindowDataset:
         cursor_valid=bool(latest and latest.get('cursor_valid',True))
         cursor=(latest['cursor_u'],latest['cursor_v']) if cursor_valid else (0.,0.)
         held=tuple(row['held_before'])
+        window=episode['replay'].source_kind=='window_capture'
+        known=window and row.get('labeler_version')=='window-labeled-v1' and row.get('input_state_known') is True
         state=ActionState(cursor_uv=cursor,cursor_position_valid=cursor_valid,cursor_visible=bool(latest and latest.get('cursor_visible',True)),
                           width=latest.get('client_width',256) if latest else 256,height=latest.get('client_height',256) if latest else 256,held=held,owned=held,
-                          supported=(False,)*63 if episode['replay'].source_kind=='window_capture' else (True,)+(False,)*62,
-                          kind='SOURCE_MISSING' if episode['replay'].source_kind=='window_capture' else 'STATE',last_executed=(0.,0.,0.))
+                          supported=tuple(row['supported']) if known else (False,)*63 if window else (True,)+(False,)*62,
+                          kind='SOURCE_MISSING' if window and not known else 'STATE',last_executed=(0.,0.,0.))
         sample=self.assembler.assemble(eid,decision,frames,lambda fid:self.frame_image(eid,fid),
             goal_text=episode['replay'].frames[0]['goal_text'],state=state)
         steps=[]; mask=[]
@@ -120,6 +130,7 @@ class LeGamerWindowDataset:
             j=tick+future; valid=j<len(episode['signals']) and episode['signals'][j]['decision_ns']<=episode['terminal_ns']
             label=episode['signals'][j] if j<len(episode['signals']) else None
             valid=bool(valid and label['loss_mask'])
+            if window:valid=bool(valid and known and label.get('input_epoch')==row.get('input_epoch') and label.get('control_source')==row.get('control_source'))
             if valid:
                 obj=json.loads(label['action_json']); obj['commands']=tuple(obj['commands']); step=ActionStep(**obj)
             else: step=ActionStep(f'pad-{future}',future*50,kind='PAD')

@@ -21,18 +21,27 @@ def main():
     ap.add_argument('--output-dir',type=Path);ap.add_argument('--duration',type=float,default=30.)
     ap.add_argument('--segment-frames',type=int,default=120);ap.add_argument('--segment-seconds',type=float,default=10.)
     ap.add_argument('--video-profile',choices=['h264_yuv420p','lossless_rgb'],default='h264_yuv420p')
+    ap.add_argument('--capture-input',action='store_true',help='opt in to focused-target physical input observation')
+    ap.add_argument('--control-source',choices=['demo','policy','user_takeover'],default='demo')
+    ap.add_argument('--split',choices=['train','eval'],default='train')
     ap.add_argument('--goal-text',default='');args=ap.parse_args()
     import math
     if not math.isfinite(args.duration) or args.duration<=0:ap.error('duration must be finite and positive')
+    if args.control_source!='demo' and not args.capture_input:ap.error('control-source requires capture-input')
     backend=Win32Backend()
     if args.list_windows:
         print(json.dumps(backend.list_windows(),ensure_ascii=False));return
     if args.output_dir is None or (args.hwnd is None and args.title_contains is None):ap.error('capture requires output-dir and an explicit HWND or unambiguous title')
     hwnd=args.hwnd if args.hwnd is not None else select_window(backend.list_windows(),args.title_contains)
     clock=QPCClock();deadline=clock.now_ns()+int(args.duration*1e9);next_ns=clock.now_ns();period=50_000_000
+    observer=None
+    if args.capture_input:
+        from legamer.capture.input_observer import Win32InputObserver
+        observer=Win32InputObserver(hwnd,backend,clock,enabled=True,control_source=args.control_source)
     with CaptureSession(args.output_dir,hwnd,backend=backend,clock=clock,goal_text=args.goal_text,
-        segment_max_frames=args.segment_frames,segment_max_seconds=args.segment_seconds,video_profile=args.video_profile) as session:
+        segment_max_frames=args.segment_frames,segment_max_seconds=args.segment_seconds,video_profile=args.video_profile,observer=observer,split=args.split) as session:
         try:
+            if observer:observer.start()
             while clock.now_ns()<deadline:
                 now=clock.now_ns()
                 if now<next_ns:time.sleep(min((next_ns-now)/1e9,.05));continue
@@ -42,6 +51,6 @@ def main():
                 if not backend.status(hwnd).valid:break
         except KeyboardInterrupt:pass
     print(json.dumps(dict(session_id=session.session_id,segments=session.segment_index,drops=session.drop_count,
-        journal=str(session.journal_path),input_capture_enabled=False)))
+        journal=str(session.journal_path),input_capture_enabled=args.capture_input)))
 
 if __name__=='__main__':main()

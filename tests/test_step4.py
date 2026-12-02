@@ -217,14 +217,19 @@ def test_cursor_takeover_and_default_cli(tmp_path):
     assert r.returncode!=0 and not (tmp_path/'never.jsonl').exists()
 
 
-def test_boundary_torchfree_capture_unchanged():
+def test_boundary_torchfree_capture_readonly_default():
     repo=Path(__file__).resolve().parents[1]
     program="import sys,pkgutil,importlib;sys.path.insert(0,sys.argv[1]);import legamer.exec;[importlib.import_module(m.name) for m in pkgutil.walk_packages(legamer.exec.__path__,'legamer.exec.')];assert 'torch' not in sys.modules"
     r=subprocess.run([sys.executable,'-I','-B','-c',program,str(repo/'src')],capture_output=True,text=True,timeout=15)
     assert r.returncode==0,r.stderr
     for path in (repo/'src/legamer/capture').glob('*.py'):
         assert 'SendInput' not in path.read_text()
-    assert not subprocess.check_output(['git','-C',str(repo),'diff','--','src/legamer/capture'])
+    # Step6A explicitly adds physical observation under capture/. The old
+    # Step4-only clean-diff assertion is no longer a behavioral contract.
+    program += ";import legamer.capture;[importlib.import_module(m.name) for m in pkgutil.walk_packages(legamer.capture.__path__,'legamer.capture.')];assert 'torch' not in sys.modules;assert not any(k.startswith('PyQt5') for k in sys.modules)"
+    program += "\nfrom legamer.capture.input_observer import Win32InputObserver\ntry: Win32InputObserver(1,None,None)\nexcept PermissionError: pass\nelse: raise AssertionError('input observer must require opt-in')"
+    r=subprocess.run([sys.executable,'-I','-B','-c',program,str(repo/'src')],capture_output=True,text=True,timeout=15)
+    assert r.returncode==0,r.stderr
 
 
 def test_fresh_host_observation_invalidates_suffix_and_future_proposal_rejected():
