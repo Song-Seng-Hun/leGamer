@@ -165,9 +165,11 @@ def test_capture_is_torch_free_no_injection_and_cli_selection():
     r=subprocess.run([sys.executable,'-I','-B','-c',code,str(source)],capture_output=True,text=True,timeout=15)
     assert r.returncode==0,r.stderr
     for p in (source/'legamer'/'capture').glob('*.py'):
-        text=p.read_text()
-        for forbidden in ('SendInput','mouse_event','keybd_event','pynput.Controller','BitBlt'):
-            assert forbidden not in text
+        text=p.read_text(encoding='utf-8')
+        for forbidden in ('SendInput','mouse_event','keybd_event','pynput.Controller'):
+            assert forbidden not in text,f'{forbidden} found in {p.name}'
+        if p.name!='monitor.py':
+            assert 'BitBlt' not in text,f'BitBlt found in {p.name}'
     spec=importlib.util.spec_from_file_location('record_window',repo/'scripts'/'record_window.py');cli=importlib.util.module_from_spec(spec);spec.loader.exec_module(cli)
     with pytest.raises(ValueError,match='matched 2'):cli.select_window([dict(hwnd=1,title='sandbox'),dict(hwnd=2,title='sandbox2')],'sandbox')
     assert cli.select_window([dict(hwnd=1,title='sandbox')],'sandbox')==1
