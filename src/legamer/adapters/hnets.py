@@ -295,3 +295,86 @@ class HNetBCPolicy(nn.Module):
 
 # Public descriptive alias; HNetBCPolicy remains the existing import contract.
 HNetPolicyAdapter=HNetBCPolicy
+
+class UniversalVisionPriors(nn.Module):
+    """Generic learnable RGB/CoordConv/Sobel/contrast/temporal residual basis.
+
+    Contains no object labels, palette, layout constants or game rules.
+    Initial RGB identity plus a small, bounded analytic residual.
+    """
+    def __init__(self):
+        super().__init__()
+        self.sobel=nn.Conv2d(1,2,3,padding=0,bias=False)
+        self.project=nn.Conv2d(13,3,1,bias=False)
+        with torch.no_grad():
+            edge=torch.tensor([[-1.,0.,1.],[-2.,0.,2.],[-1.,0.,1.]])/8
+            self.sobel.weight.copy_(torch.stack([edge,edge.T])[:,None])
+            self.project.weight.zero_()
+            self.project.weight[:,:3,0,0].copy_(torch.eye(3))
+            self.project.weight[:,3:5,0,0].fill_(.025)
+            self.project.weight[:,5:7,0,0].fill_(.025)
+            self.project.weight[:,7:10,0,0].copy_(torch.eye(3)*.05)
+            self.project.weight[:,10:13,0,0].copy_(torch.eye(3)*.05)
+
+    def forward(self,current,previous):
+        if current.shape!=previous.shape or current.ndim!=4 or current.shape[1]!=3:
+            raise ValueError('expected matching [B,3,H,W] frames')
+        b,_,h,w=current.shape
+        yy,xx=torch.meshgrid(torch.linspace(-1,1,h,device=current.device,dtype=current.dtype),
+                             torch.linspace(-1,1,w,device=current.device,dtype=current.dtype),indexing='ij')
+        coords=torch.stack([xx,yy])[None].expand(b,-1,-1,-1)
+        edge=self.sobel(F.pad(current.mean(1,keepdim=True),(1,1,1,1),mode='replicate'))
+        contrast=current-F.avg_pool2d(F.pad(current,(1,1,1,1),mode='replicate'),3,stride=1)
+        return self.project(torch.cat([current,coords,edge,contrast,current-previous],dim=1))
+
+
+class VisionBacklogProbe(nn.Module):
+    """Opt-in benchmark wrapper; the production BC policy is not changed.
+
+    Each frame shares one VisionHiT encoder. Global and source-native ROI tokens
+    carry source-pixel coordinates and time. Query includes only public task,
+    reference appearance (localization only), and available attention point.
+    """
+    def __init__(self,*,patch=32,slots=2,priors=False,roi=False,dims=(64,96,1024)):
+        super().__init__()
+        self.roi=roi;self.priors=UniversalVisionPriors() if priors else None
+        self.encoder=VisionHiTEncoder(VisionHiTConfig(patch_size=patch,num_slots=slots,
+            d_lv1=dims[0],d_lv2=dims[1],d_lv3=dims[2],heads_lv1=4,heads_lv2=4,
+            heads_lv3=16 if dims[2]>=64 else 4,window_size=2,ffn_mult=2.))
+        d=dims[2]
+        self.query=nn.Linear(15,d)
+        self.position=nn.Linear(4,d)
+        self.read=nn.MultiheadAttention(d,4,batch_first=True)
+        self.head=nn.Sequential(nn.LayerNorm(d),nn.Linear(d,128),nn.GELU(),nn.Linear(128,21))
+
+    def features(self,global_frames,roi_frames,boxes):
+        b,t,c,h,w=global_frames.shape
+        if t!=2:raise ValueError('probe requires previous and current frames')
+        views=[(global_frames,None)]
+        if self.roi:views.append((roi_frames,boxes))
+        outputs=[]
+        for frames,crop in views:
+            if self.priors is not None:
+                frames=torch.stack([self.priors(frames[:,0],frames[:,0]),
+                                    self.priors(frames[:,1],frames[:,0])],dim=1)
+            packet=self.encoder(frames.flatten(0,1))
+            n=packet.tokens.shape[1]
+            coords=packet.slot_coords.reshape(b,2,n,2).float()
+            if crop is None:
+                # Native coordinates are edge fractions, whereas labels use
+                # endpoint UV on the 512 source pixels: center=u*512-.5.
+                coords=(coords*512-.5)/511
+            else:
+                coords=(crop[:,:2,None].transpose(1,2)[:,None]+
+                        coords*crop[:,2:,None].transpose(1,2)[:,None]-.5)/511
+            time_id=torch.arange(2,device=frames.device,dtype=torch.float32).view(1,2,1,1).expand(b,2,n,1)
+            scale=torch.full_like(time_id,float(1 if crop is None else .5))
+            metadata=torch.cat([coords,time_id,scale],dim=-1).to(packet.tokens.dtype)
+            outputs.append(packet.tokens.reshape(b,2*n,-1)+self.position(metadata.flatten(1,2)))
+        return torch.cat(outputs,dim=1)
+
+    def forward(self,global_frames,roi_frames,boxes,query):
+        tokens=self.features(global_frames,roi_frames,boxes)
+        q=self.query(query).unsqueeze(1)
+        read,_=self.read(q,tokens,tokens,need_weights=False)
+        return self.head((read+q).squeeze(1))
