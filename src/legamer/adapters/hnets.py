@@ -496,13 +496,17 @@ class AwakeVisionProbe(nn.Module):
         grid=grid[:,None].expand(-1,t,-1,-1,-1).reshape(b*t,size,size,2)
         return F.grid_sample(frames.flatten(0,1),grid.to(frames.dtype),mode='bilinear',padding_mode='border',align_corners=True).reshape(b,t,c,size,size)
 
+    def encode_images(self,images,query):
+        return self.encoder(images)
+
     def forward_details(self,frames,roi,boxes,query):
         if frames.ndim!=5 or frames.shape[1:3]!=(2,3) or frames.shape[-2:]!=(256,256):
             raise ValueError('expected previous/current global256 RGB, [B,2,3,256,256]')
         if self.priors is not None:
             frames=torch.stack([self.priors(frames[:,0],frames[:,0]),self.priors(frames[:,1],frames[:,0])],1)
         local=self.local_crop(frames,query[:,-2:]);b,t=frames.shape[:2]
-        a=self.encoder(frames.flatten(0,1));c=self.encoder(local.flatten(0,1))
+        q_frames=query.repeat_interleave(t,dim=0)
+        a=self.encode_images(frames.flatten(0,1),q_frames);c=self.encode_images(local.flatten(0,1),q_frames)
         def coordinates(feature,is_local):
             h,w=feature.shape[-2:];stride=self.encoder.pixel_stride;offset=self.encoder.pixel_offset
             yy,xx=torch.meshgrid(torch.arange(h,device=frames.device)*stride+offset,
@@ -515,3 +519,100 @@ class AwakeVisionProbe(nn.Module):
     def forward_with_slots(self,*args):return self.forward_details(*args)[:2]
 
     def forward(self,*args):return self.forward_with_slots(*args)[0]
+
+
+def spatial_flip_batch(frames, query, labels, horizontal, vertical):
+    """Train-only symmetry; no OCR flips, no in-place changes to cohort data.
+
+    UV denotes source endpoint coordinates, so reflection is exactly 1-UV.
+    Both temporal frames share the transform. Class semantics are unchanged.
+    Only global frames are consumed by PrecisionVisionProbe; no source ROI.
+    """
+    allowed=labels['task']!=1
+    horizontal=horizontal.to(device=frames.device,dtype=torch.bool)&allowed
+    vertical=vertical.to(device=frames.device,dtype=torch.bool)&allowed
+    frames=torch.where(horizontal[:,None,None,None,None],frames.flip(-1),frames)
+    frames=torch.where(vertical[:,None,None,None,None],frames.flip(-2),frames)
+    query=query.clone();result={k:v.clone() for k,v in labels.items()}
+    for axis,mask in enumerate((horizontal,vertical)):
+        query[:,-2+axis]=torch.where(mask,1-query[:,-2+axis],query[:,-2+axis])
+        result['xy'][:,axis]=torch.where(mask,1-result['xy'][:,axis],result['xy'][:,axis])
+    return frames,query,result
+
+
+class QueryFiLM(nn.Module):
+    """Small bounded modulation, public task/reference/cursor query only."""
+    def __init__(self,channels):
+        super().__init__();self.affine=nn.Linear(15,channels*2)
+        nn.init.normal_(self.affine.weight,std=.01);nn.init.zeros_(self.affine.bias)
+
+    def forward(self,features,query):
+        gamma,beta=self.affine(query).chunk(2,-1)
+        return features*(1+.1*gamma.tanh()[:,:,None,None])+.1*beta.tanh()[:,:,None,None]
+
+
+class PeakSpatialReadout(SpatialVisionReadout):
+    """One winning spatial cell plus bounded sub-cell regression.
+
+    Discrete peak selection cannot average disconnected objects. Training uses
+    heatmap KL for cell selection and supervised nearest-cell offset regression.
+    The offset head is shared over the grid, never given a target in forward.
+    """
+    def __init__(self,channels,width=64):
+        super().__init__(channels,width)
+        self.offset=nn.Conv2d(width,2,3,padding=1)
+        nn.init.zeros_(self.offset.weight);nn.init.zeros_(self.offset.bias)
+
+    @staticmethod
+    def peak_coordinates(scores,coords,offsets,cell_step):
+        index=scores.argmax(-1)
+        batch=torch.arange(scores.shape[0],device=scores.device)
+        return (coords[batch,index]+offsets[batch,index]*cell_step).clamp(1e-5,1-1e-5)
+
+    def forward(self,global_features,local_features,query,global_coords,local_coords):
+        q=self.query(query)
+        a,slots,scores,_=self.compress(global_features,q,global_coords,query[:,-2:])
+        b,_,_,_=self.compress(local_features,q,local_coords,query[:,-2:])
+        h,w=global_features.shape[-2:]
+        offsets=self.offset(slots.transpose(1,2).reshape(-1,slots.shape[-1],h,w)).float().tanh().flatten(2).transpose(1,2)
+        # Regular physical grid in source UV; derive spacing, not image size.
+        step=torch.stack([global_coords[:,1,0]-global_coords[:,0,0],global_coords[:,w,1]-global_coords[:,0,1]],-1)
+        xy=self.peak_coordinates(scores,global_coords,offsets,step)
+        out=torch.cat([torch.logit(xy),self.head(torch.cat([a,b,q],-1))],-1)
+        return out,slots,scores,global_coords,offsets,step
+
+
+class PrecisionVisionProbe(AwakeVisionProbe):
+    """From-scratch opt-in precision recipe; original Step7B stays selectable.
+
+    Query FiLM acts inside the first spatial stage. Labels are loss-only. Uses
+    the same global256 + sampled128 inputs as Step7B, not the source512 ROI.
+    forward_details exposes offsets only for the training loss; forward keeps21.
+    """
+    def __init__(self,kind='conv',*,priors=False):
+        super().__init__(kind,priors=priors)
+        self.film=QueryFiLM(32 if kind=='conv' else 64)
+        self.readout=PeakSpatialReadout(128 if kind=='conv' else 160)
+
+    def encode_images(self,images,query):
+        if self.kind=='conv':
+            x=self.film(self.encoder[:3](images),query)
+            return self.encoder[3:](x)
+        enc=self.encoder
+        x,(_,h,w)=enc.patch_embed(images);b=x.shape[0]
+        x=self.film(x.transpose(1,2).reshape(b,64,h,w),query).flatten(2).transpose(1,2)
+        x=enc.lv1_stage(x,(h,w))
+        pooled=x.reshape(b,h//2,2,w//2,2,64).mean((2,4)).reshape(b,-1,64)
+        y=enc.lv2_stage(enc.down(pooled),(h//2,w//2))
+        return torch.cat([pooled,y],-1).transpose(1,2).reshape(b,160,h//2,w//2)
+
+    @staticmethod
+    def local_crop(frames,cursor,size=128):
+        b,t,c,h,w=frames.shape
+        yy,xx=torch.meshgrid(torch.arange(size,device=frames.device),torch.arange(size,device=frames.device),indexing='ij')
+        delta=torch.stack([xx,yy],-1).float()-(size-1)/2
+        # Source512 center x maps to decoded256 (x-.5)/2. align_corners=True.
+        center=(cursor.float()*511-.5)/2
+        grid=(center[:,None,None,:]+delta[None])*2/(w-1)-1
+        grid=grid[:,None].expand(-1,t,-1,-1,-1).reshape(b*t,size,size,2)
+        return F.grid_sample(frames.flatten(0,1),grid.to(frames.dtype),mode='bilinear',padding_mode='border',align_corners=True).reshape(b,t,c,size,size)
