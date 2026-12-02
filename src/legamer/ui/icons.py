@@ -7,12 +7,19 @@ COLORS={'idle':'#8a93a3','recording':'#ff4a4a','paused_focus':'#ffb238','executi
 ACCENT='#4fd6ff'          # the one accent: pressed keys and buttons
 UI_FONT='Malgun Gothic'
 
-def tray_icon(status='idle',size=32):
-    """Dark rounded tile with a status-colored dot."""
-    pix=QPixmap(size,size);pix.fill(Qt.transparent);p=QPainter(pix);p.setRenderHint(QPainter.Antialiasing);p.scale(size/24,size/24)
+TRAY_RED='#ff3b3b'; TRAY_BLUE='#3b82ff'; TRAY_ERROR='#ffb238'
+
+def tray_icon_image(status='idle',size=32):
+    """Dark rounded tile: red filled circle while recording; filled square otherwise (blue at idle/pause, amber on error)."""
+    image=QImage(size,size,QImage.Format_ARGB32_Premultiplied);image.fill(Qt.transparent)
+    p=QPainter(image);p.setRenderHint(QPainter.Antialiasing);p.scale(size/24,size/24)
     p.setPen(QPen(QColor(255,255,255,60),1));p.setBrush(QColor('#151a22'));p.drawRoundedRect(QRectF(1.5,1.5,21,21),6,6)
-    p.setPen(Qt.NoPen);p.setBrush(QColor(COLORS[status]));p.drawEllipse(QRectF(7,7,10,10))
-    p.end();return QIcon(pix)
+    p.setPen(Qt.NoPen)
+    if status=='recording':p.setBrush(QColor(TRAY_RED));p.drawEllipse(QRectF(5.5,5.5,13,13))
+    else:p.setBrush(QColor(TRAY_ERROR if status=='error' else TRAY_BLUE));p.drawRoundedRect(QRectF(6.5,6.5,11,11),1.5,1.5)
+    p.end();return image
+
+def tray_icon(status='idle',size=32):return QIcon(QPixmap.fromImage(tray_icon_image(status,size)))
 
 ICON_SIZES=(16,24,32,48,64,256)
 

@@ -1,5 +1,6 @@
 """UI-owned pending lifetime; Step3 capture source stays read-only."""
 from ..capture.session import CaptureSession
+from ..capture.monitor import MonitorSegment
 
 class UiCaptureSession(CaptureSession):
     def __init__(self,*args,**kwargs):
@@ -43,3 +44,10 @@ class UiCaptureSession(CaptureSession):
         self.segment_index+=1;self.discontinuity='cancelled_segment';self.observer.reset()
         self._log('segment_discarded',episode_id=segment.episode_id)
         return segment.episode_id
+
+class MonitorCaptureSession(UiCaptureSession):
+    """Whole-monitor recording: `hwnd` is the HMONITOR handle and the target is never focus-gated."""
+    segment_class=MonitorSegment
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs);state=self.backend.status(self.hwnd)
+        self._log('target',capture_target='monitor',left=state.origin_x,top=state.origin_y,width=state.width,height=state.height)

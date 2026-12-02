@@ -109,6 +109,7 @@ class WindowSegment(EpisodeRecorder):
 
 
 class CaptureSession:
+    segment_class=WindowSegment   # capture.monitor swaps in MonitorSegment for whole-monitor sessions
     def __init__(self,root,hwnd,*,backend,clock,observer=None,goal_text='',segment_max_frames=120,
                  segment_max_seconds=10.,video_profile='h264_yuv420p',crf=20,ffmpeg=None,split='train'):
         if type(hwnd) is not int or hwnd<=0:raise ValueError('explicit positive HWND required')
@@ -178,7 +179,7 @@ class CaptureSession:
         # physical observations bound to this HWND/PID; default collects none.
         events=tuple(self.observer.poll(before,self.clock))
         try:image=self.backend.capture_client(before)
-        except OSError:return self._drop('capture_failed')
+        except OSError as error:return self._drop(getattr(error,'drop_reason','capture_failed'))   # e.g. capture_failed_black
         after=self.backend.status(self.hwnd);reason=after.rejection(self.pid)
         if reason:return self._drop('post_capture_'+reason)
         if after.geometry!=before.geometry:return self._drop('geometry_changed_during_capture')
@@ -193,7 +194,7 @@ class CaptureSession:
         gate=self.backend.status(self.hwnd)
         if gate.rejection(self.pid) or gate.geometry!=before.geometry:return self._drop('pre_storage_focus_changed')
         available_ns=max(self.clock.now_ns(),available_ns,max((e.available_ns+1 for e in events),default=available_ns));ns(available_ns)
-        if self.segment is None:self.segment=WindowSegment(self,capture_ns)
+        if self.segment is None:self.segment=self.segment_class(self,capture_ns)
         self.segment.append(image,after,capture_ns,available_ns,events)
         self.geometry=before.geometry;self.last_capture_ns=capture_ns
         if len(self.segment.frames)>=self.max_frames:self._seal()

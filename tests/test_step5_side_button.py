@@ -32,7 +32,7 @@ def app():
 def shell(app,tmp_path):
     """Demo shell at idle with a fake side button; demo actions change state synchronously."""
     from legamer.ui.app import TrayApp
-    tray=TrayApp(tmp_path/'out',demo=True);tray.demo_timer.stop();tray.prefs=RecordingPrefs();tray.prefs_path=tmp_path/'prefs.json'
+    tray=TrayApp(tmp_path/'out',demo=True);tray.demo_timer.stop();tray.prefs=RecordingPrefs(side_button_record=SideButtonMode.UPPER);tray.prefs_path=tmp_path/'prefs.json'
     tray.action('save');buttons=FakeButtons();clock=FakeClock();tray.side_button=SideButtonToggle(buttons,clock)
     tray.buttons=buttons;tray.clock=clock
     yield tray
@@ -49,14 +49,14 @@ def overlays_visible(shell):return [o.isVisible() for o in shell.overlays]
 
 
 def test_side_button_pref_saved_restored_and_validated(tmp_path):
-    path=tmp_path/'prefs.json';assert RecordingPrefs().side_button_record==SideButtonMode.UPPER
+    path=tmp_path/'prefs.json';assert RecordingPrefs().side_button_record==SideButtonMode.OFF
     prefs=RecordingPrefs();prefs.choose('side_button_record','lower');prefs.save(path)
     assert RecordingPrefs.load(path).side_button_record==SideButtonMode.LOWER
     with pytest.raises(ValueError):prefs.choose('side_button_record','middle')
     path.write_text(json.dumps({'version':1,'side_button_record':'middle'}),encoding='utf-8')
     with pytest.raises(ValueError):RecordingPrefs.load(path)
     path.write_text(json.dumps({'version':1,'mic':'text_only'}),encoding='utf-8')   # file from before the setting existed
-    assert RecordingPrefs.load(path).side_button_record==SideButtonMode.UPPER
+    assert RecordingPrefs.load(path).side_button_record==SideButtonMode.OFF
 
 
 def test_upper_button_toggles_record_then_save(shell):

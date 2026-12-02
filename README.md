@@ -192,6 +192,8 @@ Pick your local sandbox HWND explicitly, or use `--title-contains` (exactly one 
 
 Default recording is **screen only**: no keyboard/mouse hooks, audio, microphone or webcam. The optional `InputObserver` interface accepts explicitly supplied, HWND/PID/epoch-bound physical observations; it has no native global-hook implementation in v0.1. Capture segments have `source_kind=window_capture`, physical client geometry and cursor validity. All action loss masks are false (`SOURCE_MISSING` state), so screen-only frames never become expert KEEP labels.
 
+**Whole-monitor capture** (`capture/monitor.py`, the Step 5 tray default): `MonitorBackend` copies one monitor with GDI BitBlt from the screen DC (per-monitor-v2 DPI, physical pixels, negative virtual-screen coordinates allowed) and reuses the same segment/FFmpeg/commit path. There is no focus gating: the whole monitor is recorded whatever is in front, including the tray menu and the record-key prompt when they are open there. Windows marked `WDA_EXCLUDEFROMCAPTURE` (the leGamer overlays and capture border) are left out by Windows. Monitor segments keep `source_kind=window_capture` (the kind ReplayEnv and the window reader accept for captured screens); `capture_json` has `capture_target="monitor"` and the `monitor` rect instead of `hwnd`/`pid`. A monitor rect change drops the observation and splits continuity, as a window geometry change does. Measured on a 1920x1080 monitor: about 18 fps inside the 20 fps loop. Exclusive-fullscreen and some flip-model games bypass the GDI copy and come out black: a frame whose every pixel is at or below 8/255 is dropped (`capture_failed_black`) and the tray tooltip shows 검은 화면만 잡힘 until the next recording; switch such games to windowed or borderless mode. A genuinely all-black scene (a black loading screen filling the monitor) is dropped the same way.
+
 Segments reuse the Step1 H.264 yuv420p CRF20/GOP10/bf0 and fixed 30dB PSNR gate. Session QPC nanoseconds are authoritative; MP4 PTS indexes stored frames, not real-time cadence. `sessions/*.jsonl` records drops and continuity. Completed `meta/episodes` markers expose only fully verified assets; `.pending` and a stale `.writer.lock` after a killed process require explicit operator reconciliation. Do not automatically delete pending media or steal a writer lock. `ReplayEnv.validate()` checks capture media integrity, without claiming synthetic dynamics replay.
 
 ## Opt-in own-sandbox execution (Step 4, independent review pending)
@@ -224,16 +226,40 @@ python scripts/legamer_tray.py --output-dir E:\datasets\legamer_ui
 ```
 
 The first command is an animated preview: it creates no recording or native input
-resources. The normal command stays in the tray; nothing opens at startup.
-Left- or right-click the icon for a plain system menu, choose 대상 창 선택 ▸ a
-window, then 녹화 / 재개. Ctrl+Shift+F9 records/resumes, F10 saves/stops, F11 discards
-only the current uncommitted segment, and F12 pauses immediately. All shortcuts
-include Ctrl+Shift; unavailable global shortcuts are reported in the tray tooltip.
-The mouse side button also toggles recording (옆 버튼으로 녹화 ▸ 위 = X2 default,
-아래 = X1, 끔): a press records when idle and saves while recording or paused, once
-per press with a 400 ms lockout. It is polled, not hooked, so the game still receives the button.
-Previously committed segments survive discard. Clicking the tray pauses the
-focus-gated recorder; returning to the target starts a new segment. Closing from
+resources. The normal command stays in the tray; nothing opens at startup. Only one
+tray can run: a second launch prints "already running" and exits with code 3
+(`--demo-hud` is exempt).
+
+The icon is a red circle while recording and a blue square while idle or paused
+(amber square on error). Left- or right-click it for a plain system menu. One entry
+toggles: it reads 녹화 when not recording and 정지 (save and stop) while recording or
+paused; 재개 appears only after an emergency stop. The capture target defaults to the
+left-most monitor's full screen (`대상: 왼쪽 모니터 전체`); the 대상 submenu switches to a
+window (focus-gated, as in Step 3) or back to the monitor, and its title shows the
+current target. While the mouse is over the tray icon or the menu is open, a 3 px blue
+border (no fill) outlines the capture area; it hides 0.5 s after both end. Hover is read
+from the icon geometry, so when the icon sits in the taskbar overflow flyout (^) only
+the open menu shows the border. The border is protected like the overlays below; if
+protection fails it is not shown and the tooltip says so. Border coordinates assume Qt
+runs unscaled (no `QT_SCALE_FACTOR` / Qt high-DPI scaling), so Qt pixels equal physical pixels.
+Ctrl+Shift+F9 records/resumes, F10 saves/stops, F11 discards
+only the current uncommitted segment, and F12 pauses immediately. These four include
+Ctrl+Shift; unavailable global shortcuts are reported in the tray tooltip.
+One keyboard key also toggles recording: Pause by default, changeable with the tray
+entry 녹화 키 정하기 · <key> (press the new key in the small prompt, Esc cancels). A press
+records when idle and saves while recording or paused. It is registered with
+RegisterHotKey without modifiers, so Windows gives it only to leGamer and no other app sees it.
+Keys that cannot work alone are refused with one line: Shift/Ctrl/Alt, letters, digits,
+Enter, Space, Tab, Esc, the Windows key and F9-F12. If another app already owns the key,
+the tray tooltip and the menu line say so. It is saved as a virtual-key code in
+`recording_prefs.json` (`record_key`).
+The mouse side button can toggle recording the same way (옆 버튼으로 녹화 ▸ 위 = X2,
+아래 = X1, 끔 = default): a press records when idle and saves while recording or paused, once
+per press with a 400 ms lockout. It is polled, not hooked, so the click also reaches the
+app in front (a browser or the Claude app goes back/forward). That is why it is off by
+default; a choice saved in an existing prefs file is kept.
+Previously committed segments survive discard. With a window target, clicking the tray
+pauses the focus-gated recorder; returning to the target starts a new segment. Closing from
 종료 saves the remaining segment before exiting.
 
 Two overlays appear only while recording (hidden at idle, after save/discard, on

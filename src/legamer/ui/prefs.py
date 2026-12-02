@@ -19,10 +19,10 @@ class SideButtonMode(str,Enum):
 FIELDS={'system_audio':SystemAudioMode,'mic':MicMode,'webcam':WebcamMode}   # media modes ("기록할 항목")
 ALL_FIELDS={**FIELDS,'side_button_record':SideButtonMode}
 PREFS_VERSION=1
-# Mouse side button that toggles 녹화 / 정지하고 저장. The game still receives the click (polling only, no hook).
+# Mouse side button that toggles 녹화 / 정지하고 저장. Polling only (no hook), so the click also reaches the app in front.
 SIDE_BUTTON_TITLE='옆 버튼으로 녹화'
-SIDE_BUTTON_MODES={'upper':('위','마우스 옆 버튼 중 위쪽(앞으로, X2)으로 녹화 시작 / 정지하고 저장. 게임에도 그대로 전달됩니다.'),
-    'lower':('아래','마우스 옆 버튼 중 아래쪽(뒤로, X1)으로 녹화 시작 / 정지하고 저장. 게임에도 그대로 전달됩니다.'),
+SIDE_BUTTON_MODES={'upper':('위','마우스 옆 버튼 중 위쪽(앞으로, X2)으로 녹화 시작 / 정지하고 저장. 클릭이 앞에 있는 앱에도 전달됩니다(예: 앞으로 가기).'),
+    'lower':('아래','마우스 옆 버튼 중 아래쪽(뒤로, X1)으로 녹화 시작 / 정지하고 저장. 클릭이 앞에 있는 앱에도 전달됩니다(예: 뒤로 가기).'),
     'off':('끔','옆 버튼으로 녹화하지 않습니다.')}
 # Single source of the user-facing mode labels: field -> title, field -> value -> (label, what would be saved).
 MODE_TITLES={'system_audio':'시스템 소리','mic':'마이크','webcam':'웹캠'}
@@ -36,6 +36,27 @@ MODES={
         'video_and_face_rig':('영상+리그','웹캠 영상과 얼굴 리그를 함께 저장합니다.')}}
 NOT_CONNECTED='설정만 저장 · 다음 단계에서 연결'
 
+# One keyboard key (no modifiers) that toggles record / save through RegisterHotKey, so only leGamer gets it.
+VK_PAUSE=0x13
+RECORD_KEY_TITLE='녹화 키 정하기'
+RECORD_KEY_PROMPT='원하는 키를 눌러 주세요 · 게임에서 쓰지 않는 키를 고르세요 · Esc 취소'
+_MODIFIER_REASON='Shift, Ctrl, Alt는 혼자 쓸 수 없어요.'
+_REFUSED=[(range(0x10,0x13),_MODIFIER_REASON),(range(0xA0,0xA6),_MODIFIER_REASON),(range(0x5B,0x5D),'Windows 키는 쓸 수 없어요.'),
+    (range(0x41,0x5B),'글자 키는 입력과 겹쳐서 쓸 수 없어요.'),(range(0x30,0x3A),'숫자 키는 입력과 겹쳐서 쓸 수 없어요.'),
+    (range(0x78,0x7C),'F9~F12는 Ctrl+Shift 단축키에 쓰고 있어요.'),
+    ((0x0D,),'Enter는 쓸 수 없어요.'),((0x20,),'Space는 쓸 수 없어요.'),((0x09,),'Tab은 쓸 수 없어요.'),((0x1B,),'Esc는 쓸 수 없어요.')]
+_KEY_NAMES={0x08:'Backspace',0x13:'Pause',0x14:'CapsLock',0x21:'PageUp',0x22:'PageDown',0x23:'End',0x24:'Home',0x25:'←',0x26:'↑',0x27:'→',0x28:'↓',
+    0x2C:'PrintScreen',0x2D:'Insert',0x2E:'Delete',0x5D:'Menu',0x90:'NumLock',0x91:'ScrollLock',
+    0xBA:';',0xBB:'=',0xBC:',',0xBD:'-',0xBE:'.',0xBF:'/',0xC0:'`',0xDB:'[',0xDC:'\\',0xDD:']',0xDE:"'",
+    **{0x60+n:f'Num{n}' for n in range(10)},0x6A:'Num*',0x6B:'Num+',0x6D:'Num-',0x6E:'Num.',0x6F:'Num/',**{0x6F+n:f'F{n}' for n in range(1,25)}}
+
+def record_key_problem(vk):
+    """Plain Korean reason why `vk` cannot be the record key, or '' when it can."""
+    if isinstance(vk,bool) or not isinstance(vk,int) or not 0x08<=vk<=0xFE:return '이 키는 쓸 수 없어요.'
+    return next((reason for keys,reason in _REFUSED if vk in keys),'')
+
+def record_key_name(vk):return _KEY_NAMES.get(vk,f'키 0x{vk:02X}')
+
 def default_prefs_path():
     base=os.environ.get('LOCALAPPDATA') or str(Path.home()/'AppData'/'Local')
     return Path(base)/'legamer'/'recording_prefs.json'
@@ -45,16 +66,24 @@ class RecordingPrefs:
     system_audio:SystemAudioMode=SystemAudioMode.OFF
     mic:MicMode=MicMode.OFF
     webcam:WebcamMode=WebcamMode.OFF
-    side_button_record:SideButtonMode=SideButtonMode.UPPER
+    side_button_record:SideButtonMode=SideButtonMode.OFF
+    record_key:int=VK_PAUSE
+    def set_record_key(self,vk):
+        problem=record_key_problem(vk)
+        if problem:raise ValueError(problem)
+        self.record_key=vk;return vk
     def choose(self,name,value):
         """Set one mode; unknown field -> KeyError, unknown value -> ValueError."""
+        if name=='record_key':return self.set_record_key(value)
         mode=ALL_FIELDS[name](value);setattr(self,name,mode);return mode
-    def to_dict(self):return {'version':PREFS_VERSION,**{name:getattr(self,name).value for name in ALL_FIELDS}}
+    def to_dict(self):return {'version':PREFS_VERSION,**{name:getattr(self,name).value for name in ALL_FIELDS},'record_key':self.record_key}
     @classmethod
     def from_dict(cls,data):
         """Missing fields keep their defaults (older files); unknown values raise ValueError."""
         if data.get('version')!=PREFS_VERSION:raise ValueError(f"unsupported recording prefs version {data.get('version')!r}")
-        return cls(**{name:kind(data[name]) for name,kind in ALL_FIELDS.items() if name in data})
+        prefs=cls(**{name:kind(data[name]) for name,kind in ALL_FIELDS.items() if name in data})
+        if 'record_key' in data:prefs.set_record_key(data['record_key'])
+        return prefs
     @classmethod
     def load(cls,path):
         path=Path(path)

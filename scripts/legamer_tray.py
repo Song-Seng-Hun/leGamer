@@ -12,6 +12,10 @@ def main():
     args=parser.parse_args()
     if (args.export_preview or args.quit_after is not None) and not args.demo_hud:parser.error('preview export/timed exit require --demo-hud')
     if args.preview_empty_subtitle and not args.export_preview:parser.error('--preview-empty-subtitle requires --export-preview')
+    if not args.demo_hud:   # one tray recorder per desktop session; the demo preview is exempt
+        from legamer.ui.native import single_instance
+        instance=single_instance()
+        if instance is None:print('leGamer 트레이가 이미 실행 중입니다. (already running)',file=sys.stderr);raise SystemExit(3)
     from PyQt5.QtWidgets import QApplication
     from PyQt5.QtCore import QTimer
     from legamer.ui.app import TrayApp

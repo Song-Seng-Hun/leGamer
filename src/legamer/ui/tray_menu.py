@@ -1,31 +1,42 @@
 """Plain, system-styled tray menu. It opens only from the tray icon; no custom card or stylesheet."""
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QMenu,QActionGroup
-from .prefs import FIELDS,MODES,MODE_TITLES,NOT_CONNECTED,SIDE_BUTTON_TITLE,SIDE_BUTTON_MODES
+from .prefs import FIELDS,MODES,MODE_TITLES,NOT_CONNECTED,SIDE_BUTTON_TITLE,SIDE_BUTTON_MODES,RECORD_KEY_TITLE,VK_PAUSE,record_key_name
 
-STATUS_TEXT={'idle':'대기','recording':'녹화 중','paused_focus':'일시정지 · 포커스 밖','executing':'실행 중','error':'오류'}
-# Shortcut text mirrors native.GlobalHotkeys (Ctrl+Shift+F9..F12).
-COMMANDS={'record':('녹화 / 재개','Ctrl+Shift+F9'),'save':('정지하고 저장','Ctrl+Shift+F10'),
-    'cancel':('지금 구간 버리기','Ctrl+Shift+F11'),'stop':('긴급 정지','Ctrl+Shift+F12'),
+STATUS_TEXT={'idle':'대기','recording':'녹화 중','paused_focus':'일시정지','executing':'실행 중','error':'오류'}
+# One toggle, same rule as app.toggle_record (record key / side button): 녹화 with no session, 정지 (= save) while a session is open.
+TOGGLE_TEXT={False:'녹화',True:'정지'}
+# Shortcut text mirrors native.GlobalHotkeys (Ctrl+Shift+F9/F11/F12); the toggle shows the user's record key.
+COMMANDS={'record':('재개','Ctrl+Shift+F9'),'cancel':('지금 구간 버리기','Ctrl+Shift+F11'),'stop':('긴급 정지','Ctrl+Shift+F12'),
     'folder':('출력 폴더 열기',''),'power':('종료','')}
+MONITOR_LABEL='왼쪽 모니터 전체'
+TARGET_TITLE='대상'
 TITLE_LIMIT=60
+
+def short(title):
+    title=title or '(제목 없음)'
+    return title[:TITLE_LIMIT-1]+'…' if len(title)>TITLE_LIMIT else title
 
 class TrayMenu(QMenu):
     selected=pyqtSignal(object)      # hwnd of the chosen target window
     mode_chosen=pyqtSignal(str,str)  # prefs field, mode value
+    record_key_requested=pyqtSignal()
     def __init__(self,actions):
-        """`actions` maps record/save/cancel/stop/folder/power/pick to callables."""
+        """`actions` maps toggle/record/cancel/stop/folder/power/pick/monitor to callables."""
         super().__init__();self.setToolTipsVisible(True);self.actions_by_name=actions;self.items={};self.choice_labels={}
+        self.titles={};self.key_text='';self.state=dict(active=False,status='idle')
         self.status=self.addAction('');self.status.setEnabled(False)
-        for name in ('record','save','cancel'):self.add_command(name)
+        self.items['toggle']=self.addAction('');self.items['toggle'].triggered.connect(lambda checked=False:self.actions_by_name['toggle']())
+        for name in ('record','cancel'):self.add_command(name)
         self.addSeparator()
-        self.windows=self.addMenu('대상 창 선택');self.items['pick']=self.windows.menuAction();self.set_windows(None)
+        self.windows=self.addMenu(TARGET_TITLE);self.items['pick']=self.windows.menuAction();self.set_windows(None)
         self.modes=self.addMenu('기록할 항목');self.mode_menus={};self.mode_groups={}
         for field in FIELDS:self.add_choice_menu(self.modes,field,MODE_TITLES[field],MODES[field])
         self.modes.addSeparator();note=self.modes.addAction(NOT_CONNECTED);note.setEnabled(False)
         self.add_choice_menu(self,'side_button_record',SIDE_BUTTON_TITLE,SIDE_BUTTON_MODES)
+        self.record_key_item=self.addAction(RECORD_KEY_TITLE);self.record_key_item.triggered.connect(lambda checked=False:self.record_key_requested.emit())
         self.add_command('stop');self.add_command('folder');self.addSeparator();self.add_command('power')
-        self.aboutToShow.connect(self.request_windows);self.set_state(dict(active=False,status='idle'))
+        self.set_record_key(VK_PAUSE);self.aboutToShow.connect(self.request_windows);self.set_state(self.state)
     def add_command(self,name):
         text,keys=COMMANDS[name];action=self.addAction(f'{text}\t{keys}' if keys else text)
         action.triggered.connect(lambda checked=False,n=name:self.actions_by_name[n]());self.items[name]=action
@@ -44,21 +55,31 @@ class TrayMenu(QMenu):
             value=getattr(prefs,field).value
             for action in group.actions():action.setChecked(action.data()==value)
             title,options=self.choice_labels[field];self.mode_menus[field].setTitle(f'{title} · {options[value][0]}')
+    def set_record_key(self,vk,failed=False):
+        """Show the record key in its menu line and next to the toggle it drives."""
+        name=record_key_name(vk);self.record_key_item.setText(f'{RECORD_KEY_TITLE} · {name}'+(' · 등록 실패(다른 앱이 사용 중)' if failed else ''))
+        self.key_text='' if failed else name;self.set_state(self.state)
     def set_windows(self,windows,target=None):
-        """`None` means the list has not arrived yet."""
-        self.windows.clear()
+        """Target submenu: the default monitor entry, then windows. `None` means the window list has not arrived yet."""
+        self.windows.clear();group=QActionGroup(self.windows);group.setExclusive(True)
+        monitor=self.windows.addAction(MONITOR_LABEL);monitor.setCheckable(True);monitor.setChecked(self.state.get('target_kind','monitor')!='window')
+        group.addAction(monitor);monitor.triggered.connect(lambda checked=False:self.actions_by_name['monitor']())
+        self.windows.addSeparator()
         if not windows:
             placeholder=self.windows.addAction('창 목록 불러오는 중…' if windows is None else '선택할 창 없음');placeholder.setEnabled(False);return
-        group=QActionGroup(self.windows);group.setExclusive(True)
+        window_target=target if self.state.get('target_kind')=='window' else None
         for row in windows:
-            title=row['title'] or '(제목 없음)'
-            if len(title)>TITLE_LIMIT:title=title[:TITLE_LIMIT-1]+'…'
-            action=self.windows.addAction(f"{title}  ·  {row['pid']}");action.setCheckable(True);action.setChecked(row['hwnd']==target)
+            self.titles[row['hwnd']]=row['title']
+            action=self.windows.addAction(f"{short(row['title'])}  ·  {row['pid']}");action.setCheckable(True);action.setChecked(row['hwnd']==window_target)
             group.addAction(action);action.triggered.connect(lambda checked=False,h=row['hwnd']:self.selected.emit(h))
+    def target_label(self):
+        if self.state.get('target_kind')=='window' and self.state.get('target'):return short(self.titles.get(self.state['target'],''))
+        return MONITOR_LABEL
     def set_state(self,state):
-        active=state.get('active',False);status=state.get('status','idle')
-        self.items['record'].setEnabled(not active or status=='paused_focus')
-        for name in ('save','cancel','stop'):self.items[name].setEnabled(active)
-        self.items['pick'].setEnabled(not active)
+        self.state=dict(state);active=bool(state.get('active'));status=state.get('status','idle')
+        self.items['toggle'].setText(TOGGLE_TEXT[active]+(f'\t{self.key_text}' if self.key_text else ''))
+        self.items['record'].setVisible(bool(active and state.get('emergency')))   # 재개 only after an emergency stop
+        for name in ('cancel','stop'):self.items[name].setEnabled(active)
+        self.items['pick'].setEnabled(not active);self.windows.setTitle(f'{TARGET_TITLE}: {self.target_label()}')
         detail=f" · 세그먼트 {state.get('segment_count',0)}" if active else ''
         self.status.setText(f"● {STATUS_TEXT.get(status,status)}{detail}")

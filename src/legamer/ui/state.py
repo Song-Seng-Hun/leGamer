@@ -4,6 +4,8 @@ from enum import Enum
 import math,threading,time
 from ..core.schema import TextEvent,asof_text
 
+BLACK_NOTICE='검은 화면만 잡힘: 전체화면 게임은 창 모드/테두리 없는 창으로'
+
 class TrayStatus(str,Enum):
     IDLE='idle';RECORDING='recording';PAUSED_FOCUS='paused_focus';EXECUTING='executing';ERROR='error'
 
@@ -84,24 +86,33 @@ class SubtitleState:
 
 class SessionController:
     """Sync methods belong to one I/O worker. GUI may set the Emergency Event."""
-    def __init__(self,output_dir,*,backend=None,clock_factory=None,session_factory=None,executor=None):
-        self.output_dir=output_dir;self.backend=backend;self.clock_factory=clock_factory;self.session_factory=session_factory
-        self.executor=executor;self.session=None;self.target=None;self.target_pid=None;self.status=TrayStatus.IDLE;self.error=''
-        self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0
+    """Default target is the leftmost monitor's full screen (`target_kind='monitor'`); select_target switches to one window."""
+    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None):
+        self.output_dir=output_dir;self.backend=backend;self.monitor_backend=monitor_backend;self.clock_factory=clock_factory;self.session_factory=session_factory
+        self.executor=executor;self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
+        self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0;self.notice=''
     def select_target(self,hwnd):
         if self.session is not None:raise RuntimeError('stop recording before changing target')
         state=self.backend.status(hwnd)
         if not state.valid:raise ValueError('invalid selected window')
-        self.target=hwnd;self.target_pid=state.pid;return state
+        self.target=hwnd;self.target_pid=state.pid;self.target_kind='window';return state
+    def select_monitor(self):
+        if self.session is not None:raise RuntimeError('stop recording before changing target')
+        self.target=None;self.target_pid=None;self.target_kind='monitor'
     def list_windows(self):return self.backend.list_windows()
     def start(self):
         if self.session is not None:
             self.emergency.clear();return
+        from .session import UiCaptureSession,MonitorCaptureSession
+        from ..capture.backend import QPCClock
+        if self.target_kind=='monitor':
+            from ..capture.monitor import leftmost_monitor
+            monitor=leftmost_monitor(self.monitor_backend.monitors());clock=(self.clock_factory or QPCClock)()
+            self.session=(self.session_factory or MonitorCaptureSession)(self.output_dir,monitor.handle,backend=self.monitor_backend,clock=clock)
+            self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING;return
         if self.target is None:raise ValueError('select a target window')
         selected=self.backend.status(self.target)
         if not selected.valid or selected.pid!=self.target_pid:raise ValueError('selected window was replaced; select it again')
-        from .session import UiCaptureSession
-        from ..capture.backend import QPCClock
         factory=self.session_factory or UiCaptureSession;clock=(self.clock_factory or QPCClock)()
         self.session=factory(self.output_dir,self.target,backend=self.backend,clock=clock)
         self.emergency.clear();self.error='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING
@@ -116,6 +127,8 @@ class SessionController:
         try:
             accepted=self.session.poll();self.status=TrayStatus.RECORDING if accepted else TrayStatus.PAUSED_FOCUS
         except Exception as error:self.status=TrayStatus.ERROR;self.error=str(error)
+        from ..capture.monitor import BLACK_REASON
+        if self.session.discontinuity==BLACK_REASON:self.notice=BLACK_NOTICE   # kept until the next start: one plain line, not a flood
         self.last_drop_count=self.session.drop_count;self.last_segments=getattr(self.session,'committed_count',self.session.segment_index)
     def stop(self):
         if self.session is None:self.status=TrayStatus.IDLE;return
@@ -128,5 +141,6 @@ class SessionController:
         if self.session is None:return None
         discarded=self.session.cancel_current_segment();self.stop();return discarded
     def snapshot(self):
-        return dict(status=self.status.value,target=self.target,target_pid=self.target_pid,error=self.error,drop_count=self.last_drop_count,
-            segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set())
+        return dict(status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
+            capture=(self.session.hwnd,self.session.pid) if self.session is not None else None,error=self.error,drop_count=self.last_drop_count,
+            segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set(),notice=self.notice)

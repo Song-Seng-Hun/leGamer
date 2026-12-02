@@ -1,0 +1,37 @@
+"""Capture-area preview: a thin blue frame around what would be recorded, shown while the tray icon is hovered or its menu is open."""
+from PyQt5.QtCore import Qt,QRect,QRectF
+from PyQt5.QtGui import QPainter,QPen,QColor
+from .hud import ProtectedOverlay
+
+BORDER_COLOR='#2f80ff'
+BORDER_PX=3
+HOLD_NS=500_000_000   # stays this long after the hover or the menu ends
+
+def capture_area(state,window_backend,monitor_backend):
+    """Screen rect (x, y, w, h) in physical pixels of the current target: the chosen window's client area, else the leftmost monitor."""
+    if state.get('target_kind')=='window' and state.get('target'):
+        window=window_backend.status(state['target'])
+        return (window.origin_x,window.origin_y,window.width,window.height) if window.valid and window.width>0 and window.height>0 else None
+    from ..capture.monitor import leftmost_monitor
+    monitor=leftmost_monitor(monitor_backend.monitors());return (monitor.left,monitor.top,monitor.width,monitor.height)
+
+class HoverHold:
+    """Shows on icon hover or open menu; an empty/invalid icon rect (icon in the ^ overflow flyout) never counts as hover."""
+    def __init__(self):self.until=0
+    def wanted(self,now_ns,icon_rect,cursor,menu_open):
+        hover=icon_rect is not None and icon_rect.isValid() and not icon_rect.isEmpty() and icon_rect.contains(cursor)
+        if hover or menu_open:self.until=now_ns+HOLD_NS;return True
+        return now_ns<self.until
+
+class CaptureBorder(ProtectedOverlay):
+    """Frame only, no fill; click-through and excluded from capture like the other overlays."""
+    def __init__(self,protection=None):
+        super().__init__(protection);self.timer.stop();self.area=None   # static paint: no animation timer
+    def set_area(self,area):
+        self.area=area
+        if self.isVisible():self.anchor()
+    def anchor(self,screen=None):
+        if self.area:self.setGeometry(QRect(*self.area))
+    def paintEvent(self,event):
+        p=QPainter(self);half=BORDER_PX/2
+        p.setPen(QPen(QColor(BORDER_COLOR),BORDER_PX));p.setBrush(Qt.NoBrush);p.drawRect(QRectF(half,half,self.width()-BORDER_PX,self.height()-BORDER_PX))

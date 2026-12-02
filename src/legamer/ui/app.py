@@ -3,13 +3,15 @@ import ctypes as C,os,math,time
 from ctypes import wintypes as W
 from PyQt5.QtCore import Qt,QObject,QThread,QTimer,pyqtSignal,pyqtSlot,QAbstractNativeEventFilter,QUrl
 from PyQt5.QtGui import QDesktopServices,QFontDatabase,QCursor
-from PyQt5.QtWidgets import QApplication,QSystemTrayIcon,QWidget
+from PyQt5.QtWidgets import QApplication,QDialog,QSystemTrayIcon,QWidget
 from .state import SessionController,TrayStatus,InputHudState,SubtitleState,overlays_wanted
 from .icons import tray_icon,app_icon
 from .tray_menu import TrayMenu
+from .border import CaptureBorder,HoverHold,capture_area
 from .hud import SubtitleOverlay
 from .input_hud import InputOverlay
-from .prefs import RecordingPrefs,SystemAudioMode,MicMode,WebcamMode,default_prefs_path
+from .prefs import RecordingPrefs,SystemAudioMode,MicMode,WebcamMode,default_prefs_path,record_key_name
+from .key_capture import KeyCaptureDialog
 from .preview import compose
 from .native import native_allowed,GlobalHotkeys,ReadOnlyInputPreview,SideButtonToggle
 from ..core.schema import TextEvent
@@ -21,7 +23,8 @@ class IoWorker(QObject):
     def initialize(self):
         from ..capture.backend import Win32Backend
         try:
-            self.controller.backend=Win32Backend();self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(50)
+            from ..capture.monitor import MonitorBackend
+            self.controller.backend=Win32Backend();self.controller.monitor_backend=MonitorBackend();self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(50)
         except Exception as e:self.controller.status=TrayStatus.ERROR;self.controller.error=str(e)
         self.changed.emit(self.controller.snapshot())
     @pyqtSlot()
@@ -31,6 +34,7 @@ class IoWorker(QObject):
         try:
             if name=='pick':self.windows.emit([w for w in self.controller.list_windows() if w['pid']!=os.getpid() and w['client_rect'][0]>=2 and w['client_rect'][1]>=2])
             elif name=='select':self.controller.select_target(int(value))
+            elif name=='monitor':self.controller.select_monitor()
             elif name=='record':self.controller.start()
             elif name=='save':self.controller.stop()
             elif name=='cancel':self.controller.cancel()
@@ -45,7 +49,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
     def nativeEventFilter(self,event_type,message):
         msg=W.MSG.from_address(int(message))
         if msg.message==0x312 and int(msg.wParam) in self.registered.registered:
-            self.callback({1:'record',2:'save',3:'cancel',4:'stop'}[int(msg.wParam)]);return True,0
+            self.callback({1:'record',2:'save',3:'cancel',4:'stop',5:'toggle'}[int(msg.wParam)]);return True,0
         return False,0
 
 class TrayApp(QObject):
@@ -60,23 +64,25 @@ class TrayApp(QObject):
                 font=Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'/name
                 if font.is_file():QFontDatabase.addApplicationFont(str(font))
         self.application.setWindowIcon(app_icon())
-        self.output_dir=output_dir;self.demo=demo;self.controller=None;self.thread=None;self.hotkeys=None;self.preview=None;self.side_button=None;self.closing=False;self.hud_failed=False
+        self.output_dir=output_dir;self.demo=demo;self.controller=None;self.thread=None;self.hotkeys=None;self.preview=None;self.side_button=None;self.capture=None;self.closing=False;self.hud_failed=False
         self.inputs=InputHudState();self.subtitle=SubtitleState()
         self.subtitle_hud=SubtitleOverlay(self.subtitle);self.input_hud=InputOverlay(self.inputs);self.overlays=(self.subtitle_hud,self.input_hud)
         for overlay in self.overlays:overlay.protection_failed.connect(self.protection_error)
-        self.state=dict(status='idle',target=None,target_pid=None,active=False,error='',drop_count=0,segment_count=0)
+        self.border=CaptureBorder();self.border.protection_failed.connect(self.border_protection_error);self.border_error='';self.hover=HoverHold()
+        self.state=dict(status='idle',target=None,target_pid=None,target_kind='monitor',capture=None,active=False,error='',drop_count=0,segment_count=0)
         # Demo never writes preferences to disk; normal mode keeps them outside the dataset root.
         self.prefs_path=None if demo else (prefs_path or default_prefs_path());self.prefs_error=''
         demo_prefs=RecordingPrefs(SystemAudioMode.ON,MicMode.TEXT_ONLY,WebcamMode.FACE_RIG_ONLY)  # shows every badge kind
         try:self.prefs=RecordingPrefs.load(self.prefs_path) if self.prefs_path else demo_prefs
         except (OSError,ValueError) as error:self.prefs=RecordingPrefs();self.prefs_error=f'기록 설정 파일을 읽지 못해 기본값 사용: {error}'
-        actions={name:(lambda checked=False,n=name:self.action(n)) for name in ('record','save','cancel','pick','stop','folder','power')}
-        self.menu=TrayMenu(actions);self.menu.set_prefs(self.prefs)
+        actions={name:(lambda checked=False,n=name:self.action(n)) for name in ('record','cancel','pick','monitor','stop','folder','power')}
+        self.menu=TrayMenu({**actions,'toggle':self.toggle_record});self.menu.set_prefs(self.prefs)
         self.menu.selected.connect(lambda hwnd:self.action('select',hwnd));self.menu.mode_chosen.connect(self.set_mode)
         # Right click opens the context menu natively; a left click opens the same menu at the cursor.
         self.tray=QSystemTrayIcon(tray_icon('idle'),self);self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(lambda why:self.menu.popup(QCursor.pos()) if why==QSystemTrayIcon.Trigger else None)
         if QSystemTrayIcon.isSystemTrayAvailable():self.tray.show()
+        self.icon_rect=self.tray.geometry;self.cursor_pos=QCursor.pos   # hover sources for the capture-area border (tests swap these)
         self.preview_timer=QTimer(self);self.preview_timer.timeout.connect(self.preview_tick);self.preview_timer.start(20)
         if demo:
             self.demo_count=0;self.demo_timer=QTimer(self);self.demo_timer.timeout.connect(self.demo_tick);self.demo_timer.start(600)
@@ -84,20 +90,48 @@ class TrayApp(QObject):
         else:
             if not native_allowed():raise RuntimeError('normal tray mode needs a Windows desktop; use --demo-hud offscreen')
             from ..capture.backend import Win32Backend
+            from ..capture.monitor import MonitorBackend
             self.preview=ReadOnlyInputPreview(Win32Backend());self.side_button=SideButtonToggle(self.preview.api)
+            self.monitor_preview=ReadOnlyInputPreview(MonitorBackend(),self.preview.api)
             self.controller=SessionController(output_dir);self.worker=IoWorker(self.controller);self.thread=QThread(self)
             self.worker.moveToThread(self.thread);self.thread.started.connect(self.worker.initialize)
             self.command.connect(self.worker.command,Qt.QueuedConnection);self.worker.changed.connect(self.apply_state);self.worker.windows.connect(lambda rows:self.menu.set_windows(rows,self.state.get('target')))
             self.worker.closed.connect(self.finish_quit);self.thread.start()
             self.hotkey_window=QWidget()  # hidden, plain WM_HOTKEY target
-            self.hotkeys=GlobalHotkeys(int(self.hotkey_window.winId()));self.hotkeys.register()
-            self.hotkey_filter=HotkeyFilter(self.hotkeys,self.action);self.application.installNativeEventFilter(self.hotkey_filter)
+            self.hotkeys=GlobalHotkeys(int(self.hotkey_window.winId()),record_vk=self.prefs.record_key);self.hotkeys.register()
+            self.hotkey_filter=HotkeyFilter(self.hotkeys,self.hotkey_command);self.application.installNativeEventFilter(self.hotkey_filter)
+        self.menu.record_key_requested.connect(self.ask_record_key);self.menu.set_record_key(self.prefs.record_key,self.record_key_failed())
         self.apply_state(self.state);self.application.aboutToQuit.connect(self.cleanup)
     def set_mode(self,name,value):
         """Preference only: media capture pipelines are not connected yet, so nothing starts recording here."""
-        self.prefs.choose(name,value)
-        if self.prefs_path:self.prefs.save(self.prefs_path)
-        self.menu.set_prefs(self.prefs)
+        self.prefs.choose(name,value);self.save_prefs()
+        self.menu.set_prefs(self.prefs);self.apply_state(self.state)
+    def save_prefs(self):
+        """A failed save keeps the in-memory choice and shows in the tooltip; the next good save clears it."""
+        if not self.prefs_path:return
+        try:self.prefs.save(self.prefs_path);self.prefs_error=''
+        except OSError as error:self.prefs_error=f'기록 설정 저장 실패: {error}'
+    def record_key_failed(self):return bool(self.hotkeys and self.hotkeys.record_key_failed)
+    def ask_record_key(self):
+        """Open the capture prompt. The key is released meanwhile, or Windows would deliver it to the hotkey instead."""
+        if self.capture is not None:self.capture.activateWindow();return
+        if self.hotkeys:self.hotkeys.release_record_key()
+        self.capture=KeyCaptureDialog();self.capture.finished.connect(self.capture_done);self.capture.show();self.capture.activateWindow()
+    def capture_done(self,result):
+        dialog=self.capture;self.capture=None;dialog.deleteLater()
+        self.set_record_key(dialog.vk if result==QDialog.Accepted else self.prefs.record_key)
+    def set_record_key(self,vk):
+        """(Re)register the key, then save it; a key owned by another app or a failed save shows in the menu line or tooltip."""
+        self.prefs.set_record_key(vk)
+        if self.hotkeys:self.hotkeys.set_record_key(vk)
+        self.save_prefs()
+        self.menu.set_record_key(vk,self.record_key_failed());self.apply_state(self.state)
+    def toggle_record(self):
+        """Menu toggle, side button and record key: 녹화 when no session, 정지 (save) while recording or paused."""
+        if not self.closing:self.action('save' if self.state.get('active') else 'record')
+    def hotkey_command(self,name):
+        if name=='toggle':self.toggle_record()
+        else:self.action(name)
     def action(self,name,value=None):
         if name=='power':
             if self.demo:self.application.quit()
@@ -108,7 +142,8 @@ class TrayApp(QObject):
             return
         if self.demo:
             if name=='pick':self.menu.set_windows([dict(hwnd=1,title='데모 창 · 실제 녹화 없음',pid=0)],self.state['target'])
-            elif name=='select':self.state['target']=value
+            elif name=='select':self.state.update(target=value,target_kind='window')
+            elif name=='monitor':self.state.update(target=None,target_kind='monitor')
             elif name=='record':self.state.update(status='recording',active=True,emergency=False)
             elif name in ('save','cancel'):self.state.update(status='idle',active=False,emergency=False);self.inputs.clear();self.subtitle.clear()
             elif name=='stop':self.state.update(status='paused_focus',active=True,emergency=True);self.inputs.clear()
@@ -122,8 +157,11 @@ class TrayApp(QObject):
         self.menu.set_state(self.state);self.tray.setIcon(tray_icon(status.value))
         tip=f"{'데모 · 녹화 없음' if self.demo else status.value} · 세그먼트 {state.get('segment_count',0)} · 드롭 {state.get('drop_count',0)}"
         if state.get('error'):tip+=' · '+state['error']
-        if self.hotkeys and self.hotkeys.errors:tip+=' · 일부 단축키 등록 실패'
+        if state.get('notice'):tip+=' · '+state['notice']
+        if self.hotkeys and [key for key in self.hotkeys.errors if key!=self.hotkeys.RECORD_ID]:tip+=' · 일부 단축키 등록 실패'
+        if self.record_key_failed():tip+=f' · 녹화 키({record_key_name(self.prefs.record_key)}) 등록 실패: 다른 앱이 사용 중'
         if self.prefs_error:tip+=' · '+self.prefs_error
+        if self.border_error:tip+=' · 캡처 영역 테두리 숨김 · 캡처 제외 미확인: '+self.border_error
         self.tray.setToolTip(tip)
         if overlays_wanted(self.state):
             for overlay in self.overlays:
@@ -135,16 +173,35 @@ class TrayApp(QObject):
         self.hud_failed=True
         for overlay in self.overlays:overlay.hide()
         self.tray.setToolTip('HUD 숨김 · 캡처 제외 미확인: '+message)
+    def border_protection_error(self,message):
+        """The border alone is withdrawn; the game overlays keep their own protection result."""
+        self.border_error=message;self.border.hide();self.apply_state(self.state)
+    def current_area(self):
+        if self.demo:   # no native backends: the leftmost Qt screen stands in for the monitor target
+            screens=QApplication.screens()
+            if not screens:return None
+            rect=min((s.geometry() for s in screens),key=lambda r:(r.x(),r.y()));return (rect.x(),rect.y(),rect.width(),rect.height())
+        return capture_area(self.state,self.preview.backend,self.monitor_preview.backend)
+    def border_tick(self):
+        """Blue frame around the capture area while the icon is hovered or the menu is open, held 0.5 s after."""
+        if not self.hover.wanted(time.monotonic_ns(),self.icon_rect(),self.cursor_pos(),self.menu.isVisible()) or self.border_error:
+            if self.border.isVisible():self.border.hide()
+            return
+        try:area=self.current_area()
+        except (OSError,ValueError):area=None
+        if area is None:self.border.hide();return
+        if area!=self.border.area:self.border.set_area(area)
+        if not self.border.isVisible():self.border.show_protected()
     def side_button_tick(self):
-        """Mouse side button = 녹화 when no session, 정지하고 저장 while recording or paused."""
-        if self.side_button is None or self.closing:return
-        if self.side_button.poll(self.prefs.side_button_record.value):self.action('save' if self.state.get('active') else 'record')
+        if self.side_button is None:return
+        if self.side_button.poll(self.prefs.side_button_record.value):self.toggle_record()
     def preview_tick(self):
-        self.side_button_tick()
+        self.side_button_tick();self.border_tick()
         if self.demo or self.preview is None:return
-        if not self.state.get('active') or self.state.get('status')!='recording':self.inputs.clear();return
+        if not self.state.get('active') or self.state.get('status')!='recording' or not self.state.get('capture'):self.inputs.clear();return
         try:
-            packet=self.preview.poll(self.state['target'],self.state['target_pid']);self.inputs.set_pressed(packet['pressed'],time.monotonic_ns());self.inputs.focused=packet['focused']
+            preview=self.monitor_preview if self.state.get('target_kind')=='monitor' else self.preview
+            packet=preview.poll(*self.state['capture']);self.inputs.set_pressed(packet['pressed'],time.monotonic_ns());self.inputs.focused=packet['focused']
             dx,dy=packet['motion']
             if dx or dy:self.inputs.motion(dx,dy,time.monotonic_ns())
         except (OSError,RuntimeError):self.inputs.clear()
@@ -167,6 +224,7 @@ class TrayApp(QObject):
     def cleanup(self):
         self.preview_timer.stop();self.menu.hide();self.tray.hide()
         for overlay in self.overlays:overlay.timer.stop();overlay.hide()
+        self.border.hide()
         if self.hotkeys:self.hotkeys.close();self.application.removeNativeEventFilter(self.hotkey_filter);self.hotkey_window.close()
         if self.thread:self.thread.quit();self.thread.wait(1000)
     def export_preview(self,path,subtitle_text='좋아, 다리 건너서 오른쪽 탑으로 바로 올라가 보자.'):

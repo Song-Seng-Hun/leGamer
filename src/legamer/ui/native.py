@@ -14,6 +14,20 @@ PREVIEW_VKS={'X1':0x05,'X2':0x06,'CapsLock':0x14,**{f'F{n}':0x6f+n for n in rang
 # prefs.SideButtonMode value -> polled button: upper = X2 (forward), lower = X1 (back).
 SIDE_BUTTON_VKS={'upper':PREVIEW_VKS['X2'],'lower':PREVIEW_VKS['X1']}
 
+TRAY_MUTEX='Local\\leGamerTray'
+ERROR_ALREADY_EXISTS=183
+
+def single_instance(name=TRAY_MUTEX):
+    """Named mutex held for the process lifetime. Returns the handle, or None when another process already holds the name.
+    Not an input/display resource, so it is allowed under the test guards."""
+    kernel=C.WinDLL('kernel32',use_last_error=True)
+    kernel.CreateMutexW.argtypes=[C.c_void_p,W.BOOL,W.LPCWSTR];kernel.CreateMutexW.restype=W.HANDLE
+    kernel.CloseHandle.argtypes=[W.HANDLE];kernel.CloseHandle.restype=W.BOOL
+    handle=kernel.CreateMutexW(None,False,name);error=C.get_last_error()
+    if not handle:raise C.WinError(error)
+    if error==ERROR_ALREADY_EXISTS:kernel.CloseHandle(handle);return None
+    return handle
+
 def native_allowed():
     return os.name=='nt' and os.environ.get('LEGAMER_TEST_NO_OS_INPUT')!='1' and os.environ.get('QT_QPA_PLATFORM') not in ('offscreen','minimal')
 
@@ -56,12 +70,26 @@ class OverlayProtection:
 
 class GlobalHotkeys:
     KEYS={1:0x78,2:0x79,3:0x7a,4:0x7b}  # Ctrl+Shift+F9/F10/F11/F12.
-    def __init__(self,hwnd,api=None):self.hwnd=hwnd;self.api=api or NativeUiApi();self.registered=[];self.errors=[]
+    RECORD_ID=5  # the user's own record key: no modifiers, MOD_NOREPEAT only.
+    def __init__(self,hwnd,api=None,record_vk=None):
+        self.hwnd=hwnd;self.api=api or NativeUiApi();self.registered=[];self.errors=[];self.record_vk=record_vk
     def register(self):
         for key,vk in self.KEYS.items():
             if self.api.RegisterHotKey(self.hwnd,key,0x2|0x4|0x4000,vk):self.registered.append(key)
             else:self.errors.append(key)
+        if self.record_vk is not None:self.set_record_key(self.record_vk)
         return not self.errors
+    @property
+    def record_key_failed(self):return self.RECORD_ID in self.errors
+    def release_record_key(self):
+        """Give the key back (e.g. while the capture prompt needs to see it)."""
+        if self.RECORD_ID in self.registered:self.api.UnregisterHotKey(self.hwnd,self.RECORD_ID);self.registered.remove(self.RECORD_ID)
+        self.errors=[key for key in self.errors if key!=self.RECORD_ID]
+    def set_record_key(self,vk):
+        """(Re)register the record key; False when another app owns it."""
+        self.release_record_key();self.record_vk=vk
+        if self.api.RegisterHotKey(self.hwnd,self.RECORD_ID,0x4000,vk):self.registered.append(self.RECORD_ID);return True
+        self.errors.append(self.RECORD_ID);return False
     def close(self):
         for key in self.registered:self.api.UnregisterHotKey(self.hwnd,key)
         self.registered.clear()
