@@ -180,7 +180,7 @@ def train_arm(out,arm,deadline):
 
     for m in (p.action.decoder,p.memory):m.requires_grad_(True)
 
-    p.train();opt=torch.optim.AdamW([v for v in p.parameters() if v.requires_grad],lr=RECIPE['lr']);scaler=torch.amp.GradScaler('cuda');skips=0
+    p.train();opt=torch.optim.AdamW([v for v in p.parameters() if v.requires_grad],lr=RECIPE['lr']);scaler=torch.amp.GradScaler('cuda',init_scale=RECIPE.get('initial_scale',65536.));skips=0
     monitor=ConditionMonitor(p.action.decoder.condition)
 
     torch.cuda.reset_peak_memory_stats();oracle=MemoryCueOracle()

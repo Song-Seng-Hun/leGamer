@@ -18,7 +18,7 @@ if _source:
     sys.path.insert(0,str(root))
 try:
     from hnets.model import HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec,_stream_center,StreamingState
-    from hnets.vision_hit import VisionHiTConfig,VisionHiTEncoder,CentralPrefixAdapter
+    from hnets.vision_hit import VisionHiTConfig,VisionHiTEncoder,CentralPrefixAdapter,VisionPacket
     from hnets.action_hnet import ActionHNet,ActionHNetConfig
     from hnets.action_codec import ActionState as HActionState
     from hnets.multimodal_session import MultimodalSession,PlatonSlotFusion,SessionConflict
@@ -143,11 +143,13 @@ class HNetBCPolicy(nn.Module):
     Frozen text LM stays FP32/eval. Caller uses CUDA FP16 autocast. Synthetic UI
     exposes LMB only; profile conversion is an explicit old-H-nets boundary.
     """
-    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit'):
         super().__init__()
         self.lm=lm.requires_grad_(False).eval()
         d=lm.cfg.center.dim
-        self.vision=VisionHiTEncoder(vision_cfg or VisionHiTConfig(patch_size=32,d_lv1=64,d_lv2=96,d_lv3=d,
+        if vision_backend not in ('hit','conv_precision'):raise ValueError('unknown vision backend')
+        self.vision_backend=vision_backend
+        self.vision=ConvVisionBridge(d) if vision_backend=='conv_precision' else VisionHiTEncoder(vision_cfg or VisionHiTConfig(patch_size=32,d_lv1=64,d_lv2=96,d_lv3=d,
             heads_lv1=4,heads_lv2=4,heads_lv3=16,num_slots=2,window_size=2,ffn_mult=2.))
         self.vision_adapter=CentralPrefixAdapter(d)
         self.action=ActionHNet(ActionHNetConfig(d_center=d,hidden_dim=64,horizon=horizon))
@@ -156,8 +158,12 @@ class HNetBCPolicy(nn.Module):
         self.session=BoundedSession(self.lm,vision_adapter=self.vision_adapter,action_model=self.action,
                                       platon_fusion=self.fusion,max_center_tokens=max_center_tokens)
 
-        self.goal_embedding=nn.Embedding(258,64);self.goal_projection=nn.Linear(64,d)
-        self.spatial_keys=nn.Linear(5,64);self.spatial_query=nn.Linear(d+64,64);self.spatial_projection=nn.Linear(64,d)
+        if vision_backend=='hit':
+            self.goal_embedding=nn.Embedding(258,64);self.goal_projection=nn.Linear(64,d)
+            self.spatial_keys=nn.Linear(5,64);self.spatial_query=nn.Linear(d+64,64);self.spatial_projection=nn.Linear(64,d)
+        else:
+            self.goal_text_projection=nn.Linear(lm.embed.embedding_dim,64)
+            self.goal_projection=nn.Linear(64,d)
         self.memory=RecurrentSlots(d,num_mem_tokens);self.num_mem_tokens=num_mem_tokens
         self.reset_count=0;self.reset_history=deque(maxlen=64);self._in_chunk=False;self.profile_latency=False
         self.reset_memory()
@@ -205,13 +211,13 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit'):
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens).to(device)  # No half conversion: lattice weights must stay FP32.
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend).to(device)  # No half conversion: lattice weights must stay FP32.
         model.reset_memory();model.source_step=checkpoint['step']
         return model
 
@@ -227,11 +233,21 @@ class HNetBCPolicy(nn.Module):
     def features(self,sample):
         started=self._clock();at_ms=self._lifecycle(sample);device=next(self.parameters()).device
         state=self._state(sample['state']);ids=torch.tensor([list(sample['goal_text'].encode('utf-8')) or [256]],device=device,dtype=torch.long)
-        goal=self.goal_embedding(ids).mean(1);goal_token=.1*self.goal_projection(goal).unsqueeze(1)
+        if self.vision_backend=='hit':goal=self.goal_embedding(ids).mean(1)
+        else:
+            # Frozen native byte embeddings, no benchmark parser/category labels.
+            goal=self.goal_text_projection(self.lm.embed(ids).mean(1).float())
+        goal_token=.1*self.goal_projection(goal).unsqueeze(1)
         timing={k:0. for k in ('vision','center','memory','action')}
         mark=self._clock()
         if sample['goal_text']!=self._goal_text:
-            self.session.consume_text(ids,self.session.stamp(at_ms,source='goal'));self._goal_text=sample['goal_text']
+            if self.vision_backend=='conv_precision':
+                # Goal representation already comes from frozen native byte
+                # embeddings. Dispatch its bounded token through the center;
+                # avoid re-running the outer byte hierarchy for every reset.
+                self.session.consume_aligned_slot({'text':goal_token},self.session.stamp(at_ms,source='goal'))
+            else:self.session.consume_text(ids,self.session.stamp(at_ms,source='goal'))
+            self._goal_text=sample['goal_text']
         timing['center']+=(self._clock()-mark)*1000
         mark=self._clock()
         versions=sample.get('frame_target_versions',(sample.get('target_version',''),)*len(sample['frame_ids']))
@@ -247,10 +263,14 @@ class HNetBCPolicy(nn.Module):
                 fid=sample['frame_ids'][i]
                 if fid not in self._seen:unique.append(i);self._seen[fid]=None
             while len(self._seen)>self.session.max_center_tokens:self._seen.popitem(last=False)
-            packet=self.vision(images[unique]);tokens=self.vision_adapter.project_vision(packet).reshape(1,-1,self.lm.cfg.center.dim)
+            if self.vision_backend=='conv_precision':
+                context=self.session.last_hidden[:,0] if self.session.last_hidden is not None else goal_token[:,0]*0
+                packet=self.vision(images[unique],goal,state.cursor_uv,context,state.cursor_visible)
+            else:packet=self.vision(images[unique])
+            tokens=self.vision_adapter.project_vision(packet).reshape(1,-1,self.lm.cfg.center.dim)
         else:tokens=self.fusion.modal_idle['vision'].view(1,1,-1)
         valid=eligible
-        if valid:
+        if valid and self.vision_backend=='hit':
             pixels=F.adaptive_avg_pool2d(images[valid[-1]:valid[-1]+1],(8,8)).flatten(2).transpose(1,2)
             grid=torch.linspace(-1,1,8,device=device);yy,xx=torch.meshgrid(grid,grid,indexing='ij')
             xy=torch.stack([xx.flatten(),yy.flatten()],-1).unsqueeze(0)
@@ -616,3 +636,49 @@ class PrecisionVisionProbe(AwakeVisionProbe):
         grid=(center[:,None,None,:]+delta[None])*2/(w-1)-1
         grid=grid[:,None].expand(-1,t,-1,-1,-1).reshape(b*t,size,size,2)
         return F.grid_sample(frames.flatten(0,1),grid.to(frames.dtype),mode='bilinear',padding_mode='border',align_corners=True).reshape(b,t,c,size,size)
+
+
+class ConvVisionBridge(nn.Module):
+    """Own L1 Conv, goal-FiLM, four bounded central tokens per frame.
+
+    Inputs are public RGB/goal embedding/cursor and previous central context.
+    No color-name parser, bounding boxes, target IDs or task labels. The sampled
+    peak is complemented by a differentiable attention token, preserving action
+    gradients into heatmap selection. Projection is a genuine VisionPacket;
+    existing CentralPrefixAdapter and session clocks own central dispatch.
+    """
+    tokens_per_frame=4
+    def __init__(self,dim):
+        super().__init__()
+        self.encoder=AwakeVisionProbe('conv').encoder
+        self.query=nn.Linear(64,15);self.context_query=nn.Linear(dim,15,bias=False)
+        self.film=QueryFiLM(32)
+        self.key=nn.Conv2d(128,64,1);self.appearance=nn.Linear(15,64)
+        self.offset=nn.Conv2d(128,2,3,padding=1)
+        nn.init.zeros_(self.offset.weight);nn.init.zeros_(self.offset.bias)
+        self.project=nn.Sequential(nn.Linear(133,dim),nn.LayerNorm(dim))
+        self.role=nn.Parameter(torch.randn(4,dim)*.01)
+
+    def forward(self,images,goal,cursor,context,cursor_visible=True):
+        n=images.shape[0]
+        q=self.query(F.layer_norm(goal.float(),(64,)))+.1*self.context_query(F.layer_norm(context.float(),(context.shape[-1],)))
+        q=q.expand(n,-1)
+        x=self.encoder[:3](images);x=self.film(x,q);x=self.encoder[3:](x)
+        _,c,h,w=x.shape;values=x.flatten(2).transpose(1,2)
+        scores=(self.key(x).flatten(2).transpose(1,2).float()*self.appearance(q).float()[:,None]).sum(-1)/8
+        weights=scores.softmax(-1)
+        yy,xx=torch.meshgrid(torch.arange(h,device=x.device)*8/(images.shape[-2]-1),torch.arange(w,device=x.device)*8/(images.shape[-1]-1),indexing='ij')
+        coords=torch.stack([xx,yy],-1).float().reshape(1,h*w,2).expand(n,-1,-1)
+        offsets=self.offset(x).float().tanh().flatten(2).transpose(1,2)
+        spacing=torch.tensor([8/(images.shape[-1]-1),8/(images.shape[-2]-1)],device=x.device)
+        peak=PeakSpatialReadout.peak_coordinates(scores,coords,offsets,spacing)
+        index=scores.argmax(-1);batch=torch.arange(n,device=x.device)
+        features=torch.stack([values.mean(1),(weights[:,:,None].to(values.dtype)*values).sum(1),values[batch,index],values.amax(1)],1)
+        middle=torch.full_like(peak,.5);location=torch.stack([middle,(weights[:,:,None]*coords).sum(1),peak,middle],1)
+        cursor=torch.as_tensor(cursor,device=x.device,dtype=torch.float32).view(1,1,2)
+        visible=torch.full((n,4,1),float(cursor_visible),device=x.device)
+        geometry=torch.cat([location,location-cursor,visible],-1)
+        tokens=self.project(torch.cat([features,geometry.to(features.dtype)],-1))+self.role[None]
+        uniform=torch.full_like(weights,1/weights.shape[-1]);onehot=F.one_hot(index,h*w).to(weights.dtype)
+        attention=torch.stack([uniform,weights,onehot,uniform],1)
+        return VisionPacket(tokens,torch.ones(n,4,device=x.device,dtype=torch.bool),location,attention)
