@@ -21,21 +21,22 @@ class ObservationAssembler:
         frames=tuple(frames)
         if any(r.episode_id!=episode_id for r in frames): raise ValueError('cross-episode frame candidates')
         ordered=sorted(frames,key=lambda r:(r.available_ns,r.frame_seq))
-        images=[]; ids=[]; pad=[]; age=[]; previous=None
+        images=[]; ids=[]; pad=[]; age=[]; available=[]; versions=[]; previous=None
         for delta in self.offsets_ns:
             target=decision_ns+delta
             eligible=[r for r in ordered if r.available_ns<=target and r.available_ns<=decision_ns]
             if not eligible:
-                images.append(np.zeros((3,256,256),np.uint8)); ids.append(None); pad.append(True); age.append(-1)
+                images.append(np.zeros((3,256,256),np.uint8)); ids.append(None); pad.append(True); age.append(-1);available.append(-1);versions.append(None)
             else:
                 r=eligible[-1]
                 image=get_image(r.frame_id)
                 if image.dtype!=np.uint8 or image.shape!=(3,256,256): raise ValueError('uint8 CHW screen required')
                 images.append(image); ids.append(r.frame_id); pad.append(r.frame_id==previous)
-                age.append(target-r.capture_ns); previous=r.frame_id
+                age.append(target-r.capture_ns);available.append(r.available_ns);versions.append(r.target_version); previous=r.frame_id
         return dict(episode_id=episode_id,decision_ns=decision_ns,images=np.stack(images),frame_ids=tuple(ids),
                     frame_pad_mask=np.array(pad,dtype=bool),frame_age_ns=np.array(age,dtype=np.int64),
-                    goal_text=goal_text,state=state or ActionState(supported=(True,)+(False,)*62))
+                    goal_text=goal_text,state=state or ActionState(supported=(True,)+(False,)*62),
+                    target_version=eligible[-1].target_version if eligible else '',frame_available_ns=tuple(available),frame_target_versions=tuple(versions))
 
 
 class DecodedFrameCache:
@@ -135,7 +136,7 @@ class LeGamerWindowDataset:
                 obj=json.loads(label['action_json']); obj['commands']=tuple(obj['commands']); step=ActionStep(**obj)
             else: step=ActionStep(f'pad-{future}',future*50,kind='PAD')
             steps.append(step); mask.append(valid)
-        sample.update(target_steps=tuple(steps),action_loss_mask=np.array(mask,dtype=bool),split=self.split)
+        sample.update(control_source=row.get('control_source','demo'),input_epoch=row.get('input_epoch',0),target_steps=tuple(steps),action_loss_mask=np.array(mask,dtype=bool),split=self.split)
         return sample
 
     def compute_stats(self,destination=None):

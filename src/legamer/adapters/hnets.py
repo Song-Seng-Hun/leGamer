@@ -3,6 +3,11 @@ import os
 import sys
 from pathlib import Path
 from dataclasses import replace
+from collections import OrderedDict,deque
+from contextlib import contextmanager
+import time,math
+from torch.utils.checkpoint import checkpoint
+import torch.nn.functional as F
 import torch
 from torch import nn
 
@@ -12,22 +17,103 @@ if _source:
     if not (root/'hnets'/'model.py').is_file(): raise ImportError('LEGAMER_HNETS_SOURCE is not an H-nets source root')
     sys.path.insert(0,str(root))
 try:
-    from hnets.model import HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec
+    from hnets.model import HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec,_stream_center,StreamingState
     from hnets.vision_hit import VisionHiTConfig,VisionHiTEncoder,CentralPrefixAdapter
     from hnets.action_hnet import ActionHNet,ActionHNetConfig
     from hnets.action_codec import ActionState as HActionState
-    from hnets.multimodal_session import MultimodalSession,PlatonSlotFusion
+    from hnets.multimodal_session import MultimodalSession,PlatonSlotFusion,SessionConflict
 except ImportError as exc:
     raise ImportError('H-nets adapter requires torch and an installed H-nets package or LEGAMER_HNETS_SOURCE') from exc
 
 
+def detached(value):
+    if torch.is_tensor(value):return value.detach()
+    if isinstance(value,dict):return {k:detached(v) for k,v in value.items()}
+    if isinstance(value,tuple):return tuple(detached(v) for v in value)
+    if isinstance(value,list):return [detached(v) for v in value]
+    if isinstance(value,StreamingState):return StreamingState(detached(value.rows))
+    return value
+
+
+class BoundedSession(MultimodalSession):
+    """Rolling attention window; recurrent S/conv/Lattice state is never reset.
+
+    Native center count is the retained cache length. total_count is the absolute
+    central event clock used by Lattice; attention RoPE keys are rebased together
+    when the oldest KV entries expire. This is an explicit sliding-window policy,
+    not parity with unbounded full attention after eviction.
+    """
+    def __init__(self,*args,checkpoint_center=True,**kwargs):
+        self.checkpoint_center=checkpoint_center
+        super().__init__(*args,**kwargs)
+
+    def _append(self,tokens,kind,metadata=None):
+        if not self._active:raise SessionConflict('central dispatch outside owned event')
+        if tokens.ndim!=3 or tokens.size(0)!=1 or tokens.size(-1)!=self.lm.cfg.center.dim:raise ValueError('expected [1,N,D]')
+        n=tokens.size(1)
+        if n>self.max_center_tokens:raise SessionConflict('single event exceeds center budget')
+        old=dict(self.center_state or {});count=old.get('count',0);total=old.get('total_count',count)
+        drop=max(0,count+n-self.max_center_tokens)
+        if drop:
+            blocks=[]
+            for block in old.get('blocks',()):
+                block=dict(block);mix=dict(block['mix'])
+                if 'k' in mix:
+                    key=mix['k'][:,:,drop:];half=key.shape[-1]//2
+                    angle=-drop*10000.**(-torch.arange(half,device=key.device,dtype=torch.float32)/half)
+                    left,right=key.float().chunk(2,-1)
+                    mix['k']=torch.cat([left*angle.cos()-right*angle.sin(),left*angle.sin()+right*angle.cos()],-1).to(key.dtype)
+                    mix['v']=mix['v'][:,:,drop:].clone();mix['rope_offset']=key.size(2)
+                    if not key.size(2):mix.pop('pending_v',None)
+                block['mix']=mix;blocks.append(block)
+            old['blocks']=tuple(blocks);old['count']=count-drop
+        if n==0:return tokens
+        pos=torch.arange(total,total+n,device=tokens.device,dtype=torch.long).unsqueeze(0)
+        if self.checkpoint_center and tokens.is_cuda and torch.is_grad_enabled() and (tokens.requires_grad or self.center_state is not None):
+            y,core=checkpoint(_stream_center,self.center,tokens,old,pos,self.central_cum_ratio,use_reentrant=False)
+        else:y,core=_stream_center(self.center,tokens,old,pos,self.central_cum_ratio)
+        self.center_state={**old,**core,**(metadata or {}),'total_count':total+n}
+        self.last_hidden=y[:,-1:];self.last_kind=kind
+        return y
+    def _event(self,stamp,kind,work):
+        result=super()._event(stamp,kind,work)
+        self.tape=self.tape[-self.max_center_tokens:]
+        return result
+    def detach(self):
+        self.center_state=detached(self.center_state);self.text_cache=detached(self.text_cache);self.last_hidden=detached(self.last_hidden)
+
+
+class RecurrentSlots(nn.Module):
+    def __init__(self,dim,count):
+        super().__init__()
+        if type(count) is not int or count not in (0,8):raise ValueError('MEM tokens must be0 or8')
+        self.count=count
+        if not count:return
+        rank=min(64,dim)
+        self.initial=nn.Parameter(torch.randn(count,dim)*.02)
+        self.query=nn.Linear(dim,rank,bias=False);self.key=nn.Linear(dim,rank,bias=False)
+        self.down=nn.Linear(dim,rank);self.up=nn.Linear(rank,dim)
+        self.gate=nn.Linear(rank,1);nn.init.constant_(self.gate.bias,-1.)
+        self.read_scale=nn.Parameter(torch.tensor(.1));self.norm=nn.LayerNorm(dim)
+    def reset_state(self):return self.initial.unsqueeze(0) if self.count else None
+    def read(self,tokens,state):
+        if not self.count:return tokens
+        weights=torch.softmax((self.query(tokens).float()@self.key(state).float().transpose(-1,-2))/math.sqrt(self.query.out_features),-1).to(tokens.dtype)
+        return tokens+torch.tanh(self.read_scale)*weights@self.norm(state).to(tokens.dtype)
+    def write(self,hidden,state):
+        if not self.count:return None
+        x=torch.tanh(self.down(self.norm(state)+hidden));gate=torch.sigmoid(self.gate(x))
+        return state*(1-gate)+gate*self.up(x)
+
+
+
 class HNetBCPolicy(nn.Module):
-    """B=1 four-frame window policy; reset tape each decision in train and eval.
+    """B=1 causal window policy with explicitly bounded episode-local state.
 
     Frozen text LM stays FP32/eval. Caller uses CUDA FP16 autocast. Synthetic UI
     exposes LMB only; profile conversion is an explicit old-H-nets boundary.
     """
-    def __init__(self,lm,*,horizon=4,vision_cfg=None):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256):
         super().__init__()
         self.lm=lm.requires_grad_(False).eval()
         d=lm.cfg.center.dim
@@ -36,18 +122,66 @@ class HNetBCPolicy(nn.Module):
         self.vision_adapter=CentralPrefixAdapter(d)
         self.action=ActionHNet(ActionHNetConfig(d_center=d,hidden_dim=64,horizon=horizon))
         self.fusion=PlatonSlotFusion(d)
-        self.session=MultimodalSession(self.lm,vision_adapter=self.vision_adapter,action_model=self.action,
-                                      platon_fusion=self.fusion,max_center_tokens=256)
+        self.session=BoundedSession(self.lm,vision_adapter=self.vision_adapter,action_model=self.action,
+                                      platon_fusion=self.fusion,max_center_tokens=max_center_tokens)
+
+        self.goal_embedding=nn.Embedding(258,64);self.goal_projection=nn.Linear(64,d)
+        self.spatial_keys=nn.Linear(5,64);self.spatial_query=nn.Linear(d+64,64);self.spatial_projection=nn.Linear(64,d)
+        self.memory=RecurrentSlots(d,num_mem_tokens);self.num_mem_tokens=num_mem_tokens
+        self.reset_count=0;self.reset_history=deque(maxlen=64);self._in_chunk=False;self.profile_latency=False
+        self.reset_memory()
+
+    def _apply(self,fn):
+        result=super()._apply(fn)
+        if hasattr(self,'session'):self.reset_memory('discontinuity')
+        return result
+
+    def reset_memory(self,reason='episode_start'):
+        if not isinstance(reason,str) or not reason:raise ValueError('explicit reset reason required')
+        self.session.reset();self.mem_state=self.memory.reset_state();self._binding=None;self._last_decision=None;self._goal_text=None
+        self._context_start_ns=None if reason in ('window_change','user_takeover','source_change','discontinuity') else 0
+        self._seen=OrderedDict();self.reset_count+=1;self.reset_history.append(reason);self.last_timings={}
+
+    def detach_memory(self):
+        self.session.detach()
+        if self.mem_state is not None:self.mem_state=self.mem_state.detach()
+
+    @contextmanager
+    def memory_chunk(self):
+        if self._in_chunk:raise RuntimeError('nested memory chunk')
+        self._in_chunk=True
+        try:yield self
+        finally:self.detach_memory();self._in_chunk=False
+
+    def _clock(self):
+        if self.profile_latency and next(self.parameters()).is_cuda:torch.cuda.synchronize()
+        return time.perf_counter()
+
+    def _lifecycle(self,sample):
+        binding=(sample.get('episode_id','anonymous'),sample.get('target_hwnd',sample.get('target_version','')),
+                 sample.get('control_source','demo'),sample.get('input_epoch',0))
+        decision=sample.get('decision_ns',0 if self._last_decision is None else self._last_decision+50_000_000)
+        reason=None;already_active=self._binding is not None
+        if self._binding is not None:
+            if binding[0]!=self._binding[0]:reason='episode_start'
+            elif binding[1]!=self._binding[1]:reason='window_change'
+            elif binding[2]!=self._binding[2]:reason='user_takeover' if binding[2]=='user_takeover' else 'source_change'
+            elif binding[3]!=self._binding[3] or sample.get('discontinuity') or decision<=self._last_decision:reason='discontinuity'
+        if reason:self.reset_memory(reason)
+        self._binding=binding;self._last_decision=decision
+        if self._context_start_ns is None:self._context_start_ns=decision
+        if not self._in_chunk and already_active and not reason:self.detach_memory()
+        return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256):
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg).to(device)  # No half conversion: lattice weights must stay FP32.
-        model.source_step=checkpoint['step']
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens).to(device)  # No half conversion: lattice weights must stay FP32.
+        model.reset_memory();model.source_step=checkpoint['step']
         return model
 
     def train(self,mode=True):
@@ -60,23 +194,53 @@ class HNetBCPolicy(nn.Module):
         return HActionState(**values)
 
     def features(self,sample):
-        device=next(self.parameters()).device
-        self.session.reset()
-        state=self._state(sample['state'])
-        ids=torch.tensor([list(sample['goal_text'].encode('utf-8'))],device=device,dtype=torch.long)
-        with torch.no_grad():
-            self.session.consume_text(ids,self.session.stamp(0,source='goal'))
-        images=torch.tensor(sample['images'],device=device,dtype=torch.float32)/255.
-        packet=self.vision(images)
-        tokens=self.vision_adapter.project_vision(packet)
-        valid=torch.tensor([fid is not None for fid in sample['frame_ids']],device=device,dtype=torch.bool)
-        # Repeated old frames are real observed history; only absent frames use PAD.
-        padding=self.fusion.modal_pad['vision'].view(1,1,-1).to(tokens.dtype)
-        tokens=torch.where(valid[:,None,None],tokens,padding).reshape(1,-1,tokens.size(-1))
+        started=self._clock();at_ms=self._lifecycle(sample);device=next(self.parameters()).device
+        state=self._state(sample['state']);ids=torch.tensor([list(sample['goal_text'].encode('utf-8')) or [256]],device=device,dtype=torch.long)
+        goal=self.goal_embedding(ids).mean(1);goal_token=.1*self.goal_projection(goal).unsqueeze(1)
+        timing={k:0. for k in ('vision','center','memory','action')}
+        mark=self._clock()
+        if sample['goal_text']!=self._goal_text:
+            self.session.consume_text(ids,self.session.stamp(at_ms,source='goal'));self._goal_text=sample['goal_text']
+        timing['center']+=(self._clock()-mark)*1000
+        mark=self._clock()
+        versions=sample.get('frame_target_versions',(sample.get('target_version',''),)*len(sample['frame_ids']))
+        available=sample.get('frame_available_ns',(self._context_start_ns,)*len(sample['frame_ids']))
+        eligible=[i for i,fid in enumerate(sample['frame_ids']) if fid is not None and versions[i]==sample.get('target_version',versions[i]) and available[i]>=self._context_start_ns]
+        new=[i for i in eligible if sample['frame_ids'][i] not in self._seen]
+        # A repeated frame ID is not a new observation. Stateless resets naturally
+        # ingest the whole four-frame tape; persistent sessions ingest only new IDs.
+        images=torch.as_tensor(sample['images'],device=device,dtype=torch.float32)/255.
+        if new:
+            unique=[]
+            for i in new:
+                fid=sample['frame_ids'][i]
+                if fid not in self._seen:unique.append(i);self._seen[fid]=None
+            while len(self._seen)>self.session.max_center_tokens:self._seen.popitem(last=False)
+            packet=self.vision(images[unique]);tokens=self.vision_adapter.project_vision(packet).reshape(1,-1,self.lm.cfg.center.dim)
+        else:tokens=self.fusion.modal_idle['vision'].view(1,1,-1)
+        valid=eligible
+        if valid:
+            pixels=F.adaptive_avg_pool2d(images[valid[-1]:valid[-1]+1],(8,8)).flatten(2).transpose(1,2)
+            grid=torch.linspace(-1,1,8,device=device);yy,xx=torch.meshgrid(grid,grid,indexing='ij')
+            xy=torch.stack([xx.flatten(),yy.flatten()],-1).unsqueeze(0)
+            keys=torch.tanh(self.spatial_keys(torch.cat([pixels,xy],-1)))
+            context=self.session.last_hidden[:,0] if self.session.last_hidden is not None else goal_token[:,0]*0
+            query=self.spatial_query(torch.cat([context,goal],-1)).unsqueeze(1)
+            attention=torch.softmax((query.float()@keys.float().transpose(1,2))/8,-1).to(keys.dtype)
+            spatial=self.spatial_projection(attention@keys)
+            tokens=torch.cat([tokens,spatial],1)
+        tokens=tokens+goal_token
+        timing['vision']+=(self._clock()-mark)*1000
+        mark=self._clock();tokens=self.memory.read(tokens,self.mem_state);timing['memory']+=(self._clock()-mark)*1000
+        mark=self._clock()
         action_token=self.action.central_adapter.project(self.action.state_encoder([state]))
-        self.session.consume_aligned_slot({'vision':tokens,'action':action_token},self.session.stamp(1,source='window'),idle_modalities=('audio',))
-        self.session.consume_action(state,self.session.stamp(2,source='snapshot'))
-        return self.session.action_readout(),state
+        self.session.consume_aligned_slot({'vision':tokens,'action':action_token},self.session.stamp(at_ms,source='window'),idle_modalities=('audio',))
+        self.session.consume_action(state,self.session.stamp(at_ms,source='snapshot'))
+        hidden=self.session.action_readout()+goal_token
+        timing['center']+=(self._clock()-mark)*1000
+        mark=self._clock();self.mem_state=self.memory.write(hidden,self.mem_state);timing['memory']+=(self._clock()-mark)*1000
+        timing['total']=(self._clock()-started)*1000;self.last_timings=timing
+        return hidden,state
 
     def loss(self,sample):
         hidden,state=self.features(sample)
@@ -91,7 +255,12 @@ class HNetBCPolicy(nn.Module):
     @torch.no_grad()
     def predict(self,sample):
         hidden,state=self.features(sample)
-        return self.action.generate_action_chunk(hidden,[state],commit_prefix=1)['chunks'][0].steps[0]
+        mark=self._clock();step=self.action.generate_action_chunk(hidden,[state],commit_prefix=1)['chunks'][0].steps[0]
+        elapsed=(self._clock()-mark)*1000;self.last_timings['action']=elapsed;self.last_timings['total']+=elapsed
+        return step
 
     def learned_state_dict(self):
         return {k:v.detach().cpu() for k,v in self.state_dict().items() if not k.startswith('lm.')}
+
+# Public descriptive alias; HNetBCPolicy remains the existing import contract.
+HNetPolicyAdapter=HNetBCPolicy
