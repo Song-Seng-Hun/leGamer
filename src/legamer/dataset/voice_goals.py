@@ -17,25 +17,30 @@ class GoalSegment:
     source:str
     confidence:float|None=None
     audio_relpath:str|None=None
+    speaker:str='user'
     def __post_init__(self):
         _episode_id(self.episode_id)
         if any(type(n) is not int or not 0<=n<2**63 for n in (self.start_ns,self.end_ns)) or self.start_ns>self.end_ns:raise ValueError('invalid goal span')
         if not isinstance(self.goal_text,str) or not self.goal_text.strip() or len(self.goal_text.strip())>512:raise ValueError('goal text must have1..512 characters')
         object.__setattr__(self,'goal_text',self.goal_text.strip())
         if self.source not in ('voice_whisper','voice_live','manual_timeline'):raise ValueError('invalid goal source')
+        if self.speaker not in ('user','assistant','self'):raise ValueError('invalid dialogue speaker')
         if self.confidence is not None and (type(self.confidence) not in (int,float) or not math.isfinite(self.confidence) or not 0<=self.confidence<=1):raise ValueError('confidence must lie in[0,1]')
         path=self.audio_relpath
         if path is not None and (not isinstance(path,str) or not path or len(path)>256 or '\\' in path or ':' in path or PurePosixPath(path).is_absolute() or any(p in ('.','..','') for p in path.split('/'))):raise ValueError('unsafe audio relative path')
 
 
-_SCHEMA=pa.schema([('episode_id',pa.string()),('start_ns',pa.int64()),('end_ns',pa.int64()),('goal_text',pa.string()),('source',pa.string()),('confidence',pa.float64()),('audio_relpath',pa.string())])
+_SCHEMA=pa.schema([('episode_id',pa.string()),('start_ns',pa.int64()),('end_ns',pa.int64()),('goal_text',pa.string()),('source',pa.string()),('confidence',pa.float64()),('audio_relpath',pa.string()),('speaker',pa.string())])
 
 
 def _rows(eid,segments):
     rows=[s if isinstance(s,GoalSegment) else GoalSegment(**s) for s in segments]
     if any(s.episode_id!=eid for s in rows):raise ValueError('cross-episode goals')
     rows.sort(key=lambda s:(s.start_ns,s.end_ns))
-    if any(a.end_ns>b.start_ns for a,b in zip(rows,rows[1:])):raise ValueError('overlapping goal spans')
+    ends={}
+    for row in rows:
+        if row.start_ns<ends.get(row.speaker,-1):raise ValueError('overlapping goal spans within speaker')
+        ends[row.speaker]=row.end_ns
     return [asdict(s) for s in rows]
 
 
@@ -88,9 +93,18 @@ def align_transcript_to_goals(transcript_data,*,episode_id,episode_start_ns=0,ho
     return result
 
 
+def resolve_dialogue_for_tick(tick_ns,goal_rows,*,fallback_goal=''):
+    """Half-open spans. Assistant has reply priority over simultaneous self text."""
+    active=[]
+    for row in goal_rows:
+        value=asdict(row) if isinstance(row,GoalSegment) else row
+        if value['start_ns']<=tick_ns<value['end_ns']:active.append(value)
+    users=[r for r in active if r.get('speaker','user')=='user']
+    replies=[r for r in active if r.get('speaker','user') in ('assistant','self')]
+    user=max(users,key=lambda r:r['start_ns']) if users else None
+    reply=max(replies,key=lambda r:(r['speaker']=='assistant',r['start_ns'])) if replies else None
+    return dict(user_goal=user['goal_text'] if user else fallback_goal,reply_text=reply['goal_text'] if reply else '',reply_speaker=reply['speaker'] if reply else None)
+
+
 def resolve_goal_for_tick(tick_ns,goal_rows,fallback_goal=''):
-    """Half-open spans [start,end); the next utterance owns a shared boundary."""
-    active=[r for r in goal_rows if (r.start_ns if isinstance(r,GoalSegment) else r['start_ns'])<=tick_ns<(r.end_ns if isinstance(r,GoalSegment) else r['end_ns'])]
-    if not active:return fallback_goal
-    row=max(active,key=lambda r:r.start_ns if isinstance(r,GoalSegment) else r['start_ns'])
-    return row.goal_text if isinstance(row,GoalSegment) else row['goal_text']
+    return resolve_dialogue_for_tick(tick_ns,goal_rows,fallback_goal=fallback_goal)['user_goal']

@@ -104,3 +104,15 @@ default `vision_backend` for Step 9C real-game training from scratch; legacy
 `hit` / `hit_precision` / `conv_precision` remain explicit overrides for
 reproducing old Step 2–8 checkpoints and tests.
 See LEGAMER-STEP9B4-RETENTION-COMPLETE-CODEX-20261204.md.
+
+
+## Step10A dialogue adaptation
+
+Use JointDialogueTrainer with dialogue_ratio>0 for general-chat rehearsal, or
+provide assistant/self goal timelines for in-game speech. These paths attach
+head-only LoRA and SpeakGate automatically. Ratio0 with no reply timelines or
+loaded adapters delegates unchanged to the ordinary game-only trainer. No
+base LM is unfrozen or duplicated. max_bytes controls per-sample text history;
+max_new_bytes bounds inference replies. This is a labeled-data training route,
+not a demonstrated fluency/retention gain. See [DIALOGUE_JOINT_TRAINING.md](DIALOGUE_JOINT_TRAINING.md)
+for masks, loading, conditions and unverified 150M GPU limits.

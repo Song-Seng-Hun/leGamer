@@ -366,7 +366,9 @@ class HNetBCPolicy(nn.Module):
             channels=torch.tensor([[s.commands for s in steps]],device=device),wheel=torch.tensor([[s.wheel_y for s in steps]],device=device),
             text=torch.tensor([[int(s.text is not None) for s in steps]],device=device))
         mask=torch.tensor(sample['action_loss_mask'][None],device=device,dtype=torch.bool)
-        return self.action.compute_action_losses(hidden,[state],targets,valid_steps=mask)
+        result=self.action.compute_action_losses(hidden,[state],targets,valid_steps=mask)
+        result['central_hidden']=hidden
+        return result
 
     @torch.no_grad()
     def predict(self,sample):
