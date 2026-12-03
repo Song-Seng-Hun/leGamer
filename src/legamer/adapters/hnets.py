@@ -43,8 +43,9 @@ class BoundedSession(MultimodalSession):
     when the oldest KV entries expire. This is an explicit sliding-window policy,
     not parity with unbounded full attention after eviction.
     """
-    def __init__(self,*args,checkpoint_center=True,**kwargs):
+    def __init__(self,*args,checkpoint_center=True,center_cuda_graph=False,**kwargs):
         self.checkpoint_center=checkpoint_center
+        self.center_cuda_graph=center_cuda_graph;self._graph_center=None
         super().__init__(*args,**kwargs)
 
     def _append(self,tokens,kind,metadata=None):
@@ -69,7 +70,11 @@ class BoundedSession(MultimodalSession):
             old['blocks']=tuple(blocks);old['count']=count-drop
         if n==0:return tokens
         pos=torch.arange(total,total+n,device=tokens.device,dtype=torch.long).unsqueeze(0)
-        if self.checkpoint_center and tokens.is_cuda and torch.is_grad_enabled() and (tokens.requires_grad or self.center_state is not None):
+        if self.center_cuda_graph:
+            from .center_inference import GraphCenter
+            if self._graph_center is None:self._graph_center=GraphCenter(self.max_center_tokens)
+            y,core=self._graph_center(self.center,tokens,old,pos,self.central_cum_ratio)
+        elif self.checkpoint_center and tokens.is_cuda and torch.is_grad_enabled() and (tokens.requires_grad or self.center_state is not None):
             y,core=checkpoint(_stream_center,self.center,tokens,old,pos,self.central_cum_ratio,use_reentrant=False)
         else:y,core=_stream_center(self.center,tokens,old,pos,self.central_cum_ratio)
         self.center_state={**old,**core,**(metadata or {}),'total_count':total+n}
@@ -175,9 +180,10 @@ class HNetBCPolicy(nn.Module):
     Frozen text LM stays FP32/eval. Caller uses CUDA FP16 autocast. Synthetic UI
     exposes LMB only; profile conversion is an explicit old-H-nets boundary.
     """
-    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center',mem_write_mode='broadcast'):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center',mem_write_mode='broadcast',center_cuda_graph=False,first_action_only=False):
         super().__init__()
         self.lm=lm.requires_grad_(False).eval()
+        self.first_action_only=first_action_only
         d=lm.cfg.center.dim
         if vision_backend not in ('hit','conv_precision','hit_precision'):raise ValueError('unknown vision backend')
         if mem_placement not in ('pre_center','post_center'):raise ValueError('invalid memory placement')
@@ -190,7 +196,7 @@ class HNetBCPolicy(nn.Module):
         self.action.decoder.condition=NormalizedCondition(2*d,self.action.cfg.hidden_dim)
         self.fusion=PlatonSlotFusion(d)
         self.session=BoundedSession(self.lm,vision_adapter=self.vision_adapter,action_model=self.action,
-                                      platon_fusion=self.fusion,max_center_tokens=max_center_tokens)
+                                      platon_fusion=self.fusion,max_center_tokens=max_center_tokens,center_cuda_graph=center_cuda_graph)
 
         if vision_backend=='hit':
             self.goal_embedding=nn.Embedding(258,64);self.goal_projection=nn.Linear(64,d)
@@ -206,7 +212,9 @@ class HNetBCPolicy(nn.Module):
 
     def _apply(self,fn):
         result=super()._apply(fn)
-        if hasattr(self,'session'):self.reset_memory('discontinuity')
+        if hasattr(self,'session'):
+            self.session._graph_center=None
+            self.reset_memory('discontinuity')
         return result
 
     def reset_memory(self,reason='episode_start'):
@@ -247,13 +255,13 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center',mem_write_mode='broadcast'):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center',mem_write_mode='broadcast',center_cuda_graph=False,first_action_only=False):
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,mem_placement=mem_placement,mem_write_mode=mem_write_mode).to(device)  # No half conversion: lattice weights must stay FP32.
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,mem_placement=mem_placement,mem_write_mode=mem_write_mode,center_cuda_graph=center_cuda_graph,first_action_only=first_action_only).to(device)  # No half conversion: lattice weights must stay FP32.
         model.reset_memory();model.source_step=checkpoint['step']
         return model
 
@@ -360,7 +368,11 @@ class HNetBCPolicy(nn.Module):
     @torch.no_grad()
     def predict(self,sample):
         hidden,state=self.features(sample)
-        mark=self._clock();step=self.action.generate_action_chunk(hidden,[state],commit_prefix=1)['chunks'][0].steps[0]
+        mark=self._clock()
+        if self.first_action_only:
+            from .center_inference import first_action
+            step=first_action(self.action,hidden,state)
+        else:step=self.action.generate_action_chunk(hidden,[state],commit_prefix=1)['chunks'][0].steps[0]
         elapsed=(self._clock()-mark)*1000;self.last_timings['action']=elapsed;self.last_timings['total']+=elapsed
         return step
 
