@@ -84,9 +84,11 @@ class BoundedSession(MultimodalSession):
 
 
 class RecurrentSlots(nn.Module):
-    def __init__(self,dim,count):
+    def __init__(self,dim,count,mem_write_mode='broadcast'):
         super().__init__()
         if type(count) is not int or count not in (0,8):raise ValueError('MEM tokens must be0 or8')
+        if mem_write_mode not in ('broadcast','selective'):raise ValueError('invalid memory write mode')
+        self.mem_write_mode=mem_write_mode
         self.count=count
         if not count:return
         rank=min(64,dim)
@@ -95,13 +97,43 @@ class RecurrentSlots(nn.Module):
         self.down=nn.Linear(dim,rank);self.up=nn.Linear(rank,dim)
         self.gate=nn.Linear(rank,1);nn.init.constant_(self.gate.bias,-1.)
         self.read_scale=nn.Parameter(torch.tensor(.1));self.norm=nn.LayerNorm(dim)
+        if mem_write_mode=='selective':
+            # Content starts with unit-RMS distinct rows; zero post gate keeps
+            # initial policy outputs unchanged. Addresses persist across writes.
+            nn.init.orthogonal_(self.initial,gain=math.sqrt(dim))
+            self.slot_address=nn.Parameter(torch.empty(count,rank))
+            nn.init.orthogonal_(self.slot_address)
+            self.input_norm=nn.LayerNorm(dim)
+            self.write_norm=nn.LayerNorm(rank,elementwise_affine=False)
+            self.write_query=nn.Linear(dim,rank,bias=False)
+            self.write_key=nn.Linear(dim,rank,bias=False)
+    def _slot_weights(self,normalized_hidden,normalized_state,*,write):
+        query=self.write_query if write else self.query
+        key=self.write_key if write else self.key
+        rank=query.out_features
+        q=F.layer_norm(query(normalized_hidden).float(),(rank,))
+        k=F.layer_norm((key(normalized_state)+self.slot_address[None]).float(),(rank,))
+        # Unit-RMS q/k and scale.25 bound logits to +/-2 at rank<=64.
+        # With8slots, even the worst bound gives max weight<.9.
+        return (.25*(q@k.transpose(-1,-2))/math.sqrt(rank)).softmax(-1)
+
     def reset_state(self):return self.initial.unsqueeze(0) if self.count else None
     def read(self,tokens,state):
         if not self.count:return tokens
+        if self.mem_write_mode=='selective':
+            normalized_state=self.norm(state)
+            weights=self._slot_weights(self.input_norm(tokens),normalized_state,write=False).to(tokens.dtype)
+            return tokens+torch.tanh(self.read_scale)*weights@normalized_state.to(tokens.dtype)
         weights=torch.softmax((self.query(tokens).float()@self.key(state).float().transpose(-1,-2))/math.sqrt(self.query.out_features),-1).to(tokens.dtype)
         return tokens+torch.tanh(self.read_scale)*weights@self.norm(state).to(tokens.dtype)
     def write(self,hidden,state):
         if not self.count:return None
+        if self.mem_write_mode=='selective':
+            h=self.input_norm(hidden);sn=self.norm(state)
+            weights=self._slot_weights(h,sn,write=True)[:,0,:,None]
+            x=torch.tanh(self.write_norm(self.down(sn+h)))
+            gate=weights*torch.sigmoid(self.gate(x)).float()
+            return state*(1-gate)+gate*self.up(x)
         x=torch.tanh(self.down(self.norm(state)+hidden));gate=torch.sigmoid(self.gate(x))
         return state*(1-gate)+gate*self.up(x)
 
@@ -143,7 +175,7 @@ class HNetBCPolicy(nn.Module):
     Frozen text LM stays FP32/eval. Caller uses CUDA FP16 autocast. Synthetic UI
     exposes LMB only; profile conversion is an explicit old-H-nets boundary.
     """
-    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center'):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center',mem_write_mode='broadcast'):
         super().__init__()
         self.lm=lm.requires_grad_(False).eval()
         d=lm.cfg.center.dim
@@ -166,7 +198,7 @@ class HNetBCPolicy(nn.Module):
         else:
             self.goal_text_projection=nn.Linear(lm.embed.embedding_dim,64)
             self.goal_projection=nn.Linear(64,d)
-        self.memory=RecurrentSlots(d,num_mem_tokens);self.num_mem_tokens=num_mem_tokens
+        self.memory=RecurrentSlots(d,num_mem_tokens,mem_write_mode=mem_write_mode);self.num_mem_tokens=num_mem_tokens
         if mem_placement=='post_center' and num_mem_tokens:
             nn.init.zeros_(self.memory.read_scale)
         self.reset_count=0;self.reset_history=deque(maxlen=64);self._in_chunk=False;self.profile_latency=False
@@ -215,13 +247,13 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center'):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center',mem_write_mode='broadcast'):
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,mem_placement=mem_placement).to(device)  # No half conversion: lattice weights must stay FP32.
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,mem_placement=mem_placement,mem_write_mode=mem_write_mode).to(device)  # No half conversion: lattice weights must stay FP32.
         model.reset_memory();model.source_step=checkpoint['step']
         return model
 
