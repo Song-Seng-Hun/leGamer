@@ -93,6 +93,10 @@ class LeGamerWindowDataset:
                     if row['labeler_version'] not in ('video-unlabeled-v1','idm-pseudo-v1'):raise ValueError('unknown video label version')
                     if len(row.get('supported',()))!=63 or any(type(v) is not bool for v in row['supported']):raise ValueError('invalid video support mask')
                     if row['loss_mask'] and (row['labeler_version']!='idm-pseudo-v1' or not row.get('action_json')):raise ValueError('unlabeled video cannot supervise actions')
+            if replay.source_kind=='teacher_adapter':
+                for row in signals:
+                    if row['labeler_version']!='teacher-adapter-v1' or len(row.get('supported',()))!=63:raise ValueError('invalid teacher label contract')
+                    if row['loss_mask'] and not row.get('action_json'):raise ValueError('teacher action missing')
             terminal=replay.meta.end_ns
             for frame,outcome in zip(replay.frames,replay.outcomes):
                 if outcome['task_done']:
@@ -127,7 +131,7 @@ class LeGamerWindowDataset:
         cursor=(latest['cursor_u'],latest['cursor_v']) if cursor_valid else (0.,0.)
         held=tuple(row['held_before'])
         window=episode['replay'].source_kind=='window_capture'
-        replay_video=episode['replay'].source_kind=='video_import'
+        replay_video=episode['replay'].source_kind in ('video_import','teacher_adapter')
         known=window and row.get('labeler_version')=='window-labeled-v1' and row.get('input_state_known') is True
         state=ActionState(cursor_uv=cursor,cursor_position_valid=cursor_valid,cursor_visible=bool(latest and latest.get('cursor_visible',True)),
                           width=latest.get('client_width',256) if latest else 256,height=latest.get('client_height',256) if latest else 256,held=held,owned=held,
