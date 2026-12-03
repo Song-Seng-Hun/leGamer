@@ -56,7 +56,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
 
 class TrayApp(QObject):
     command=pyqtSignal(str,object)
-    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None):
+    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,record_audio=False,audio_source_factory=None):
         super().__init__();self.application=QApplication.instance();self.application.setQuitOnLastWindowClosed(False)
         # The Windows offscreen plugin has no system font database. Register
         # installed fonts so exported verification images include real text.
@@ -98,7 +98,7 @@ class TrayApp(QObject):
             from ..capture.monitor import MonitorBackend
             self.preview=ReadOnlyInputPreview(Win32Backend());self.side_button=SideButtonToggle(self.preview.api)
             self.monitor_preview=ReadOnlyInputPreview(MonitorBackend(),self.preview.api)
-            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge);self.worker=IoWorker(self.controller,max_long_side=max_long_side);self.thread=QThread(self)
+            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge,record_audio=record_audio,audio_source_factory=audio_source_factory);self.worker=IoWorker(self.controller,max_long_side=max_long_side);self.thread=QThread(self)
             self.worker.moveToThread(self.thread);self.thread.started.connect(self.worker.initialize)
             self.command.connect(self.worker.command,Qt.QueuedConnection);self.worker.changed.connect(self.apply_state);self.worker.windows.connect(lambda rows:self.menu.set_windows(rows,self.state.get('target')))
             self.worker.closed.connect(self.finish_quit);self.thread.start()
@@ -163,6 +163,7 @@ class TrayApp(QObject):
         tip=f"{'데모 · 녹화 없음' if self.demo else status.value} · 세그먼트 {state.get('segment_count',0)} · 드롭 {state.get('drop_count',0)}"
         if state.get('error'):tip+=' · '+state['error']
         if state.get('notice'):tip+=' · '+state['notice']
+        if state.get('audio_recording'):tip+=' · 마이크 WAV 녹음 중'
         if self.hotkeys and [key for key in self.hotkeys.errors if key!=self.hotkeys.RECORD_ID]:tip+=' · 일부 단축키 등록 실패'
         if self.record_key_failed():tip+=f' · 녹화 키({record_key_name(self.prefs.record_key)}) 등록 실패: 다른 앱이 사용 중'
         if self.prefs_error:tip+=' · '+self.prefs_error

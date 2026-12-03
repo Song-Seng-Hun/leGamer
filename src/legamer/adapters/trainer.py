@@ -73,6 +73,7 @@ class MixedGameTrainer:
         allowed_profiles=('ui_client_px',),
         cache_bytes=128 * 1024 * 1024,
         ffmpeg=None,
+        use_voice_goals=False,
         use_quality_weights=False,
         exclude_negative=True,
         max_quality_weight=3.0,
@@ -98,6 +99,7 @@ class MixedGameTrainer:
         self.datasets = {}
         self.lookup = {}
         self.use_quality_weights=bool(use_quality_weights);self.quality_weights={}
+        self.use_voice_goals=bool(use_voice_goals);self.voice_goals={}
         for game in self.mixed.game_names:
             ds = LeGamerWindowDataset(
                 self.mixed.games[game][0].root,
@@ -107,6 +109,9 @@ class MixedGameTrainer:
                 ffmpeg=ffmpeg,
             )
             self.datasets[game] = ds
+            if self.use_voice_goals:
+                from ..dataset.voice_goals import read_episode_goals
+                self.voice_goals[game]={eid:read_episode_goals(ds.root,eid) for eid in ds.episodes}
             self.lookup[game] = {pair: idx for idx, pair in enumerate(ds.index)}
 
         if self.use_quality_weights:
@@ -144,6 +149,9 @@ class MixedGameTrainer:
             for i in range(len(mask)):
                 if tick+i<len(weights) and weights[tick+i]<=0:mask[i]=False
             sample['action_loss_mask']=mask
+        if self.use_voice_goals:
+            from ..dataset.voice_goals import resolve_goal_for_tick
+            sample['goal_text']=resolve_goal_for_tick(ref.decision_ns,self.voice_goals[ref.game][ref.episode_id],fallback_goal=sample.get('goal_text',''))
         sample['goal_text'] = apply_condition_dropout(
             sample.get('goal_text', ''),
             stage=self.stage,

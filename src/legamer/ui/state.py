@@ -2,6 +2,7 @@
 from dataclasses import dataclass,field
 from enum import Enum
 import math,threading,time
+from pathlib import Path
 from ..dataset.feedback import FeedbackEvent,RecordingFeedback
 from ..core.schema import TextEvent,asof_text
 
@@ -88,12 +89,13 @@ class SubtitleState:
 class SessionController:
     """Sync methods belong to one I/O worker. GUI may set the Emergency Event."""
     """Default target is the leftmost monitor's full screen (`target_kind='monitor'`); select_target switches to one window."""
-    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep,feedback_bridge=None):
+    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep,feedback_bridge=None,record_audio=False,audio_source_factory=None):
         self.output_dir=output_dir;self.backend=backend;self.monitor_backend=monitor_backend;self.clock_factory=clock_factory;self.session_factory=session_factory
         self.executor=executor;self.auto_game_dir=auto_game_dir;self.auto_game_delay_s=float(auto_game_delay_s);self.sleep_fn=sleep_fn
         self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
         self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0;self.notice=''
         self.feedback=RecordingFeedback();self.feedback_bridge=feedback_bridge;self.feedback_segments=[];self.feedback_root=None
+        self.record_audio=bool(record_audio);self.audio_source_factory=audio_source_factory;self.audio_sidecar=None
 
     def _resolve_root(self,pid=None,*,monitor_rect=None):
         if not self.auto_game_dir:return self.output_dir
@@ -127,7 +129,7 @@ class SessionController:
             capture_root=self._resolve_root(None,monitor_rect=mrect)
             self.session=(self.session_factory or MonitorCaptureSession)(capture_root,monitor.handle,backend=self.monitor_backend,clock=clock)
             self._feedback_start(capture_root)
-            self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING;return
+            self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING;self._audio_start(clock);return
         if self.target is None:raise ValueError('select a target window')
         selected=self.backend.status(self.target)
         if not selected.valid or selected.pid!=self.target_pid:raise ValueError('selected window was replaced; select it again')
@@ -136,12 +138,23 @@ class SessionController:
         self.session=factory(capture_root,self.target,backend=self.backend,clock=clock)
         self._feedback_start(capture_root)
         self.emergency.clear();self.error='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING
+        self._audio_start(clock)
+    def _audio_start(self,clock):
+        if not self.record_audio:return
+        from ..runtime.voice_capture import RecordingAudioSidecar,WindowsMicSource
+        try:
+            source=(self.audio_source_factory or WindowsMicSource)()
+            self.audio_sidecar=RecordingAudioSidecar(source,spool_dir=Path(self.feedback_root)/'.audio-pending',clock=clock.now_ns)
+        except (OSError,ValueError) as error:self.notice='Microphone unavailable: '+str(error);self.audio_sidecar=None
     def _feedback_start(self,root):
         self.feedback_root=root;self.feedback_segments=[]
         self.session.feedback_commit=self._feedback_committed
     def _feedback_committed(self,segment):
         self.feedback_segments.append((segment.episode_id,segment.meta.start_ns,segment.frames[-1]['available_ns']))
         self.feedback.flush(self.feedback_root)
+        if self.audio_sidecar is not None:
+            try:self.audio_sidecar.commit(self.feedback_root,segment.episode_id,start_ns=segment.meta.start_ns,end_ns=segment.frames[-1]['available_ns'])
+            except (OSError,ValueError,RuntimeError) as error:self.notice='Microphone sidecar not saved: '+str(error)
     def mark_feedback(self,reward,*,event_tag,window_ms=4000,source='hotkey',score=None,outcome=None):
         if self.session is None or self.status!=TrayStatus.RECORDING or self.emergency.is_set():return False
         now=self.session.clock.now_ns();segment=self.session.segment
@@ -181,6 +194,9 @@ class SessionController:
         finally:
             self.last_drop_count=session.drop_count;self.last_segments=getattr(session,'committed_count',session.segment_index)
             self.session=None;self.status=TrayStatus.IDLE
+            if self.audio_sidecar is not None:
+                try:self.audio_sidecar.discard()
+                finally:self.audio_sidecar=None
     def cancel(self):
         if self.session is None:return None
         discarded=self.session.cancel_current_segment()
@@ -189,4 +205,4 @@ class SessionController:
     def snapshot(self):
         return dict(status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
             capture=(self.session.hwnd,self.session.pid) if self.session is not None else None,error=self.error,drop_count=self.last_drop_count,
-            segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set(),notice=self.notice)
+            segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set(),notice=self.notice,audio_recording=self.audio_sidecar is not None)

@@ -23,6 +23,7 @@ def main():
     ap.add_argument('--recon-weight', type=float, default=0.1)
     ap.add_argument('--keep-idle-ratio', type=float, default=0.05)
     ap.add_argument('--drop-prob', type=float, default=0.25)
+    ap.add_argument('--use-voice-goals',action='store_true',help='Use aligned spoken goal timelines before condition dropout')
     ap.add_argument('--use-quality-weights',action='store_true',help='Fine-tune using optional feedback sidecars; excludes negative ticks')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--seed', type=int, default=0)
@@ -48,6 +49,7 @@ def main():
         lr=args.lr,
         seed=args.seed,
         use_quality_weights=args.use_quality_weights,
+        use_voice_goals=args.use_voice_goals,
     )
     history = []
     for step in range(1, args.steps + 1):

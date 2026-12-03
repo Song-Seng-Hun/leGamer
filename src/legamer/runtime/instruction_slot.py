@@ -57,6 +57,12 @@ class InstructionSlot:
         self._active = ActiveInstruction(text=text.strip(), source=source, issued_ns=now_ns, expires_ns=expires)
         return True
 
+    def set_user(self,text,*,ttl_s=15.,now_ns=None):
+        """Live voice/user entry; preserve the existing priority and expiry owner."""
+        import math,time
+        if not math.isfinite(ttl_s) or ttl_s<=0:raise ValueError('positive TTL required')
+        return self.inject(text,source='user',now_ns=time.monotonic_ns() if now_ns is None else now_ns,ttl_ns=max(1,round(ttl_s*1e9)))
+
     def complete(self):
         """Release the current instruction and return to autonomous IDLE mode."""
         was_active = self._active is not None
