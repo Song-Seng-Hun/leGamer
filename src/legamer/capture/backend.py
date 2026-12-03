@@ -79,6 +79,24 @@ class QPCClock:
     def metadata(self):return dict(kind='qpc',frequency=self.frequency,origin_ticks=self.origin_ticks)
 
 
+SHELL_PROCESS_NAMES = frozenset({
+    'explorer.exe',
+    'shellexperiencehost.exe',
+    'startmenuexperiencehost.exe',
+    'searchhost.exe',
+    'searchapp.exe',
+    'textinputhost.exe',
+    'lockapp.exe',
+})
+
+
+def is_ignored_shell_process(name):
+    """Return True for Windows desktop/taskbar/shell processes that are not target games."""
+    if not name or not isinstance(name, str):
+        return True
+    return os.path.basename(name).lower() in SHELL_PROCESS_NAMES
+
+
 class Win32Backend:
     """PrintWindow to private DIB. A failed render is a drop, never a screen fallback."""
     def __init__(self,*,max_long_side=None):
@@ -147,13 +165,37 @@ class Win32Backend:
         finally:
             self.k.CloseHandle(handle)
 
-    def foreground_process_name(self):
-        """Read-only lookup of the current foreground window's executable basename."""
+    def foreground_process_name(self,*,monitor_rect=None):
+        """Read-only lookup of the topmost non-shell app executable (ignoring desktop/taskbar).
+
+        If the foreground window is self or Windows shell (e.g. taskbar clicked to start recording),
+        walks visible non-minimized windows in Z-order and prefers windows overlapping monitor_rect.
+        """
+        def valid_name(pid):
+            if not pid or pid==os.getpid():return ''
+            name=self.process_name(int(pid))
+            return '' if is_ignored_shell_process(name) else name
+
         hwnd=self.u.GetForegroundWindow()
-        if not hwnd:return ''
-        pid=W.DWORD();self.u.GetWindowThreadProcessId(hwnd,C.byref(pid))
-        if not pid.value or pid.value==os.getpid():return ''
-        return self.process_name(int(pid.value))
+        if hwnd:
+            pid=W.DWORD();self.u.GetWindowThreadProcessId(hwnd,C.byref(pid))
+            name=valid_name(pid.value)
+            if name:return name
+
+        # EnumWindows enumerates top-level windows in Z-order (front to back).
+        candidates=[]
+        for row in self.list_windows():
+            if row.get('minimized'):continue
+            w,h,ox,oy=row['client_rect']
+            if w<2 or h<2:continue
+            name=valid_name(row['pid'])
+            if not name:continue
+            if monitor_rect is not None:
+                ml,mt,mr,mb=monitor_rect
+                overlaps=not (ox+w<=ml or ox>=mr or oy+h<=mt or oy>=mb)
+                if overlaps:return name
+            candidates.append(name)
+        return candidates[0] if candidates else ''
 
     def list_windows(self):
         result=[]

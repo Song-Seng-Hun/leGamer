@@ -92,14 +92,15 @@ class SessionController:
         self.executor=executor;self.auto_game_dir=auto_game_dir;self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
         self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0;self.notice=''
 
-    def _resolve_root(self,pid=None):
+    def _resolve_root(self,pid=None,*,monitor_rect=None):
         if not self.auto_game_dir:return self.output_dir
         from ..dataset.mixed import resolve_game_folder
         name=''
         if pid is not None and self.backend is not None and hasattr(self.backend,'process_name'):
             name=self.backend.process_name(pid) or ''
         elif pid is None and self.backend is not None and hasattr(self.backend,'foreground_process_name'):
-            name=self.backend.foreground_process_name() or ''
+            try:name=self.backend.foreground_process_name(monitor_rect=monitor_rect) or ''
+            except TypeError:name=self.backend.foreground_process_name() or ''
         return resolve_game_folder(self.output_dir,name or ('monitor_capture' if pid is None else 'unknown_game'))
     def select_target(self,hwnd):
         if self.session is not None:raise RuntimeError('stop recording before changing target')
@@ -118,7 +119,8 @@ class SessionController:
         if self.target_kind=='monitor':
             from ..capture.monitor import leftmost_monitor
             monitor=leftmost_monitor(self.monitor_backend.monitors());clock=(self.clock_factory or QPCClock)()
-            self.session=(self.session_factory or MonitorCaptureSession)(self._resolve_root(None),monitor.handle,backend=self.monitor_backend,clock=clock)
+            mrect=(monitor.left,monitor.top,monitor.right,monitor.bottom)
+            self.session=(self.session_factory or MonitorCaptureSession)(self._resolve_root(None,monitor_rect=mrect),monitor.handle,backend=self.monitor_backend,clock=clock)
             self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING;return
         if self.target is None:raise ValueError('select a target window')
         selected=self.backend.status(self.target)

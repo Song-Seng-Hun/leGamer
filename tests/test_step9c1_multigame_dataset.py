@@ -204,3 +204,34 @@ def test_tray_session_controller_auto_game_dir_routes_window_and_monitor(tmp_pat
     ctrl.start()
     ctrl.stop()
     assert opened[-1] == (tmp_path / 'hollowknight').resolve()
+
+
+def test_foreground_process_name_skips_taskbar_and_prefers_target_monitor():
+    from legamer.capture.backend import Win32Backend, is_ignored_shell_process
+
+    assert is_ignored_shell_process('explorer.exe') is True
+    assert is_ignored_shell_process('ShellExperienceHost.exe') is True
+    assert is_ignored_shell_process('EldenRing.exe') is False
+
+    # Construct a lightweight Win32Backend instance without calling Win32 DLLs in test.
+    backend = object.__new__(Win32Backend)
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 10  # taskbar hwnd
+        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
+            pid_ptr._obj.value = 100  # explorer.exe pid
+            return 1
+
+    backend.u = FakeUser32()
+    names = {100: 'explorer.exe', 200: 'chrome.exe', 300: 'DarkSouls.exe'}
+    backend.process_name = lambda pid: names.get(pid, '')
+    backend.list_windows = lambda: [
+        dict(hwnd=10, title='', pid=100, client_rect=(1920, 40, 0, 1040), visible=True, minimized=False),
+        # Browser on right monitor (x=1920..3840)
+        dict(hwnd=20, title='Browser', pid=200, client_rect=(1920, 1080, 1920, 0), visible=True, minimized=False),
+        # Game on target left monitor (x=0..1920)
+        dict(hwnd=30, title='Dark Souls', pid=300, client_rect=(1920, 1080, 0, 0), visible=True, minimized=False),
+    ]
+    assert backend.foreground_process_name(monitor_rect=(0, 0, 1920, 1080)) == 'DarkSouls.exe'
+    assert backend.foreground_process_name() == 'chrome.exe'
