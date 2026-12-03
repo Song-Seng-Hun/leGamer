@@ -92,6 +92,7 @@ class EpisodeRecorder:
         row=asdict(record)
         row.update(video_index=index,pts=index,time_base_num=1,time_base_den=20,
                    event_begin=event_begin,event_stop=len(self.raw),raw_image_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                   frame_height=int(image.shape[1]),frame_width=int(image.shape[2]),
                    cursor_u=obs.cursor_uv[0],cursor_v=obs.cursor_uv[1],goal_text=obs.goal_text,env_frame_seq=obs.frame_seq)
         self.frames.append(row)
         self.outcomes.append(dict(frame_id=record.frame_id,**asdict(effect),state_json=json.dumps(state_snapshot(self.env),sort_keys=True)))
@@ -152,8 +153,10 @@ class EpisodeRecorder:
         # Close files before hashing/encoding; no episode marker exists yet.
         for f in (self._raw_fp,self._rgb_fp):
             f.flush(); os.fsync(f.fileno()); f.close()
+        frame_h=int(self.frames[0].get('frame_height',256)); frame_w=int(self.frames[0].get('frame_width',256))
+        frame_bytes=frame_h*frame_w*3
         video=self.stage/'videos'/'screen'/f'{self.episode_id}.mp4'; video.parent.mkdir(parents=True)
-        encode_video(self.rgb,video,ffmpeg=self.ffmpeg,video_profile=self.video['video_profile'],crf=self.video['crf'])
+        encode_video(self.rgb,video,ffmpeg=self.ffmpeg,width=frame_w,height=frame_h,video_profile=self.video['video_profile'],crf=self.video['crf'])
         frame_path=self.stage/'frames'/'screen'/f'{self.episode_id}.parquet'
         signal_path=self.stage/'signals'/f'{self.episode_id}.parquet'
         outcome_path=self.stage/'annotations'/'outcomes'/f'{self.episode_id}.parquet'
@@ -161,14 +164,14 @@ class EpisodeRecorder:
         assets=[video,frame_path,signal_path,outcome_path,raw_path]
         count=0
         with self.rgb.open('rb') as original:
-            for frame in decode_frames(video,ffmpeg=self.ffmpeg):
+            for frame in decode_frames(video,ffmpeg=self.ffmpeg,width=frame_w,height=frame_h):
                 if count>=len(self.frames): raise ValueError('extra decoded video frame')
-                payload=original.read(256*256*3)
-                if len(payload)!=256*256*3: raise ValueError('raw frame count mismatch')
+                payload=original.read(frame_bytes)
+                if len(payload)!=frame_bytes: raise ValueError('raw frame count mismatch')
                 row=self.frames[count]
                 if hashlib.sha256(payload).hexdigest()!=row['raw_image_sha256']:
                     raise ValueError('raw spool checksum mismatch')
-                raw=np.frombuffer(payload,dtype=np.uint8).reshape(256,256,3).transpose(2,0,1)
+                raw=np.frombuffer(payload,dtype=np.uint8).reshape(frame_h,frame_w,3).transpose(2,0,1)
                 metrics=verify_quality(raw,frame,self.video['video_profile'])
                 row['decoded_image_sha256']=hashlib.sha256(frame.transpose(1,2,0).tobytes()).hexdigest()
                 row['psnr_db']=None if np.isinf(metrics['psnr_db']) else metrics['psnr_db']

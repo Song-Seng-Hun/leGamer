@@ -67,7 +67,8 @@ class WindowSegment(EpisodeRecorder):
         index=len(self.frames);row=asdict(FrameRecord(f'{self.episode_id}:f{index}',self.episode_id,'screen',index,
             capture_ns,available_ns,f'{self.owner.hwnd}:{self.owner.pid}:{self.owner.segment_index}'))
         row.update(video_index=index,pts=index,time_base_num=1,time_base_den=20,event_begin=begin,event_stop=len(self.raw),
-            raw_image_sha256=hashlib.sha256(payload).hexdigest(),goal_text=self.env.goal_text,env_frame_seq=index,
+            raw_image_sha256=hashlib.sha256(payload).hexdigest(),frame_height=int(image.shape[1]),frame_width=int(image.shape[2]),
+            goal_text=self.env.goal_text,env_frame_seq=index,
             **state.cursor_metadata())
         if self.owner.input_enabled:
             row['input_observed_until_ns']=self.owner.observer.observed_until_ns
@@ -185,7 +186,11 @@ class CaptureSession:
         if after.geometry!=before.geometry:return self._drop('geometry_changed_during_capture')
         available_ns=self.clock.now_ns();ns(available_ns)
         if available_ns<capture_ns:raise ValueError('clock went backwards')
-        if image.dtype!=np.uint8 or image.shape!=(3,256,256):raise ValueError('capture must be uint8 CHW256')
+        if image.dtype!=np.uint8 or image.ndim!=3 or image.shape[0]!=3 or image.shape[1]<16 or image.shape[2]<16 or image.shape[1]%2 or image.shape[2]%2:
+            raise ValueError('capture must be uint8 CHW with even H,W>=16')
+        if self.segment is not None and self.segment.frames:
+            expected=(int(self.segment.frames[0]['frame_height']),int(self.segment.frames[0]['frame_width']))
+            if image.shape[1:]!=expected:return self._drop('frame_shape_changed')
         for event in events:
             gate=self.backend.status(self.hwnd)
             if gate.rejection(self.pid) or gate.geometry!=before.geometry:return self._drop('input_focus_changed')

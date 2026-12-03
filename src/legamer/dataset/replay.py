@@ -89,7 +89,8 @@ class ReplayEnv:
 
     def observations(self):
         count=0
-        for image in decode_frames(self.root/'videos'/'screen'/f'{self.episode_id}.mp4',ffmpeg=self.ffmpeg):
+        frame_h=int(self.frames[0].get('frame_height',256)); frame_w=int(self.frames[0].get('frame_width',256))
+        for image in decode_frames(self.root/'videos'/'screen'/f'{self.episode_id}.mp4',ffmpeg=self.ffmpeg,width=frame_w,height=frame_h):
             if count>=len(self.frames): raise ValueError('extra video frames')
             r=self.frames[count]
             if hashlib.sha256(image.transpose(1,2,0).tobytes()).hexdigest()!=r['decoded_image_sha256']:

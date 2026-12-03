@@ -4,6 +4,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 from legamer.capture.backend import Win32Backend,QPCClock
 from legamer.capture.session import CaptureSession
+from legamer.dataset.mixed import resolve_game_folder
 
 
 def select_window(windows,query):
@@ -19,6 +20,8 @@ def main():
     ap.add_argument('--list-windows',action='store_true');choice=ap.add_mutually_exclusive_group()
     choice.add_argument('--hwnd',type=lambda s:int(s,0));choice.add_argument('--title-contains')
     ap.add_argument('--output-dir',type=Path);ap.add_argument('--duration',type=float,default=30.)
+    ap.add_argument('--auto-game-dir',action='store_true',help='store under <output-dir>/<process_name> automatically')
+    ap.add_argument('--max-long-side',type=int,default=768,help='aspect-preserving long side in pixels (0 for legacy 256x256)')
     ap.add_argument('--segment-frames',type=int,default=120);ap.add_argument('--segment-seconds',type=float,default=10.)
     ap.add_argument('--video-profile',choices=['h264_yuv420p','lossless_rgb'],default='h264_yuv420p')
     ap.add_argument('--capture-input',action='store_true',help='opt in to focused-target physical input observation')
@@ -28,17 +31,23 @@ def main():
     import math
     if not math.isfinite(args.duration) or args.duration<=0:ap.error('duration must be finite and positive')
     if args.control_source!='demo' and not args.capture_input:ap.error('control-source requires capture-input')
-    backend=Win32Backend()
+    backend=Win32Backend(max_long_side=None if args.max_long_side<=0 else args.max_long_side)
     if args.list_windows:
         print(json.dumps(backend.list_windows(),ensure_ascii=False));return
     if args.output_dir is None or (args.hwnd is None and args.title_contains is None):ap.error('capture requires output-dir and an explicit HWND or unambiguous title')
     hwnd=args.hwnd if args.hwnd is not None else select_window(backend.list_windows(),args.title_contains)
+    output_dir=args.output_dir
+    process=''
+    if args.auto_game_dir:
+        state=backend.status(hwnd)
+        process=backend.process_name(state.pid)
+        output_dir=resolve_game_folder(args.output_dir,process)
     clock=QPCClock();deadline=clock.now_ns()+int(args.duration*1e9);next_ns=clock.now_ns();period=50_000_000
     observer=None
     if args.capture_input:
         from legamer.capture.input_observer import Win32InputObserver
         observer=Win32InputObserver(hwnd,backend,clock,enabled=True,control_source=args.control_source)
-    with CaptureSession(args.output_dir,hwnd,backend=backend,clock=clock,goal_text=args.goal_text,
+    with CaptureSession(output_dir,hwnd,backend=backend,clock=clock,goal_text=args.goal_text,
         segment_max_frames=args.segment_frames,segment_max_seconds=args.segment_seconds,video_profile=args.video_profile,observer=observer,split=args.split) as session:
         try:
             if observer:observer.start()
@@ -51,6 +60,7 @@ def main():
                 if not backend.status(hwnd).valid:break
         except KeyboardInterrupt:pass
     print(json.dumps(dict(session_id=session.session_id,segments=session.segment_index,drops=session.drop_count,
+        output_dir=str(output_dir),process_name=process,
         journal=str(session.journal_path),input_capture_enabled=args.capture_input)))
 
 if __name__=='__main__':main()

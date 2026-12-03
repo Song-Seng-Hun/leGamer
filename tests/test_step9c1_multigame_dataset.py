@@ -1,0 +1,160 @@
+"""Step 9C-1: aspect-fit 768px capture/replay, per-process folders, idle filtering, and MixedGameDataset."""
+import json
+import os
+import sys
+from pathlib import Path
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from legamer.capture.backend import WindowState
+from legamer.capture.session import CaptureSession, ObservedInput
+from legamer.core.codec import ActionStep
+from legamer.dataset.mixed import (
+    MixedGameDataset,
+    NEUTRAL_MOTION_BIN,
+    aspect_fit_even,
+    discover_game_roots,
+    filter_idle_ticks,
+    resolve_game_folder,
+    sanitize_game_name,
+)
+from legamer.dataset.replay import ReplayEnv, list_episodes
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1_000_000_000
+
+    def now_ns(self):
+        self.t += 10_000_000
+        return self.t
+
+    def metadata(self):
+        return dict(kind='fake')
+
+
+class FakeWideBackend:
+    """Produces deterministic 768x432 uint8 CHW frames without touching the OS desktop."""
+    def __init__(self, height=432, width=768, pid=4242):
+        self.height = height
+        self.width = width
+        self.pid = pid
+        self.frame_idx = 0
+
+    def status(self, hwnd):
+        return WindowState(
+            hwnd=hwnd, pid=self.pid, valid=True, visible=True, minimized=False,
+            foreground=True, width=self.width, height=self.height,
+            origin_x=0, origin_y=0, cursor_x=100, cursor_y=100, cursor_visible=True,
+        )
+
+    def capture_client(self, state):
+        img = np.zeros((3, self.height, self.width), dtype=np.uint8)
+        x = (self.frame_idx * 40) % (self.width - 64)
+        img[0, 100:220, x:x + 64] = 220
+        img[1, 120:200, x + 10:x + 54] = 180
+        self.frame_idx += 1
+        return img
+
+
+def _write_dummy_supervised_game(root, *, num_active, num_idle, profile='ui_client_px'):
+    """Create a minimal committed dataset folder with known active/idle supervised ticks."""
+    root = Path(root)
+    (root / 'meta' / 'episodes').mkdir(parents=True, exist_ok=True)
+    (root / 'signals').mkdir(parents=True, exist_ok=True)
+    (root / 'meta' / 'info.json').write_text(json.dumps(dict(profile=profile)), encoding='utf-8')
+    eid = 'ep001'
+    pq.write_table(
+        pa.Table.from_pylist([dict(episode_id=eid, finalized=True)]),
+        root / 'meta' / 'episodes' / f'{eid}.parquet',
+    )
+    rows = []
+    for i in range(num_active):
+        step = ActionStep(f'a{i}', i * 50, dx=NEUTRAL_MOTION_BIN + 2, dy=NEUTRAL_MOTION_BIN)
+        rows.append(dict(
+            episode_id=eid, tick_index=i, decision_ns=i * 50_000_000, frame_id=f'{eid}:f{i}',
+            loss_mask=True, action_json=json.dumps(step.__dict__),
+        ))
+    for j in range(num_idle):
+        idx = num_active + j
+        step = ActionStep(f'i{j}', idx * 50, dx=NEUTRAL_MOTION_BIN, dy=NEUTRAL_MOTION_BIN)
+        rows.append(dict(
+            episode_id=eid, tick_index=idx, decision_ns=idx * 50_000_000, frame_id=f'{eid}:f{idx}',
+            loss_mask=True, action_json=json.dumps(step.__dict__),
+        ))
+    # Also include an unlabeled row that must be excluded.
+    rows.append(dict(
+        episode_id=eid, tick_index=num_active + num_idle, decision_ns=(num_active + num_idle) * 50_000_000,
+        frame_id=None, loss_mask=False, action_json=json.dumps(ActionStep('bad', 0).__dict__),
+    ))
+    pq.write_table(pa.Table.from_pylist(rows), root / 'signals' / f'{eid}.parquet')
+    return root
+
+
+def test_aspect_fit_even_and_process_folder_sanitization(tmp_path):
+    assert aspect_fit_even(1920, 1080, 768) == (768, 432)
+    assert aspect_fit_even(1024, 768, 768) == (768, 576)
+    assert aspect_fit_even(256, 256, 768) == (256, 256)
+    assert aspect_fit_even(1366, 768, 768) == (768, 432)
+    with pytest.raises(ValueError):
+        aspect_fit_even(1, 100, 768)
+
+    assert sanitize_game_name(r'C:\Games\EldenRing.exe') == 'eldenring'
+    assert sanitize_game_name('..\\..\\Evil Game!.EXE') == 'evil_game'
+    assert sanitize_game_name('') == 'unknown_game'
+    folder = resolve_game_folder(tmp_path, 'HollowKnight.exe')
+    assert folder == (tmp_path / 'hollowknight').resolve()
+    assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules
+
+
+def test_wide_768x432_capture_encode_and_replay(tmp_path):
+    game_dir = resolve_game_folder(tmp_path, 'TestGame768.exe')
+    backend = FakeWideBackend(height=432, width=768)
+    clock = FakeClock()
+    with CaptureSession(game_dir, 1234, backend=backend, clock=clock, segment_max_frames=4) as session:
+        for _ in range(4):
+            assert session.poll() is True
+    episodes = list_episodes(game_dir)
+    assert len(episodes) == 1
+    replay = ReplayEnv(game_dir, episodes[0])
+    obs = list(replay.observations())
+    assert len(obs) == 4
+    assert all(o.image.shape == (3, 432, 768) for o in obs)
+    report = replay.validate()
+    assert report['frames_valid'] is True and report['frame_count'] == 4
+
+
+def test_idle_filter_and_mixed_game_dataset_balanced_sampling(tmp_path):
+    game_a = _write_dummy_supervised_game(resolve_game_folder(tmp_path, 'GameA.exe'), num_active=50, num_idle=1000)
+    game_b = _write_dummy_supervised_game(resolve_game_folder(tmp_path, 'GameB.exe'), num_active=10, num_idle=200)
+    _write_dummy_supervised_game(resolve_game_folder(tmp_path, 'FpsGame.exe'), num_active=20, num_idle=200, profile='game_raw_counts')
+
+    discovered = discover_game_roots(tmp_path)
+    assert set(discovered.keys()) == {'gamea', 'gameb', 'fpsgame'}
+
+    # Profile filtering prevents mixing incompatible input spaces.
+    ds = MixedGameDataset(tmp_path, keep_idle_ratio=0.05, weighting='equal', seed=7, allowed_profiles={'ui_client_px'})
+    assert set(ds.game_names) == {'gamea', 'gameb'}
+    assert ds.stats['gamea']['active'] == 50
+    assert 20 <= ds.stats['gamea']['idle_kept'] <= 90  # ~5% of 1000 idle ticks
+
+    # Equal weighting keeps gamea (~5x larger) and gameb balanced near 50/50.
+    rng = np.random.default_rng(123)
+    batch = ds.sample_batch(400, rng)
+    a_ratio = sum(1 for r in batch if r.game == 'gamea') / len(batch)
+    assert 0.40 <= a_ratio <= 0.60
+    assert all(r.profile == 'ui_client_px' for r in batch)
+
+    # Direct filter_idle_ticks edge check: keep_idle_ratio=0 drops all pure idle ticks.
+    rows = pq.read_table(game_a / 'signals' / 'ep001.parquet').to_pylist()
+    zero_idle = filter_idle_ticks(rows, keep_idle_ratio=0.0, rng=np.random.default_rng(0))
+    assert zero_idle.active_count == 50 and zero_idle.idle_kept == 0 and len(zero_idle.kept_indices) == 50
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows process lookup only')
+def test_win32_backend_process_name_reads_current_python():
+    from legamer.capture.backend import Win32Backend
+    name = Win32Backend().process_name(os.getpid())
+    assert name.lower().endswith('.exe') and 'python' in name.lower()

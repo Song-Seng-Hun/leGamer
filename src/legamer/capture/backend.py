@@ -8,6 +8,7 @@ from typing import Protocol
 import numpy as np
 from PIL import Image
 from ..core.schema import ns
+from ..dataset.mixed import aspect_fit_even
 
 
 @dataclass(frozen=True)
@@ -80,9 +81,17 @@ class QPCClock:
 
 class Win32Backend:
     """PrintWindow to private DIB. A failed render is a drop, never a screen fallback."""
-    def __init__(self):
+    def __init__(self,*,max_long_side=None):
         if os.name!='nt':raise OSError('Win32 capture requires Windows')
+        if max_long_side is not None and (type(max_long_side) is not int or max_long_side<16):
+            raise ValueError('max_long_side must be None or an integer >= 16')
+        self.max_long_side=max_long_side
         self.u=C.WinDLL('user32',use_last_error=True);self.g=C.WinDLL('gdi32',use_last_error=True)
+        self.k=C.WinDLL('kernel32',use_last_error=True)
+        self.k.OpenProcess.argtypes=[W.DWORD,W.BOOL,W.DWORD];self.k.OpenProcess.restype=W.HANDLE
+        self.k.CloseHandle.argtypes=[W.HANDLE];self.k.CloseHandle.restype=W.BOOL
+        self.k.QueryFullProcessImageNameW.argtypes=[W.HANDLE,W.DWORD,W.LPWSTR,C.POINTER(W.DWORD)]
+        self.k.QueryFullProcessImageNameW.restype=W.BOOL
         signatures={
             'IsWindow':([W.HWND],W.BOOL),'IsWindowVisible':([W.HWND],W.BOOL),'IsIconic':([W.HWND],W.BOOL),
             'GetForegroundWindow':([],W.HWND),'GetClientRect':([W.HWND,C.POINTER(W.RECT)],W.BOOL),
@@ -126,6 +135,18 @@ class Win32Backend:
                 origin_x=point.x,origin_y=point.y,cursor_x=ci.ptScreenPos.x if cursor else None,
                 cursor_y=ci.ptScreenPos.y if cursor else None,cursor_visible=bool(cursor and ci.flags&1))
 
+    def process_name(self,pid):
+        """Read-only lookup of a process executable basename (e.g. 'eldenring.exe')."""
+        if type(pid) is not int or pid<=0:return ''
+        handle=self.k.OpenProcess(0x1000,False,pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:return ''
+        try:
+            size=W.DWORD(1024);buf=C.create_unicode_buffer(size.value)
+            if not self.k.QueryFullProcessImageNameW(handle,0,buf,C.byref(size)):return ''
+            return os.path.basename(buf.value)
+        finally:
+            self.k.CloseHandle(handle)
+
     def list_windows(self):
         result=[]
         def visit(hwnd,unused):
@@ -168,7 +189,8 @@ class Win32Backend:
                 if not self.u.PrintWindow(state.hwnd,memory,3):raise OSError('PrintWindow client render failed')
                 raw=C.string_at(bits,state.width*state.height*4)
                 rgb=np.frombuffer(raw,np.uint8).reshape(state.height,state.width,4)[:,:,:3][:,:,::-1]
-                resized=Image.fromarray(rgb).resize((256,256),Image.Resampling.BILINEAR)
+                target_size=(256,256) if self.max_long_side is None else aspect_fit_even(state.width,state.height,self.max_long_side)
+                resized=Image.fromarray(rgb).resize(target_size,Image.Resampling.BILINEAR)
                 return np.asarray(resized,dtype=np.uint8).transpose(2,0,1).copy()
             finally:
                 if previous and previous!=C.c_void_p(-1).value:self.g.SelectObject(memory,previous)
