@@ -2,6 +2,7 @@
 from dataclasses import dataclass,field
 from enum import Enum
 import math,threading,time
+from ..dataset.feedback import FeedbackEvent,RecordingFeedback
 from ..core.schema import TextEvent,asof_text
 
 BLACK_NOTICE='검은 화면만 잡힘: 전체화면 게임은 창 모드/테두리 없는 창으로'
@@ -87,11 +88,12 @@ class SubtitleState:
 class SessionController:
     """Sync methods belong to one I/O worker. GUI may set the Emergency Event."""
     """Default target is the leftmost monitor's full screen (`target_kind='monitor'`); select_target switches to one window."""
-    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep):
+    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep,feedback_bridge=None):
         self.output_dir=output_dir;self.backend=backend;self.monitor_backend=monitor_backend;self.clock_factory=clock_factory;self.session_factory=session_factory
         self.executor=executor;self.auto_game_dir=auto_game_dir;self.auto_game_delay_s=float(auto_game_delay_s);self.sleep_fn=sleep_fn
         self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
         self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0;self.notice=''
+        self.feedback=RecordingFeedback();self.feedback_bridge=feedback_bridge;self.feedback_segments=[];self.feedback_root=None
 
     def _resolve_root(self,pid=None,*,monitor_rect=None):
         if not self.auto_game_dir:return self.output_dir
@@ -122,14 +124,40 @@ class SessionController:
             if self.auto_game_dir and self.auto_game_delay_s>0:self.sleep_fn(self.auto_game_delay_s)
             monitor=leftmost_monitor(self.monitor_backend.monitors());clock=(self.clock_factory or QPCClock)()
             mrect=(monitor.left,monitor.top,monitor.right,monitor.bottom)
-            self.session=(self.session_factory or MonitorCaptureSession)(self._resolve_root(None,monitor_rect=mrect),monitor.handle,backend=self.monitor_backend,clock=clock)
+            capture_root=self._resolve_root(None,monitor_rect=mrect)
+            self.session=(self.session_factory or MonitorCaptureSession)(capture_root,monitor.handle,backend=self.monitor_backend,clock=clock)
+            self._feedback_start(capture_root)
             self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING;return
         if self.target is None:raise ValueError('select a target window')
         selected=self.backend.status(self.target)
         if not selected.valid or selected.pid!=self.target_pid:raise ValueError('selected window was replaced; select it again')
         factory=self.session_factory or UiCaptureSession;clock=(self.clock_factory or QPCClock)()
-        self.session=factory(self._resolve_root(selected.pid),self.target,backend=self.backend,clock=clock)
+        capture_root=self._resolve_root(selected.pid)
+        self.session=factory(capture_root,self.target,backend=self.backend,clock=clock)
+        self._feedback_start(capture_root)
         self.emergency.clear();self.error='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING
+    def _feedback_start(self,root):
+        self.feedback_root=root;self.feedback_segments=[]
+        self.session.feedback_commit=self._feedback_committed
+    def _feedback_committed(self,segment):
+        self.feedback_segments.append((segment.episode_id,segment.meta.start_ns,segment.frames[-1]['available_ns']))
+        self.feedback.flush(self.feedback_root)
+    def mark_feedback(self,reward,*,event_tag,window_ms=4000,source='hotkey',score=None,outcome=None):
+        if self.session is None or self.status!=TrayStatus.RECORDING or self.emergency.is_set():return False
+        now=self.session.clock.now_ns();segment=self.session.segment
+        spans=list(self.feedback_segments)
+        if segment is not None:spans.append((segment.episode_id,segment.meta.start_ns,now))
+        targets=[eid for eid,start,end in spans if start<=now and end>=now-window_ms*1_000_000]
+        for eid in targets:self.feedback.add(FeedbackEvent(eid,now,source,reward,score,event_tag,outcome,window_ms))
+        self.feedback.flush(self.feedback_root)
+        return bool(targets)
+    def _drain_feedback(self):
+        if self.feedback_bridge is None:return
+        segment=self.session.segment if self.session is not None else None
+        eid=segment.episode_id if segment is not None else None
+        now=self.session.clock.now_ns() if self.session is not None else None
+        for event in self.feedback_bridge.drain(episode_id=eid,default_ns=now):
+            if eid is not None and event.episode_id==eid:self.feedback.add(event)
     def request_emergency(self):
         self.emergency.set()
         if self.executor is not None:self.executor.request_stop('stopped')
@@ -139,6 +167,7 @@ class SessionController:
             if self.session.discontinuity!='emergency':self.session._drop('emergency')
             self.status=TrayStatus.PAUSED_FOCUS;return
         try:
+            self._drain_feedback()
             accepted=self.session.poll();self.status=TrayStatus.RECORDING if accepted else TrayStatus.PAUSED_FOCUS
         except Exception as error:self.status=TrayStatus.ERROR;self.error=str(error)
         from ..capture.monitor import BLACK_REASON
@@ -147,13 +176,16 @@ class SessionController:
     def stop(self):
         if self.session is None:self.status=TrayStatus.IDLE;return
         session=self.session
-        try:session.close()
+        try:
+            self._drain_feedback();session.close();self.feedback.flush(self.feedback_root)
         finally:
             self.last_drop_count=session.drop_count;self.last_segments=getattr(session,'committed_count',session.segment_index)
             self.session=None;self.status=TrayStatus.IDLE
     def cancel(self):
         if self.session is None:return None
-        discarded=self.session.cancel_current_segment();self.stop();return discarded
+        discarded=self.session.cancel_current_segment()
+        if discarded:self.feedback.discard(discarded)
+        self.stop();return discarded
     def snapshot(self):
         return dict(status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
             capture=(self.session.hwnd,self.session.pid) if self.session is not None else None,error=self.error,drop_count=self.last_drop_count,

@@ -32,7 +32,7 @@ def apply_condition_dropout(goal_text, *, stage='instruct', drop_prob=0.25, sour
     return f'{tag} {text}'
 
 
-def compute_joint_step_loss(policy, sample, *, recon_weight=0.1):
+def compute_joint_step_loss(policy, sample, *, recon_weight=0.1, quality_weight=1.0):
     """Compute ActionHNet loss + training-only HiT U-Net RGB reconstruction loss.
 
     Never enables gradients on the frozen central LM. Reconstruction runs only when
@@ -48,7 +48,7 @@ def compute_joint_step_loss(policy, sample, *, recon_weight=0.1):
         latest = torch.as_tensor(images[-1:], device=action_loss.device, dtype=torch.float32) / 255.0
         recon_out = policy.vision.reconstruction_loss(latest, weight=float(recon_weight))
         recon_loss = recon_out['loss']
-    total = action_loss + recon_loss
+    total = action_loss + recon_loss if quality_weight == 1.0 else quality_weight * action_loss + recon_loss
     return dict(loss=total, action_loss=action_loss, recon_loss=recon_loss)
 
 
@@ -73,6 +73,9 @@ class MixedGameTrainer:
         allowed_profiles=('ui_client_px',),
         cache_bytes=128 * 1024 * 1024,
         ffmpeg=None,
+        use_quality_weights=False,
+        exclude_negative=True,
+        max_quality_weight=3.0,
     ):
         if stage not in CURRICULUM_STAGES:
             raise ValueError(f'stage must be one of {CURRICULUM_STAGES}')
@@ -94,6 +97,7 @@ class MixedGameTrainer:
         )
         self.datasets = {}
         self.lookup = {}
+        self.use_quality_weights=bool(use_quality_weights);self.quality_weights={}
         for game in self.mixed.game_names:
             ds = LeGamerWindowDataset(
                 self.mixed.games[game][0].root,
@@ -104,6 +108,21 @@ class MixedGameTrainer:
             )
             self.datasets[game] = ds
             self.lookup[game] = {pair: idx for idx, pair in enumerate(ds.index)}
+
+        if self.use_quality_weights:
+            from ..dataset.feedback import read_episode_feedback,compute_tick_weights
+            for game,ds in self.datasets.items():
+                self.quality_weights[game]={}
+                for eid,episode in ds.episodes.items():
+                    weights=compute_tick_weights(episode['signals'],read_episode_feedback(ds.root,eid),exclude_negative=exclude_negative,max_weight=max_quality_weight)
+                    self.quality_weights[game][eid]=weights
+                refs=self.mixed.games[game]
+                self.mixed.games[game]=[ref for ref in refs if (ref.episode_id,ref.tick_index) in self.lookup[game] and self.quality_weights[game][ref.episode_id][ref.tick_index]>0]
+            self.mixed.games={game:refs for game,refs in self.mixed.games.items() if refs}
+            if not self.mixed.games:raise ValueError('quality feedback excludes all supervised training ticks')
+            self.mixed.game_names=tuple(self.mixed.games)
+            self.mixed.probabilities=self.mixed._compute_probabilities(weighting)
+            for game in self.mixed.game_names:self.mixed.stats[game]['quality_kept']=len(self.mixed.games[game])
 
         trainable = [p for p in self.policy.parameters() if p.requires_grad]
         if not trainable:
@@ -118,6 +137,13 @@ class MixedGameTrainer:
         ds = self.datasets[ref.game]
         idx = self.lookup[ref.game][(ref.episode_id, ref.tick_index)]
         sample = dict(ds[idx])
+        if self.use_quality_weights:
+            weights=self.quality_weights[ref.game][ref.episode_id];tick=ref.tick_index
+            sample['quality_weight']=float(weights[tick])
+            mask=sample['action_loss_mask'].copy()
+            for i in range(len(mask)):
+                if tick+i<len(weights) and weights[tick+i]<=0:mask[i]=False
+            sample['action_loss_mask']=mask
         sample['goal_text'] = apply_condition_dropout(
             sample.get('goal_text', ''),
             stage=self.stage,
@@ -137,7 +163,7 @@ class MixedGameTrainer:
 
         if self.use_cuda:
             with torch.autocast('cuda', dtype=torch.float16):
-                out = compute_joint_step_loss(self.policy, sample, recon_weight=self.recon_weight)
+                out = compute_joint_step_loss(self.policy, sample, recon_weight=self.recon_weight,quality_weight=sample.get('quality_weight',1.0))
             self.scaler.scale(out['loss']).backward()
             self.scaler.unscale_(self.optimizer)
             grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, self.grad_clip))
@@ -146,7 +172,7 @@ class MixedGameTrainer:
             self.scaler.update()
             skipped = int(self.scaler.get_scale() < before)
         else:
-            out = compute_joint_step_loss(self.policy, sample, recon_weight=self.recon_weight)
+            out = compute_joint_step_loss(self.policy, sample, recon_weight=self.recon_weight,quality_weight=sample.get('quality_weight',1.0))
             out['loss'].backward()
             grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, self.grad_clip))
             self.optimizer.step()
@@ -161,6 +187,7 @@ class MixedGameTrainer:
             recon_loss=float(out['recon_loss'].detach()),
             grad_norm=grad_norm,
             skipped=skipped,
+            **({'quality_weight':sample['quality_weight']} if self.use_quality_weights else {}),
         )
 
     def train_steps(self, num_steps):

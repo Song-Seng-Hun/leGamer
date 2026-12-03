@@ -6,9 +6,12 @@ class UiCaptureSession(CaptureSession):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs);self.resume_split=False;self.committed_count=0
     def _seal(self):
-        previous=self.previous_segment_id
+        previous=self.previous_segment_id;segment=self.segment
         super()._seal()
-        if self.previous_segment_id!=previous:self.committed_count+=1
+        if self.previous_segment_id!=previous:
+            self.committed_count+=1
+            callback=getattr(self,'feedback_commit',None)
+            if callback is not None:callback(segment)
     def _drop(self,reason,*,count=1):
         self.drop_count+=count;self.discontinuity=reason;self.observer.reset();self.epoch_ns=None
         self._log('drop',reason=reason,count=count,total=self.drop_count)

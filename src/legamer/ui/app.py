@@ -38,6 +38,8 @@ class IoWorker(QObject):
             elif name=='record':self.controller.start()
             elif name=='save':self.controller.stop()
             elif name=='cancel':self.controller.cancel()
+            elif name=='mark_good':self.controller.mark_feedback(1.,event_tag='good_play')
+            elif name=='mark_mistake':self.controller.mark_feedback(-1.,event_tag='mistake')
             elif name=='quit':
                 if self.timer:self.timer.stop()
                 self.controller.stop();self.closed.emit();return
@@ -49,12 +51,12 @@ class HotkeyFilter(QAbstractNativeEventFilter):
     def nativeEventFilter(self,event_type,message):
         msg=W.MSG.from_address(int(message))
         if msg.message==0x312 and int(msg.wParam) in self.registered.registered:
-            self.callback({1:'record',2:'save',3:'cancel',4:'stop',5:'toggle'}[int(msg.wParam)]);return True,0
+            self.callback({1:'record',2:'save',3:'cancel',4:'stop',5:'toggle',6:'mark_good',7:'mark_mistake'}[int(msg.wParam)]);return True,0
         return False,0
 
 class TrayApp(QObject):
     command=pyqtSignal(str,object)
-    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5):
+    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None):
         super().__init__();self.application=QApplication.instance();self.application.setQuitOnLastWindowClosed(False)
         # The Windows offscreen plugin has no system font database. Register
         # installed fonts so exported verification images include real text.
@@ -65,6 +67,9 @@ class TrayApp(QObject):
                 if font.is_file():QFontDatabase.addApplicationFont(str(font))
         self.application.setWindowIcon(app_icon())
         self.output_dir=output_dir;self.demo=demo;self.controller=None;self.thread=None;self.hotkeys=None;self.preview=None;self.side_button=None;self.capture=None;self.closing=False;self.hud_failed=False
+        self.feedback_bridge=feedback_bridge
+        from .native import parse_feedback_hotkey
+        parse_feedback_hotkey(good_hotkey);parse_feedback_hotkey(mistake_hotkey)
         self.inputs=InputHudState();self.subtitle=SubtitleState()
         self.subtitle_hud=SubtitleOverlay(self.subtitle);self.input_hud=InputOverlay(self.inputs);self.overlays=(self.subtitle_hud,self.input_hud)
         for overlay in self.overlays:overlay.protection_failed.connect(self.protection_error)
@@ -93,12 +98,12 @@ class TrayApp(QObject):
             from ..capture.monitor import MonitorBackend
             self.preview=ReadOnlyInputPreview(Win32Backend());self.side_button=SideButtonToggle(self.preview.api)
             self.monitor_preview=ReadOnlyInputPreview(MonitorBackend(),self.preview.api)
-            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s);self.worker=IoWorker(self.controller,max_long_side=max_long_side);self.thread=QThread(self)
+            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge);self.worker=IoWorker(self.controller,max_long_side=max_long_side);self.thread=QThread(self)
             self.worker.moveToThread(self.thread);self.thread.started.connect(self.worker.initialize)
             self.command.connect(self.worker.command,Qt.QueuedConnection);self.worker.changed.connect(self.apply_state);self.worker.windows.connect(lambda rows:self.menu.set_windows(rows,self.state.get('target')))
             self.worker.closed.connect(self.finish_quit);self.thread.start()
             self.hotkey_window=QWidget()  # hidden, plain WM_HOTKEY target
-            self.hotkeys=GlobalHotkeys(int(self.hotkey_window.winId()),record_vk=self.prefs.record_key);self.hotkeys.register()
+            self.hotkeys=GlobalHotkeys(int(self.hotkey_window.winId()),record_vk=self.prefs.record_key,good_hotkey=good_hotkey,mistake_hotkey=mistake_hotkey);self.hotkeys.register()
             self.hotkey_filter=HotkeyFilter(self.hotkeys,self.hotkey_command);self.application.installNativeEventFilter(self.hotkey_filter)
         self.menu.record_key_requested.connect(self.ask_record_key);self.menu.set_record_key(self.prefs.record_key,self.record_key_failed())
         self.apply_state(self.state);self.application.aboutToQuit.connect(self.cleanup)
@@ -223,6 +228,7 @@ class TrayApp(QObject):
     def finish_quit(self):self.thread.quit();self.application.quit()
     def cleanup(self):
         self.preview_timer.stop();self.menu.hide();self.tray.hide()
+        if self.feedback_bridge:self.feedback_bridge.close()
         for overlay in self.overlays:overlay.timer.stop();overlay.hide()
         self.border.hide()
         if self.hotkeys:self.hotkeys.close();self.application.removeNativeEventFilter(self.hotkey_filter);self.hotkey_window.close()

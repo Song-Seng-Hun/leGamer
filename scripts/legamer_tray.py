@@ -9,6 +9,10 @@ def main():
     parser.add_argument('--max-long-side',type=int,default=768,help='aspect-preserving long side in pixels (0 for legacy 256x256)')
     parser.add_argument('--no-auto-game-dir',action='store_true',help='store directly under --output-dir without per-process subfolders')
     parser.add_argument('--demo-hud',action='store_true');parser.add_argument('--export-preview',type=Path)
+    parser.add_argument('--good-hotkey',default='Ctrl+Alt+F9',help='quality mark; empty string disables')
+    parser.add_argument('--mistake-hotkey',default='Ctrl+Alt+F10',help='quality mark; empty string disables')
+    from legamer.runtime.feedback_bridge import ANTI_CHEAT_NOTICE
+    parser.add_argument('--feedback-bridge-port',type=int,help='opt-in loopback UDP mod bridge. '+ANTI_CHEAT_NOTICE)
     parser.add_argument('--quit-after',type=float)
     parser.add_argument('--preview-empty-subtitle',action='store_true',help='export the preview with no live subtitle')
     args=parser.parse_args()
@@ -21,8 +25,14 @@ def main():
     from PyQt5.QtWidgets import QApplication
     from PyQt5.QtCore import QTimer
     from legamer.ui.app import TrayApp
+    bridge=None
+    if args.feedback_bridge_port is not None:
+        if args.demo_hud:parser.error('mod bridge requires a recording session, not demo mode')
+        from legamer.runtime.feedback_bridge import LoopbackFeedbackBridge
+        print(ANTI_CHEAT_NOTICE,file=sys.stderr)
+        bridge=LoopbackFeedbackBridge(port=args.feedback_bridge_port)
     application=QApplication(sys.argv[:1]);shell=TrayApp(args.output_dir,demo=args.demo_hud,
-        max_long_side=None if args.max_long_side<=0 else args.max_long_side,auto_game_dir=not args.no_auto_game_dir)
+        max_long_side=None if args.max_long_side<=0 else args.max_long_side,auto_game_dir=not args.no_auto_game_dir,good_hotkey=args.good_hotkey,mistake_hotkey=args.mistake_hotkey,feedback_bridge=bridge)
     if args.export_preview:
         args.export_preview.parent.mkdir(parents=True,exist_ok=True)
         extra={'subtitle_text':''} if args.preview_empty_subtitle else {}

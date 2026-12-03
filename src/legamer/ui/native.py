@@ -68,14 +68,35 @@ class OverlayProtection:
             return ProtectionResult(False,'capture exclusion readback failed')
         return ProtectionResult(True)
 
+def parse_feedback_hotkey(text):
+    """Ctrl/Alt/Shift/Win + F1..F24 or A..Z/0..9. None/empty disables."""
+    if text is None or text=='':return None
+    if not isinstance(text,str):raise ValueError('hotkey must be a string or None')
+    parts=[part.strip().upper() for part in text.split('+')];key=parts.pop()
+    modifiers={'CTRL':2,'ALT':1,'SHIFT':4,'WIN':8};mods=0
+    for part in parts:
+        if part not in modifiers or mods&modifiers[part]:raise ValueError('invalid hotkey modifier')
+        mods|=modifiers[part]
+    if key.startswith('F') and key[1:].isdigit() and 1<=int(key[1:])<=24:vk=0x6f+int(key[1:])
+    elif len(key)==1 and key.isascii() and key.isalnum():vk=ord(key)
+    else:raise ValueError('unsupported hotkey key')
+    return mods|0x4000,vk
+
+
 class GlobalHotkeys:
     KEYS={1:0x78,2:0x79,3:0x7a,4:0x7b}  # Ctrl+Shift+F9/F10/F11/F12.
     RECORD_ID=5  # the user's own record key: no modifiers, MOD_NOREPEAT only.
-    def __init__(self,hwnd,api=None,record_vk=None):
+    def __init__(self,hwnd,api=None,record_vk=None,*,good_hotkey=None,mistake_hotkey=None):
+        self.quality_keys={i:binding for i,text in ((6,good_hotkey),(7,mistake_hotkey)) if (binding:=parse_feedback_hotkey(text)) is not None}
+        used=[(0x2|0x4|0x4000,vk) for vk in self.KEYS.values()]+list(self.quality_keys.values())
+        if len(set(used))!=len(used):raise ValueError('feedback hotkey conflicts with another tray shortcut')
         self.hwnd=hwnd;self.api=api or NativeUiApi();self.registered=[];self.errors=[];self.record_vk=record_vk
     def register(self):
         for key,vk in self.KEYS.items():
             if self.api.RegisterHotKey(self.hwnd,key,0x2|0x4|0x4000,vk):self.registered.append(key)
+            else:self.errors.append(key)
+        for key,(mods,vk) in self.quality_keys.items():
+            if self.api.RegisterHotKey(self.hwnd,key,mods,vk):self.registered.append(key)
             else:self.errors.append(key)
         if self.record_vk is not None:self.set_record_key(self.record_vk)
         return not self.errors
