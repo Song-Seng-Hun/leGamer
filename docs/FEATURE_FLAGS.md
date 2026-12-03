@@ -135,3 +135,13 @@ remain single-step compatibility/debug routes. Goal interrupts are on by default
 scene MAE is off until calibrated for the environment, and stop_predicate is a
 future variable-length boundary hook. No OS scheduler or GPU deadline claim.
 See [CHUNK_EXECUTION.md](CHUNK_EXECUTION.md) for counters, interrupts and safety.
+
+
+## Step10D game folders
+
+Manual game names are tray-session only and override explicit saved exe aliases.
+Auto exe memory is OFF: the dialog checkbox must be explicitly checked each time
+an alias is saved. Prefer the8 recent-name choices for ROM/emulator switching.
+--game-name supplies a session-only initial name; --no-auto-game-dir still wins.
+Unicode safe folder normalization is the default, with unchanged root containment.
+See [GAME_NAMING.md](GAME_NAMING.md) for priority, next-start behavior and limits.

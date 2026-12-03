@@ -24,7 +24,7 @@ def test_tray_menu_items_and_enable_rules(app):
     def visible():return [a.text() for a in menu.actions() if not a.isSeparator() and a.isVisible()]
     try:
         assert visible()==['● 대기','녹화\tPause','지금 구간 버리기\tCtrl+Shift+F11',
-            '대상: 왼쪽 모니터 전체','기록할 항목','옆 버튼으로 녹화','녹화 키 정하기 · Pause','긴급 정지\tCtrl+Shift+F12','출력 폴더 열기','종료']
+            '대상: 왼쪽 모니터 전체','저장 폴더 · 자동 (exe)','기록할 항목','옆 버튼으로 녹화','녹화 키 정하기 · Pause','긴급 정지\tCtrl+Shift+F12','출력 폴더 열기','종료']
         assert [a.isSeparator() for a in menu.actions()].count(True)==2 and not menu.status.isEnabled()
         def enabled():return {n:menu.items[n].isEnabled() for n in ('toggle','cancel','stop','pick')}
         assert enabled()==dict(toggle=True,cancel=False,stop=False,pick=True)

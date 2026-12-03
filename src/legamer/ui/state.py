@@ -96,23 +96,38 @@ class SessionController:
         self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0;self.notice=''
         self.feedback=RecordingFeedback();self.feedback_bridge=feedback_bridge;self.feedback_segments=[];self.feedback_root=None
         self.capture_input=bool(capture_input);self.observer_factory=observer_factory;self.observer=None
+        self.game_name_override=None;self.exe_aliases={};self.active_game_name=None;self.active_exe_key=None
         self.record_audio=bool(record_audio);self.audio_source_factory=audio_source_factory;self.audio_sidecar=None
 
+    def set_game_name(self,name):
+        from ..dataset.mixed import sanitize_game_name
+        if name is not None and not isinstance(name,str):raise ValueError('game name must be text or None')
+        self.game_name_override=sanitize_game_name(name) if name is not None and name.strip() else None
+    def set_exe_aliases(self,aliases):
+        # Same config boundary as the GUI/disk preference path; own a fresh copy.
+        from .prefs import RecordingPrefs
+        self.exe_aliases=RecordingPrefs(exe_aliases=aliases).exe_aliases
     def _resolve_root(self,pid=None,*,monitor_rect=None):
-        if not self.auto_game_dir:return self.output_dir
-        from ..dataset.mixed import resolve_game_folder
-        name=''
+        from ..dataset.mixed import resolve_game_folder,sanitize_game_name
+        raw_name=''
         if pid is not None and self.backend is not None and hasattr(self.backend,'process_name'):
-            name=self.backend.process_name(pid) or ''
+            raw_name=self.backend.process_name(pid) or ''
         elif pid is None and self.backend is not None and hasattr(self.backend,'foreground_process_name'):
-            try:name=self.backend.foreground_process_name(monitor_rect=monitor_rect) or ''
-            except TypeError:name=self.backend.foreground_process_name() or ''
-        return resolve_game_folder(self.output_dir,name or ('monitor_capture' if pid is None else 'unknown_game'))
+            try:raw_name=self.backend.foreground_process_name(monitor_rect=monitor_rect) or ''
+            except TypeError:raw_name=self.backend.foreground_process_name() or ''
+        self.active_exe_key=sanitize_game_name(raw_name) if raw_name else None
+        if not self.auto_game_dir:return self.output_dir
+        name=self.game_name_override or self.exe_aliases.get(self.active_exe_key) or raw_name or ('monitor_capture' if pid is None else 'unknown_game')
+        return resolve_game_folder(self.output_dir,name)
     def select_target(self,hwnd):
         if self.session is not None:raise RuntimeError('stop recording before changing target')
         state=self.backend.status(hwnd)
         if not state.valid:raise ValueError('invalid selected window')
-        self.target=hwnd;self.target_pid=state.pid;self.target_kind='window';return state
+        self.target=hwnd;self.target_pid=state.pid;self.target_kind='window'
+        from ..dataset.mixed import sanitize_game_name
+        name=self.backend.process_name(state.pid) if hasattr(self.backend,'process_name') else ''
+        self.active_exe_key=sanitize_game_name(name) if name else None
+        return state
     def select_monitor(self):
         if self.session is not None:raise RuntimeError('stop recording before changing target')
         self.target=None;self.target_pid=None;self.target_kind='monitor'
@@ -144,6 +159,7 @@ class SessionController:
                 if hasattr(self.observer,'start'):self.observer.start()
                 options['observer']=self.observer
             self.session=factory(capture_root,handle,backend=backend,clock=clock,**options)
+            self.active_game_name=Path(capture_root).name
             self._feedback_start(capture_root)
             self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING
             self._audio_start(clock)
@@ -246,7 +262,7 @@ class SessionController:
         finally:
             if self.session is not None:self.stop()
     def snapshot(self):
-        return dict(status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
+        return dict(game_name_override=self.game_name_override,active_game_name=self.active_game_name if self.session is not None else None,active_exe_key=self.active_exe_key,auto_game_dir=self.auto_game_dir,status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
             capture=(self.session.hwnd,self.session.pid) if self.session is not None else None,error=self.error,drop_count=self.last_drop_count,
             segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set(),notice=self.notice,audio_recording=self.audio_sidecar is not None,record_audio_next=self.record_audio,
             input_recording=bool(self.session is not None and getattr(self.session,'input_enabled',False) and self.observer is not None and not getattr(self.observer,'closed',False) and not getattr(self.observer,'error',None)))

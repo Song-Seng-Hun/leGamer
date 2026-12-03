@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import re
+import unicodedata
 import numpy as np
 import pyarrow.parquet as pq
 from ..core.codec import ActionStep, MOTION
@@ -34,14 +35,17 @@ def aspect_fit_even(width, height, max_long_side=768, *, upscale=False):
 
 
 def sanitize_game_name(process_name):
-    """Normalize a process name (e.g. 'EldenRing.exe') to a safe single-segment folder name."""
-    if not process_name or not isinstance(process_name, str):
-        return 'unknown_game'
-    stem = Path(process_name.replace('\\', '/')).name
-    if stem.lower().endswith('.exe'):
-        stem = stem[:-4]
-    cleaned = re.sub(r'[^a-z0-9_-]+', '_', stem.lower()).strip('_-')
-    return cleaned[:64] if cleaned else 'unknown_game'
+    """Idempotent Unicode Windows folder component; executable paths use basename."""
+    if not isinstance(process_name,str) or not process_name:return 'unknown_game'
+    stem=Path(process_name.replace('\\','/')).name
+    if stem.lower().endswith('.exe'):stem=stem[:-4]
+    stem=unicodedata.normalize('NFC',stem).lower()
+    # Letters/numbers include Hangul/jamo. All other runs become one separator.
+    cleaned=re.sub(r'[^\w-]+','_',stem).strip('_-')[:64].rstrip('_-')
+    if not cleaned:return 'unknown_game'
+    device=unicodedata.normalize('NFKC',cleaned)
+    if device in ('con','prn','aux','nul') or re.fullmatch(r'(com|lpt)[1-9]',device):cleaned+='_game'
+    return cleaned
 
 
 def resolve_game_folder(base_root, process_name):

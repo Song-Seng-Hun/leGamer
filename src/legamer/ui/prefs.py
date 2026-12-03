@@ -1,8 +1,9 @@
 """Qt-free recording preferences. Mic WAV is wired; system audio/webcam remain preferences."""
-from dataclasses import dataclass
+from dataclasses import dataclass,field
 from enum import Enum
 from pathlib import Path
 import json,os
+from ..dataset.mixed import sanitize_game_name
 
 class SystemAudioMode(str,Enum):
     OFF='off';ON='on'
@@ -68,6 +69,28 @@ class RecordingPrefs:
     webcam:WebcamMode=WebcamMode.OFF
     side_button_record:SideButtonMode=SideButtonMode.OFF
     record_key:int=VK_PAUSE
+    recent_game_names:tuple[str,...]=()
+    exe_aliases:dict[str,str]=field(default_factory=dict)
+    def __post_init__(self):
+        recent=self.recent_game_names;aliases=self.exe_aliases
+        if not isinstance(recent,(tuple,list)) or any(not isinstance(n,str) or not n.strip() for n in recent):raise ValueError('recent names must be nonempty strings')
+        if not isinstance(aliases,dict) or any(not isinstance(k,str) or not k.strip() or not isinstance(v,str) or not v.strip() for k,v in aliases.items()):raise ValueError('exe aliases require nonempty string names')
+        self.recent_game_names=tuple(dict.fromkeys(sanitize_game_name(n) for n in recent))[:8]
+        normalized={}
+        for key,value in aliases.items():
+            key=sanitize_game_name(key);value=sanitize_game_name(value)
+            if key in normalized and normalized[key]!=value:raise ValueError('conflicting normalized exe aliases')
+            normalized[key]=value
+        self.exe_aliases=normalized
+    def remember_game_name(self,name):
+        if not isinstance(name,str):raise ValueError('game name must be text')
+        if not name.strip():return None
+        name=sanitize_game_name(name);self.recent_game_names=(name,)+tuple(n for n in self.recent_game_names if n!=name)[:7];return name
+    def set_exe_alias(self,exe_name,game_name):
+        if not isinstance(exe_name,str) or not exe_name.strip() or not isinstance(game_name,str) or not game_name.strip():raise ValueError('exe and game names required')
+        self.exe_aliases[sanitize_game_name(exe_name)]=sanitize_game_name(game_name)
+    def remove_exe_alias(self,exe_name):
+        self.exe_aliases.pop(sanitize_game_name(exe_name),None)
     def set_record_key(self,vk):
         problem=record_key_problem(vk)
         if problem:raise ValueError(problem)
@@ -76,12 +99,12 @@ class RecordingPrefs:
         """Set one mode; unknown field -> KeyError, unknown value -> ValueError."""
         if name=='record_key':return self.set_record_key(value)
         mode=ALL_FIELDS[name](value);setattr(self,name,mode);return mode
-    def to_dict(self):return {'version':PREFS_VERSION,**{name:getattr(self,name).value for name in ALL_FIELDS},'record_key':self.record_key}
+    def to_dict(self):return {'version':PREFS_VERSION,**{name:getattr(self,name).value for name in ALL_FIELDS},'record_key':self.record_key,'recent_game_names':list(self.recent_game_names),'exe_aliases':dict(self.exe_aliases)}
     @classmethod
     def from_dict(cls,data):
         """Missing fields keep their defaults (older files); unknown values raise ValueError."""
         if data.get('version')!=PREFS_VERSION:raise ValueError(f"unsupported recording prefs version {data.get('version')!r}")
-        prefs=cls(**{name:kind(data[name]) for name,kind in ALL_FIELDS.items() if name in data})
+        prefs=cls(**{name:kind(data[name]) for name,kind in ALL_FIELDS.items() if name in data},recent_game_names=data.get('recent_game_names',()),exe_aliases=data.get('exe_aliases',{}))
         if 'record_key' in data:prefs.set_record_key(data['record_key'])
         return prefs
     @classmethod

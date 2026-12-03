@@ -18,12 +18,13 @@ from ..core.schema import TextEvent
 
 class IoWorker(QObject):
     changed=pyqtSignal(object);windows=pyqtSignal(object);closed=pyqtSignal()
-    def __init__(self,controller,*,max_long_side=768):super().__init__();self.controller=controller;self.max_long_side=max_long_side;self.timer=None
+    def __init__(self,controller,*,max_long_side=768,game_name=None,exe_aliases=None):super().__init__();self.controller=controller;self.max_long_side=max_long_side;self.timer=None;self.initial_game_name=game_name;self.initial_exe_aliases=dict(exe_aliases or {})
     @pyqtSlot()
     def initialize(self):
         from ..capture.backend import Win32Backend
         try:
             from ..capture.monitor import MonitorBackend
+            self.controller.set_game_name(self.initial_game_name);self.controller.set_exe_aliases(self.initial_exe_aliases)
             self.controller.backend=Win32Backend(max_long_side=self.max_long_side);self.controller.monitor_backend=MonitorBackend(max_long_side=self.max_long_side);self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(50)
         except Exception as e:self.controller.status=TrayStatus.ERROR;self.controller.error=str(e)
         self.changed.emit(self.controller.snapshot())
@@ -36,6 +37,8 @@ class IoWorker(QObject):
             elif name=='select':self.controller.select_target(int(value))
             elif name=='monitor':self.controller.select_monitor()
             elif name=='record_audio':self.controller.set_record_audio(value)
+            elif name=='set_game_name':self.controller.set_game_name(value)
+            elif name=='set_exe_aliases':self.controller.set_exe_aliases(value)
             elif name=='record':self.controller.start()
             elif name=='save':self.controller.stop()
             elif name=='cancel':self.controller.cancel()
@@ -64,7 +67,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
 
 class TrayApp(QObject):
     command=pyqtSignal(str,object)
-    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=True,observer_factory=None):
+    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=True,observer_factory=None,game_name=None):
         super().__init__();self.application=QApplication.instance();self.application.setQuitOnLastWindowClosed(False)
         # The Windows offscreen plugin has no system font database. Register
         # installed fonts so exported verification images include real text.
@@ -75,7 +78,9 @@ class TrayApp(QObject):
                 if font.is_file():QFontDatabase.addApplicationFont(str(font))
         self.application.setWindowIcon(app_icon())
         self.output_dir=output_dir;self.demo=demo;self.controller=None;self.thread=None;self.hotkeys=None;self.preview=None;self.side_button=None;self.capture=None;self.closing=False;self.hud_failed=False;self.io_shutdown_complete=False
-        self.feedback_bridge=feedback_bridge;self.cli_record_audio=bool(record_audio)
+        self.feedback_bridge=feedback_bridge;self.cli_record_audio=bool(record_audio);self.game_name_dialog=None
+        from ..dataset.mixed import sanitize_game_name
+        self.game_name_override=sanitize_game_name(game_name) if game_name and game_name.strip() else None
         from .native import parse_feedback_hotkey
         parse_feedback_hotkey(good_hotkey);parse_feedback_hotkey(mistake_hotkey)
         self.inputs=InputHudState();self.subtitle=SubtitleState()
@@ -88,8 +93,11 @@ class TrayApp(QObject):
         demo_prefs=RecordingPrefs(SystemAudioMode.ON,MicMode.TEXT_ONLY,WebcamMode.FACE_RIG_ONLY)  # shows every badge kind
         try:self.prefs=RecordingPrefs.load(self.prefs_path) if self.prefs_path else demo_prefs
         except (OSError,ValueError) as error:self.prefs=RecordingPrefs();self.prefs_error=f'기록 설정 파일을 읽지 못해 기본값 사용: {error}'
+        if self.game_name_override:
+            self.prefs.remember_game_name(self.game_name_override);self.save_prefs()
         actions={name:(lambda checked=False,n=name:self.action(n)) for name in ('record','cancel','pick','monitor','stop','folder','power')}
-        self.menu=TrayMenu({**actions,'toggle':self.toggle_record});self.menu.set_prefs(self.prefs)
+        self.menu=TrayMenu({**actions,'toggle':self.toggle_record});self.menu.set_prefs(self.prefs);self.menu.set_game_names(self.prefs,self.game_name_override)
+        self.menu.game_name_requested.connect(self.ask_game_name);self.menu.game_name_chosen.connect(self.set_game_name);self.menu.exe_alias_removed.connect(self.remove_exe_alias)
         self.menu.selected.connect(lambda hwnd:self.action('select',hwnd));self.menu.mode_chosen.connect(self.set_mode)
         # Right click opens the context menu natively; a left click opens the same menu at the cursor.
         self.tray=QSystemTrayIcon(tray_icon('idle'),self);self.tray.setContextMenu(self.menu)
@@ -106,7 +114,7 @@ class TrayApp(QObject):
             from ..capture.monitor import MonitorBackend
             self.preview=ReadOnlyInputPreview(Win32Backend());self.side_button=SideButtonToggle(self.preview.api)
             self.monitor_preview=ReadOnlyInputPreview(MonitorBackend(),self.preview.api)
-            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge,record_audio=self.cli_record_audio or self.prefs.mic!=MicMode.OFF,audio_source_factory=audio_source_factory,capture_input=capture_input,observer_factory=observer_factory);self.worker=IoWorker(self.controller,max_long_side=max_long_side);self.thread=QThread(self)
+            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge,record_audio=self.cli_record_audio or self.prefs.mic!=MicMode.OFF,audio_source_factory=audio_source_factory,capture_input=capture_input,observer_factory=observer_factory);self.worker=IoWorker(self.controller,max_long_side=max_long_side,game_name=self.game_name_override,exe_aliases=self.prefs.exe_aliases);self.thread=QThread(self)
             self.worker.moveToThread(self.thread);self.thread.started.connect(self.worker.initialize)
             self.command.connect(self.worker.command,Qt.QueuedConnection);self.worker.changed.connect(self.apply_state);self.worker.windows.connect(lambda rows:self.menu.set_windows(rows,self.state.get('target')))
             self.worker.closed.connect(self.finish_quit);self.thread.start()
@@ -115,6 +123,32 @@ class TrayApp(QObject):
             self.hotkey_filter=HotkeyFilter(self.hotkeys,self.hotkey_command);self.application.installNativeEventFilter(self.hotkey_filter)
         self.menu.record_key_requested.connect(self.ask_record_key);self.menu.set_record_key(self.prefs.record_key,self.record_key_failed())
         self.apply_state(self.state);self.application.aboutToQuit.connect(self.cleanup)
+    def set_game_name(self,name,*,remember_exe=False,exe_key=None):
+        from ..dataset.mixed import sanitize_game_name
+        value=sanitize_game_name(name) if name is not None and name.strip() else None
+        key=exe_key or self.state.get('active_exe_key')
+        if remember_exe and (not key or not value):raise ValueError('explicit known exe and game name required')
+        self.game_name_override=value
+        if value:self.prefs.remember_game_name(value)
+        if remember_exe:self.prefs.set_exe_alias(key,value)
+        self.save_prefs()
+        if self.controller is not None:
+            self.command.emit('set_game_name',value)
+            if remember_exe:self.command.emit('set_exe_aliases',dict(self.prefs.exe_aliases))
+        self.menu.set_game_names(self.prefs,value);self.apply_state(self.state)
+    def remove_exe_alias(self,exe_key):
+        self.prefs.remove_exe_alias(exe_key);self.save_prefs()
+        if self.controller is not None:self.command.emit('set_exe_aliases',dict(self.prefs.exe_aliases))
+        self.menu.set_game_names(self.prefs,self.game_name_override);self.apply_state(self.state)
+    def ask_game_name(self):
+        if self.game_name_dialog is not None:self.game_name_dialog.activateWindow();return
+        from .game_name import GameNameDialog
+        dialog=GameNameDialog(self.game_name_override,exe_key=self.state.get('active_exe_key'),parent=self.menu);self.game_name_dialog=dialog
+        dialog.finished.connect(self.game_name_done);dialog.show()
+    def game_name_done(self,result):
+        dialog=self.game_name_dialog;self.game_name_dialog=None
+        if result==QDialog.Accepted:self.set_game_name(dialog.name_edit.text(),remember_exe=dialog.remember_exe.isChecked(),exe_key=dialog.exe_key)
+        dialog.deleteLater()
     def set_mode(self,name,value):
         """Mic applies on the next recording start through the owning I/O worker."""
         self.prefs.choose(name,value);self.save_prefs()
@@ -178,6 +212,13 @@ class TrayApp(QObject):
         if state.get('active') and bool(state.get('audio_recording'))!=bool(state.get('record_audio_next')):tip+=' · 마이크 변경은 다음 녹화부터'
         if self.hotkeys and [key for key in self.hotkeys.errors if key!=self.hotkeys.RECORD_ID]:tip+=' · 일부 단축키 등록 실패'
         if self.record_key_failed():tip+=f' · 녹화 키({record_key_name(self.prefs.record_key)}) 등록 실패: 다른 앱이 사용 중'
+        if not state.get('auto_game_dir',True):tip+=' · 폴더: 출력 루트 (고정)'
+        else:
+            desired=self.game_name_override
+            folder=state.get('active_game_name') if state.get('active') else None
+            tip+=' · 폴더: '+(folder or desired or '자동 (exe)')+(' (수동)' if desired and (not folder or folder==desired) else '')
+            next_name=desired or self.prefs.exe_aliases.get(state.get('active_exe_key')) or state.get('active_exe_key') or ('monitor_capture' if state.get('target_kind','monitor')=='monitor' else 'unknown_game')
+            if state.get('active') and folder and folder!=next_name:tip+=f' · 다음: {next_name} · 폴더 변경은 다음 녹화부터'
         if self.prefs_error:tip+=' · '+self.prefs_error
         if self.border_error:tip+=' · 캡처 영역 테두리 숨김 · 캡처 제외 미확인: '+self.border_error
         self.tray.setToolTip(tip)
@@ -240,6 +281,7 @@ class TrayApp(QObject):
     @pyqtSlot()
     def finish_quit(self):self.io_shutdown_complete=True;self.thread.quit();self.application.quit()
     def cleanup(self):
+        if self.game_name_dialog is not None:self.game_name_dialog.reject()
         self.preview_timer.stop();self.menu.hide();self.tray.hide()
         if self.feedback_bridge:self.feedback_bridge.close()
         for overlay in self.overlays:overlay.timer.stop();overlay.hide()
