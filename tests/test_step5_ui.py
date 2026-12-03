@@ -130,7 +130,7 @@ def test_tray_mode_actions_exclusive_and_persist_prefs(app,tmp_path):
         mic('text_only').trigger()
         assert RecordingPrefs.load(tmp_path/'prefs.json').mic==MicMode.TEXT_ONLY
         assert [a.data() for a in menu.mode_groups['mic'].actions() if a.isChecked()]==['text_only']
-        assert menu.mode_menus['mic'].title()=='마이크 · 텍스트만' and not (tmp_path/'out').exists()
+        assert menu.mode_menus['mic'].title()=='마이크 · 텍스트용 WAV' and not (tmp_path/'out').exists()
     finally:shell.demo_timer.stop();shell.cleanup()
 
 
@@ -142,7 +142,7 @@ def test_failed_mode_save_keeps_choice_and_shows_in_tooltip(app,tmp_path):
     def mic(value):return next(a for a in shell.menu.mode_groups['mic'].actions() if a.data()==value)
     try:
         mic('text_only').trigger()
-        assert shell.prefs.mic==MicMode.TEXT_ONLY and shell.menu.mode_menus['mic'].title()=='마이크 · 텍스트만'
+        assert shell.prefs.mic==MicMode.TEXT_ONLY and shell.menu.mode_menus['mic'].title()=='마이크 · 텍스트용 WAV'
         assert '기록 설정 저장 실패' in shell.tray.toolTip()
         shell.prefs_path=tmp_path/'prefs.json';mic('audio_and_text').trigger()
         assert '저장 실패' not in shell.tray.toolTip() and RecordingPrefs.load(shell.prefs_path).mic==MicMode.AUDIO_AND_TEXT

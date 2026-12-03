@@ -284,9 +284,13 @@ revision/retraction handling; no ASR engine is started.
 
 The tray menu's "기록할 항목" submenus pick system audio (off/on), mic
 (off / text only / audio+text) and webcam (off / face rig only / video+face rig).
-They are saved to `%LOCALAPPDATA%\legamer\recording_prefs.json` only: the capture
-path is still screen-only, and these media pipelines connect in the next
-milestone. The demo never writes this file. Qt dependencies are optional (`ui`
+Preferences are saved to `%LOCALAPPDATA%\legamer\recording_prefs.json`.
+Non-off microphone modes now record WAV sidecars on the next recording start;
+STT remains a separate post-processing step. System audio and webcam remain
+unconnected preferences. Normal tray recording captures supervised physical
+keyboard/mouse input by default; `--no-input-capture` selects screen-only.
+See [docs/TRAY_RECORDER.md](docs/TRAY_RECORDER.md) for boundaries and verification. The demo never writes recording preferences.
+Qt dependencies are optional (`ui`
 extra) and isolated under `ui/`.
 
 On Windows, each overlay verifies `WDA_EXCLUDEFROMCAPTURE` and click-through/no-focus

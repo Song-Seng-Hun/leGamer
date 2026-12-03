@@ -87,11 +87,21 @@ class Win32InputObserver(BufferedInputObserver):
     QPC timestamps measure callback observation time, not a reconstructed hardware
     timestamp. Hook stalls/desktop transitions cannot be certified by this API.
     """
-    def __init__(self,hwnd,backend,clock,*,enabled=False,api=None,control_source='demo'):
+    def __init__(self,hwnd,backend,clock,*,enabled=False,api=None,control_source='demo',monitor_mode=False):
         if enabled is not True:raise PermissionError('input capture requires explicit opt-in')
         super().__init__(hwnd,backend,clock,state_reader=self._read_state,control_source=control_source)
+        self.monitor_mode=bool(monitor_mode)
         self.api=api;self.thread=None;self.thread_id=None;self.ready=threading.Event();self.closing=threading.Event();self.callbacks=[]
         self.scan_names={scan:name for name,scan in SCAN_CODES.items()}
+    def poll(self,state,clock):
+        # A monitor is not an HWND. Its physical cursor bounds own input admission.
+        if self.monitor_mode and not state.cursor_metadata()['cursor_in_client']:
+            with self.lock:
+                if self.closed:raise RuntimeError('observer closed')
+                if self.error:raise RuntimeError(self.error)
+                self._invalidate('cursor_outside_monitor');self.observed_until_ns=self._now()
+                events=tuple(self.queue);self.queue.clear();return events
+        return super().poll(state,clock)
     def _read_state(self):
         if self.api is None:return None
         held=[];supported=[]
@@ -101,6 +111,8 @@ class Win32InputObserver(BufferedInputObserver):
             supported.append(bool(vk));held.append(bool(vk and self.api.GetAsyncKeyState(vk)&0x8000))
         return held,supported
     def handle_keyboard(self,message,event):
+        if self.monitor_mode and not self.backend.status(self.hwnd).cursor_metadata()['cursor_in_client']:
+            self.emit('unsupported',value='cursor_outside_monitor');return
         if message not in (0x100,0x101,0x104,0x105):return
         if event.flags&0x10:self.emit('unsupported',value='injected_keyboard');return
         scan=int(event.scanCode)|(0xe000 if event.flags&1 else 0);name=self.scan_names.get(scan)
@@ -136,7 +148,7 @@ class Win32InputObserver(BufferedInputObserver):
     def handle_window_event(self,event,hwnd):
         with self.lock:
             if self.closed:return
-            if event==3 and hwnd!=self.hwnd:self._invalidate('focus_lost')
+            if event==3 and not self.monitor_mode and hwnd!=self.hwnd:self._invalidate('focus_lost')
             elif hwnd==self.hwnd and event in (0x16,0x8001,0x800b):
                 state=self.backend.status(self.hwnd)
                 if state.rejection(self.pid) or state.geometry!=self.geometry:self._invalidate(state.rejection(self.pid) or 'geometry_changed')

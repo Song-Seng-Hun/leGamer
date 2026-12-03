@@ -89,12 +89,13 @@ class SubtitleState:
 class SessionController:
     """Sync methods belong to one I/O worker. GUI may set the Emergency Event."""
     """Default target is the leftmost monitor's full screen (`target_kind='monitor'`); select_target switches to one window."""
-    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep,feedback_bridge=None,record_audio=False,audio_source_factory=None):
+    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep,feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=False,observer_factory=None):
         self.output_dir=output_dir;self.backend=backend;self.monitor_backend=monitor_backend;self.clock_factory=clock_factory;self.session_factory=session_factory
         self.executor=executor;self.auto_game_dir=auto_game_dir;self.auto_game_delay_s=float(auto_game_delay_s);self.sleep_fn=sleep_fn
         self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
         self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0;self.notice=''
         self.feedback=RecordingFeedback();self.feedback_bridge=feedback_bridge;self.feedback_segments=[];self.feedback_root=None
+        self.capture_input=bool(capture_input);self.observer_factory=observer_factory;self.observer=None
         self.record_audio=bool(record_audio);self.audio_source_factory=audio_source_factory;self.audio_sidecar=None
 
     def _resolve_root(self,pid=None,*,monitor_rect=None):
@@ -119,26 +120,44 @@ class SessionController:
     def start(self):
         if self.session is not None:
             self.emergency.clear();return
+        if self.observer is not None:raise RuntimeError('input observer teardown pending; stop before restarting')
         from .session import UiCaptureSession,MonitorCaptureSession
         from ..capture.backend import QPCClock
         if self.target_kind=='monitor':
             from ..capture.monitor import leftmost_monitor
             if self.auto_game_dir and self.auto_game_delay_s>0:self.sleep_fn(self.auto_game_delay_s)
-            monitor=leftmost_monitor(self.monitor_backend.monitors());clock=(self.clock_factory or QPCClock)()
-            mrect=(monitor.left,monitor.top,monitor.right,monitor.bottom)
-            capture_root=self._resolve_root(None,monitor_rect=mrect)
-            self.session=(self.session_factory or MonitorCaptureSession)(capture_root,monitor.handle,backend=self.monitor_backend,clock=clock)
+            monitor=leftmost_monitor(self.monitor_backend.monitors());handle=monitor.handle;backend=self.monitor_backend
+            capture_root=self._resolve_root(None,monitor_rect=(monitor.left,monitor.top,monitor.right,monitor.bottom))
+            factory=self.session_factory or MonitorCaptureSession
+        else:
+            if self.target is None:raise ValueError('select a target window')
+            selected=self.backend.status(self.target)
+            if not selected.valid or selected.pid!=self.target_pid:raise ValueError('selected window was replaced; select it again')
+            handle=self.target;backend=self.backend;capture_root=self._resolve_root(selected.pid);factory=self.session_factory or UiCaptureSession
+        clock=(self.clock_factory or QPCClock)()
+        try:
+            options={}
+            if self.capture_input:
+                from ..capture.input_observer import Win32InputObserver
+                self.observer=(self.observer_factory or Win32InputObserver)(handle,backend,clock,enabled=True,monitor_mode=self.target_kind=='monitor')
+                if getattr(self.observer,'capture_input',False) is not True:raise ValueError('observer must support supervised input capture')
+                if hasattr(self.observer,'start'):self.observer.start()
+                options['observer']=self.observer
+            self.session=factory(capture_root,handle,backend=backend,clock=clock,**options)
             self._feedback_start(capture_root)
-            self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING;self._audio_start(clock);return
-        if self.target is None:raise ValueError('select a target window')
-        selected=self.backend.status(self.target)
-        if not selected.valid or selected.pid!=self.target_pid:raise ValueError('selected window was replaced; select it again')
-        factory=self.session_factory or UiCaptureSession;clock=(self.clock_factory or QPCClock)()
-        capture_root=self._resolve_root(selected.pid)
-        self.session=factory(capture_root,self.target,backend=self.backend,clock=clock)
-        self._feedback_start(capture_root)
-        self.emergency.clear();self.error='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING
-        self._audio_start(clock)
+            self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING
+            self._audio_start(clock)
+        except BaseException as error:
+            try:self.stop()
+            finally:self.status=TrayStatus.ERROR;self.error=str(error)
+            raise
+    def _close_observer(self):
+        if self.observer is not None:
+            # Keep the reference on failed teardown so stop() can retry it.
+            self.observer.close();self.observer=None
+    def set_record_audio(self,enabled):
+        """I/O-owner command: an active sidecar finishes unchanged; next start reads this."""
+        self.record_audio=bool(enabled)
     def _audio_start(self,clock):
         if not self.record_audio:return
         from ..runtime.voice_capture import RecordingAudioSidecar,WindowsMicSource
@@ -187,22 +206,47 @@ class SessionController:
         if self.session.discontinuity==BLACK_REASON:self.notice=BLACK_NOTICE   # kept until the next start: one plain line, not a flood
         self.last_drop_count=self.session.drop_count;self.last_segments=getattr(self.session,'committed_count',self.session.segment_index)
     def stop(self):
-        if self.session is None:self.status=TrayStatus.IDLE;return
         session=self.session
         try:
-            self._drain_feedback();session.close();self.feedback.flush(self.feedback_root)
+            try:
+                if session is not None:
+                    try:self._drain_feedback()
+                    finally:session.close()
+                    self.feedback.flush(self.feedback_root)
+            finally:
+                try:
+                    if self.audio_sidecar is not None:
+                        try:self.audio_sidecar.discard()
+                        finally:self.audio_sidecar=None
+                finally:self._close_observer()
+        except BaseException as error:
+            self.status=TrayStatus.ERROR;self.error=str(error);raise
+        else:self.status=TrayStatus.IDLE
         finally:
-            self.last_drop_count=session.drop_count;self.last_segments=getattr(session,'committed_count',session.segment_index)
-            self.session=None;self.status=TrayStatus.IDLE
-            if self.audio_sidecar is not None:
-                try:self.audio_sidecar.discard()
-                finally:self.audio_sidecar=None
+            if session is not None:
+                self.last_drop_count=session.drop_count;self.last_segments=getattr(session,'committed_count',session.segment_index)
+            self.session=None
     def cancel(self):
-        if self.session is None:return None
-        discarded=self.session.cancel_current_segment()
-        if discarded:self.feedback.discard(discarded)
-        self.stop();return discarded
+        if self.session is None:
+            self.stop();return None
+        try:
+            discarded=self.session.cancel_current_segment()
+            if discarded:self.feedback.discard(discarded)
+            return discarded
+        except BaseException as error:
+            # Preserve a refused/failed discard as pending data, never seal it as
+            # a successful recording while releasing the writer and native hooks.
+            try:
+                if self.session.segment is not None:
+                    self.session.segment.close();self.session.segment=None
+            finally:
+                try:self.stop()
+                finally:self.status=TrayStatus.ERROR;self.error=str(error)
+            raise
+        finally:
+            if self.session is not None:self.stop()
     def snapshot(self):
         return dict(status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
             capture=(self.session.hwnd,self.session.pid) if self.session is not None else None,error=self.error,drop_count=self.last_drop_count,
-            segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set(),notice=self.notice,audio_recording=self.audio_sidecar is not None)
+            segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set(),notice=self.notice,audio_recording=self.audio_sidecar is not None,record_audio_next=self.record_audio,
+            input_recording=bool(self.session is not None and getattr(self.session,'input_enabled',False) and self.observer is not None and not getattr(self.observer,'closed',False) and not getattr(self.observer,'error',None)))

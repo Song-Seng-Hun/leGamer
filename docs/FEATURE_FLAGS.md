@@ -116,3 +116,12 @@ base LM is unfrozen or duplicated. max_bytes controls per-sample text history;
 max_new_bytes bounds inference replies. This is a labeled-data training route,
 not a demonstrated fluency/retention gain. See [DIALOGUE_JOINT_TRAINING.md](DIALOGUE_JOINT_TRAINING.md)
 for masks, loading, conditions and unverified 150M GPU limits.
+
+
+## Step10B tray capture
+
+Normal TrayApp uses capture_input=True; --no-input-capture deliberately records
+screen only with no supervised input labels. SessionController's library default
+stays False for existing embedders. Monitor mode is selected automatically from
+the target kind, not a separate user toggle. Mic non-off / --record-audio opts
+into WAV sidecars from the next start; no live STT. See [TRAY_RECORDER.md](TRAY_RECORDER.md).

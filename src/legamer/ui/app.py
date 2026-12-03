@@ -1,7 +1,7 @@
 """PyQt5 shell. Capture/encoding runs on a separate single I/O owner thread."""
 import ctypes as C,os,math,time
 from ctypes import wintypes as W
-from PyQt5.QtCore import Qt,QObject,QThread,QTimer,pyqtSignal,pyqtSlot,QAbstractNativeEventFilter,QUrl
+from PyQt5.QtCore import Qt,QObject,QThread,QTimer,pyqtSignal,pyqtSlot,QAbstractNativeEventFilter,QUrl,QMetaObject
 from PyQt5.QtGui import QDesktopServices,QFontDatabase,QCursor
 from PyQt5.QtWidgets import QApplication,QDialog,QSystemTrayIcon,QWidget
 from .state import SessionController,TrayStatus,InputHudState,SubtitleState,overlays_wanted
@@ -35,16 +35,24 @@ class IoWorker(QObject):
             if name=='pick':self.windows.emit([w for w in self.controller.list_windows() if w['pid']!=os.getpid() and w['client_rect'][0]>=2 and w['client_rect'][1]>=2])
             elif name=='select':self.controller.select_target(int(value))
             elif name=='monitor':self.controller.select_monitor()
+            elif name=='record_audio':self.controller.set_record_audio(value)
             elif name=='record':self.controller.start()
             elif name=='save':self.controller.stop()
             elif name=='cancel':self.controller.cancel()
             elif name=='mark_good':self.controller.mark_feedback(1.,event_tag='good_play')
             elif name=='mark_mistake':self.controller.mark_feedback(-1.,event_tag='mistake')
             elif name=='quit':
-                if self.timer:self.timer.stop()
-                self.controller.stop();self.closed.emit();return
+                if self.shutdown():self.closed.emit();return
         except Exception as e:self.controller.status=TrayStatus.ERROR;self.controller.error=str(e)
         self.changed.emit(self.controller.snapshot())
+
+    @pyqtSlot()
+    def shutdown(self):
+        """Finish capture on its I/O owner before the GUI stops that thread."""
+        if self.timer:self.timer.stop()
+        try:self.controller.stop()
+        except Exception as error:self.controller.status=TrayStatus.ERROR;self.controller.error=str(error);return False
+        return True
 
 class HotkeyFilter(QAbstractNativeEventFilter):
     def __init__(self,registered,callback):super().__init__();self.registered=registered;self.callback=callback
@@ -56,7 +64,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
 
 class TrayApp(QObject):
     command=pyqtSignal(str,object)
-    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,record_audio=False,audio_source_factory=None):
+    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=True,observer_factory=None):
         super().__init__();self.application=QApplication.instance();self.application.setQuitOnLastWindowClosed(False)
         # The Windows offscreen plugin has no system font database. Register
         # installed fonts so exported verification images include real text.
@@ -66,8 +74,8 @@ class TrayApp(QObject):
                 font=Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'/name
                 if font.is_file():QFontDatabase.addApplicationFont(str(font))
         self.application.setWindowIcon(app_icon())
-        self.output_dir=output_dir;self.demo=demo;self.controller=None;self.thread=None;self.hotkeys=None;self.preview=None;self.side_button=None;self.capture=None;self.closing=False;self.hud_failed=False
-        self.feedback_bridge=feedback_bridge
+        self.output_dir=output_dir;self.demo=demo;self.controller=None;self.thread=None;self.hotkeys=None;self.preview=None;self.side_button=None;self.capture=None;self.closing=False;self.hud_failed=False;self.io_shutdown_complete=False
+        self.feedback_bridge=feedback_bridge;self.cli_record_audio=bool(record_audio)
         from .native import parse_feedback_hotkey
         parse_feedback_hotkey(good_hotkey);parse_feedback_hotkey(mistake_hotkey)
         self.inputs=InputHudState();self.subtitle=SubtitleState()
@@ -98,7 +106,7 @@ class TrayApp(QObject):
             from ..capture.monitor import MonitorBackend
             self.preview=ReadOnlyInputPreview(Win32Backend());self.side_button=SideButtonToggle(self.preview.api)
             self.monitor_preview=ReadOnlyInputPreview(MonitorBackend(),self.preview.api)
-            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge,record_audio=record_audio,audio_source_factory=audio_source_factory);self.worker=IoWorker(self.controller,max_long_side=max_long_side);self.thread=QThread(self)
+            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge,record_audio=self.cli_record_audio or self.prefs.mic!=MicMode.OFF,audio_source_factory=audio_source_factory,capture_input=capture_input,observer_factory=observer_factory);self.worker=IoWorker(self.controller,max_long_side=max_long_side);self.thread=QThread(self)
             self.worker.moveToThread(self.thread);self.thread.started.connect(self.worker.initialize)
             self.command.connect(self.worker.command,Qt.QueuedConnection);self.worker.changed.connect(self.apply_state);self.worker.windows.connect(lambda rows:self.menu.set_windows(rows,self.state.get('target')))
             self.worker.closed.connect(self.finish_quit);self.thread.start()
@@ -108,8 +116,9 @@ class TrayApp(QObject):
         self.menu.record_key_requested.connect(self.ask_record_key);self.menu.set_record_key(self.prefs.record_key,self.record_key_failed())
         self.apply_state(self.state);self.application.aboutToQuit.connect(self.cleanup)
     def set_mode(self,name,value):
-        """Preference only: media capture pipelines are not connected yet, so nothing starts recording here."""
+        """Mic applies on the next recording start through the owning I/O worker."""
         self.prefs.choose(name,value);self.save_prefs()
+        if name=='mic' and self.controller is not None:self.command.emit('record_audio',self.cli_record_audio or self.prefs.mic!=MicMode.OFF)
         self.menu.set_prefs(self.prefs);self.apply_state(self.state)
     def save_prefs(self):
         """A failed save keeps the in-memory choice and shows in the tooltip; the next good save clears it."""
@@ -163,7 +172,10 @@ class TrayApp(QObject):
         tip=f"{'데모 · 녹화 없음' if self.demo else status.value} · 세그먼트 {state.get('segment_count',0)} · 드롭 {state.get('drop_count',0)}"
         if state.get('error'):tip+=' · '+state['error']
         if state.get('notice'):tip+=' · '+state['notice']
+        if not self.demo:tip+=' · 입력 캡처 켜짐' if state.get('input_recording') else ' · 입력 캡처 꺼짐'
         if state.get('audio_recording'):tip+=' · 마이크 WAV 녹음 중'
+        if self.cli_record_audio and self.prefs.mic==MicMode.OFF:tip+=' · --record-audio 우선 적용'
+        if state.get('active') and bool(state.get('audio_recording'))!=bool(state.get('record_audio_next')):tip+=' · 마이크 변경은 다음 녹화부터'
         if self.hotkeys and [key for key in self.hotkeys.errors if key!=self.hotkeys.RECORD_ID]:tip+=' · 일부 단축키 등록 실패'
         if self.record_key_failed():tip+=f' · 녹화 키({record_key_name(self.prefs.record_key)}) 등록 실패: 다른 앱이 사용 중'
         if self.prefs_error:tip+=' · '+self.prefs_error
@@ -226,14 +238,16 @@ class TrayApp(QObject):
         event=TextEvent(f'd{n}','demo',f'u{n//4}',phase+1,'live_stt',status,text,0,now,now,supersedes_text_event_id=f'd{n-1}' if phase else None)
         self.feed_subtitle(event,now);self.apply_state(self.state)
     @pyqtSlot()
-    def finish_quit(self):self.thread.quit();self.application.quit()
+    def finish_quit(self):self.io_shutdown_complete=True;self.thread.quit();self.application.quit()
     def cleanup(self):
         self.preview_timer.stop();self.menu.hide();self.tray.hide()
         if self.feedback_bridge:self.feedback_bridge.close()
         for overlay in self.overlays:overlay.timer.stop();overlay.hide()
         self.border.hide()
         if self.hotkeys:self.hotkeys.close();self.application.removeNativeEventFilter(self.hotkey_filter);self.hotkey_window.close()
-        if self.thread:self.thread.quit();self.thread.wait(1000)
+        if self.thread:
+            if self.thread.isRunning() and not self.io_shutdown_complete:QMetaObject.invokeMethod(self.worker,'shutdown',Qt.BlockingQueuedConnection)
+            self.thread.quit();self.thread.wait(1000)
     def export_preview(self,path,subtitle_text='좋아, 다리 건너서 오른쪽 탑으로 바로 올라가 보자.'):
         """Demo-only composite over a painted game scene: tray menu open, W+D+LMB held, mouse moving up-right."""
         if self.demo:self.demo_timer.stop()
