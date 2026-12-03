@@ -21,18 +21,21 @@ class ObservationAssembler:
         frames=tuple(frames)
         if any(r.episode_id!=episode_id for r in frames): raise ValueError('cross-episode frame candidates')
         ordered=sorted(frames,key=lambda r:(r.available_ns,r.frame_seq))
-        images=[]; ids=[]; pad=[]; age=[]; available=[]; versions=[]; previous=None
+        images=[]; ids=[]; pad=[]; age=[]; available=[]; versions=[]; previous=None;image_shape=None
         for delta in self.offsets_ns:
             target=decision_ns+delta
             eligible=[r for r in ordered if r.available_ns<=target and r.available_ns<=decision_ns]
             if not eligible:
-                images.append(np.zeros((3,256,256),np.uint8)); ids.append(None); pad.append(True); age.append(-1);available.append(-1);versions.append(None)
+                images.append(None); ids.append(None); pad.append(True); age.append(-1);available.append(-1);versions.append(None)
             else:
                 r=eligible[-1]
                 image=get_image(r.frame_id)
-                if image.dtype!=np.uint8 or image.shape!=(3,256,256): raise ValueError('uint8 CHW screen required')
+                if image.dtype!=np.uint8 or image.ndim!=3 or image.shape[0]!=3: raise ValueError('uint8 CHW screen required')
+                if image_shape is not None and image.shape!=image_shape:raise ValueError('mixed frame shapes require a new observation window')
+                image_shape=image.shape
                 images.append(image); ids.append(r.frame_id); pad.append(r.frame_id==previous)
                 age.append(target-r.capture_ns);available.append(r.available_ns);versions.append(r.target_version); previous=r.frame_id
+        images=[np.zeros(image_shape or (3,256,256),np.uint8) if image is None else image for image in images]
         return dict(episode_id=episode_id,decision_ns=decision_ns,images=np.stack(images),frame_ids=tuple(ids),
                     frame_pad_mask=np.array(pad,dtype=bool),frame_age_ns=np.array(age,dtype=np.int64),
                     goal_text=goal_text,state=state or ActionState(supported=(True,)+(False,)*62),

@@ -175,17 +175,17 @@ class HNetBCPolicy(nn.Module):
     Frozen text LM stays FP32/eval. Caller uses CUDA FP16 autocast. Synthetic UI
     exposes LMB only; profile conversion is an explicit old-H-nets boundary.
     """
-    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto"):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit_learned',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto"):
         super().__init__()
         self.lm=lm.requires_grad_(False).eval()
         if realtime_accel not in ("auto","off"):raise ValueError('realtime_accel must be auto or off')
         self.realtime_accel=realtime_accel
         d=lm.cfg.center.dim
-        if vision_backend not in ('hit','conv_precision','hit_precision'):raise ValueError('unknown vision backend')
+        if vision_backend not in ('hit','conv_precision','hit_precision','hit_learned'):raise ValueError('unknown vision backend')
         if mem_placement not in ('pre_center','post_center'):raise ValueError('invalid memory placement')
         self.mem_placement=mem_placement
         self.vision_backend=vision_backend
-        self.vision=HiTPrecisionBridge(d) if vision_backend=='hit_precision' else ConvVisionBridge(d) if vision_backend=='conv_precision' else VisionHiTEncoder(vision_cfg or VisionHiTConfig(patch_size=32,d_lv1=64,d_lv2=96,d_lv3=d,
+        self.vision=LearnedHiTPrecisionBridge(d) if vision_backend=='hit_learned' else HiTPrecisionBridge(d) if vision_backend=='hit_precision' else ConvVisionBridge(d) if vision_backend=='conv_precision' else VisionHiTEncoder(vision_cfg or VisionHiTConfig(patch_size=32,d_lv1=64,d_lv2=96,d_lv3=d,
             heads_lv1=4,heads_lv2=4,heads_lv3=16,num_slots=2,window_size=2,ffn_mult=2.))
         self.vision_adapter=CentralPrefixAdapter(d)
         self.action=ActionHNet(ActionHNetConfig(d_center=d,hidden_dim=64,horizon=horizon))
@@ -251,7 +251,7 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto"):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit_learned',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto"):
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
@@ -288,7 +288,7 @@ class HNetBCPolicy(nn.Module):
         timing={k:0. for k in ('vision','center','memory','action')}
         mark=self._clock()
         if sample['goal_text']!=self._goal_text:
-            if self.vision_backend in ('conv_precision','hit_precision'):
+            if self.vision_backend in ('conv_precision','hit_precision','hit_learned'):
                 # Goal representation already comes from frozen native byte
                 # embeddings. Dispatch its bounded token through the center;
                 # avoid re-running the outer byte hierarchy for every reset.
@@ -310,9 +310,9 @@ class HNetBCPolicy(nn.Module):
                 fid=sample['frame_ids'][i]
                 if fid not in self._seen:unique.append(i);self._seen[fid]=None
             while len(self._seen)>self.session.max_center_tokens:self._seen.popitem(last=False)
-            if self.vision_backend in ('conv_precision','hit_precision'):
+            if self.vision_backend in ('conv_precision','hit_precision','hit_learned'):
                 context=self.session.last_hidden[:,0] if self.session.last_hidden is not None else goal_token[:,0]*0
-                if self.vision_backend=='hit_precision':
+                if self.vision_backend in ('hit_precision','hit_learned'):
                     previous=[max((j for j in eligible if j<i),default=i) for i in unique]
                     packet=self.vision(images[unique],goal,state.cursor_uv,context,state.cursor_visible,previous_images=images[previous])
                 else:packet=self.vision(images[unique],goal,state.cursor_uv,context,state.cursor_visible)
@@ -730,6 +730,10 @@ class ConvVisionBridge(nn.Module):
         return self.encoder[3:](self.film(self.encoder[:3](images),query))
 
     def forward(self,images,goal,cursor,context,cursor_visible=True):
+        return self.forward_details(images,goal,cursor,context,cursor_visible)[0]
+
+    def forward_details(self,images,goal,cursor,context,cursor_visible=True):
+        """Same inference packet plus logits/geometry for explicit training."""
         n=images.shape[0]
         q=self.query(F.layer_norm(goal.float(),(64,)))+.1*self.context_query(F.layer_norm(context.float(),(context.shape[-1],)))
         q=q.expand(n,-1)
@@ -739,7 +743,7 @@ class ConvVisionBridge(nn.Module):
         weights=scores.softmax(-1)
         stride=getattr(self,'spatial_stride',8);offset=getattr(self,'spatial_offset',0)
         yy,xx=torch.meshgrid((torch.arange(h,device=x.device)*stride+offset)/(images.shape[-2]-1),(torch.arange(w,device=x.device)*stride+offset)/(images.shape[-1]-1),indexing='ij')
-        coords=torch.stack([xx,yy],-1).float().reshape(1,h*w,2).expand(n,-1,-1)
+        coords=torch.stack([xx,yy],-1).float().clamp(0,1).reshape(1,h*w,2).expand(n,-1,-1)
         offsets=self.offset(x).float().tanh().flatten(2).transpose(1,2)
         spacing=torch.tensor([stride/(images.shape[-1]-1),stride/(images.shape[-2]-1)],device=x.device)
         peak=PeakSpatialReadout.peak_coordinates(scores,coords,offsets,spacing)
@@ -752,7 +756,7 @@ class ConvVisionBridge(nn.Module):
         tokens=self.project(torch.cat([features,geometry.to(features.dtype)],-1))+self.role[None]
         uniform=torch.full_like(weights,1/weights.shape[-1]);onehot=F.one_hot(index,h*w).to(weights.dtype)
         attention=torch.stack([uniform,weights,onehot,uniform],1)
-        return VisionPacket(tokens,torch.ones(n,4,device=x.device,dtype=torch.bool),location,attention)
+        return VisionPacket(tokens,torch.ones(n,4,device=x.device,dtype=torch.bool),location,attention),scores,coords,offsets,spacing
 
 
 class HiTPrecisionBridge(ConvVisionBridge):
@@ -786,5 +790,183 @@ class HiTPrecisionBridge(ConvVisionBridge):
         return torch.cat([first,second],-1).transpose(1,2).reshape(n,160,h,w)
 
     def forward(self,images,goal,cursor,context,cursor_visible=True,*,previous_images=None):
+        return self.forward_details(images,goal,cursor,context,cursor_visible,previous_images=previous_images)[0]
+
+    def forward_details(self,images,goal,cursor,context,cursor_visible=True,*,previous_images=None):
         previous=images if previous_images is None else previous_images
-        return super().forward(self.priors(images,previous),goal,cursor,context,cursor_visible)
+        return super().forward_details(self.priors(images,previous),goal,cursor,context,cursor_visible)
+
+
+class LearnedReduction(nn.Module):
+    """Two learned depthwise+pointwise stride-two stages; no fixed pooling.
+
+    Average/identity initialization permits migration of our trained eye. Both
+    spatial filters and channel mixing remain trainable. FP32 reductions avoid
+    two intermediate fp16 rounding steps when migrating the old 4x4 average.
+    """
+    def __init__(self,channels=64):
+        super().__init__()
+        self.stages=nn.ModuleList()
+        for _ in range(2):
+            depth=nn.Conv2d(channels,channels,2,stride=2,groups=channels,bias=False)
+            mix=nn.Conv2d(channels,channels,1,bias=False)
+            nn.init.constant_(depth.weight,.25)
+            nn.init.eye_(mix.weight[:,:,0,0])
+            self.stages.append(nn.Sequential(depth,mix))
+
+    def forward(self,x,*,return_intermediate=False):
+        dtype=x.dtype;middle=None
+        with torch.autocast(x.device.type,enabled=False):
+            x=x.float()
+            for i,stage in enumerate(self.stages):
+                x=stage(x)
+                if return_intermediate and i==0:middle=x.to(dtype)
+        return (x.to(dtype),middle) if return_intermediate else x.to(dtype)
+
+
+def padded_window(stage,x,grid_hw):
+    """Use native HiT weights/valid mask; cropped padding never reaches readout."""
+    b,n,d=x.shape;h,w=grid_hw;ws=stage.window_size
+    ph=(-h)%ws;pw=(-w)%ws
+    if not (ph or pw):return stage(x,grid_hw)
+    grid=F.pad(x.reshape(b,h,w,d),(0,0,0,pw,0,ph))
+    hp,wp=h+ph,w+pw
+    valid=F.pad(torch.ones(b,h,w,device=x.device,dtype=torch.bool),(0,pw,0,ph))
+    windows=grid.reshape(b,hp//ws,ws,wp//ws,ws,d).permute(0,1,3,2,4,5).reshape(-1,ws*ws,d)
+    mask=valid.reshape(b,hp//ws,ws,wp//ws,ws).permute(0,1,3,2,4).reshape(-1,ws*ws)
+    out=stage.block(windows,mask)
+    out=out.reshape(b,hp//ws,wp//ws,ws,ws,d).permute(0,1,3,2,4,5).reshape(b,hp,wp,d)
+    return out[:,:h,:w].reshape(b,n,d)
+
+
+class HiTRGBDecoder(nn.Module):
+    """Training-only symmetric U-Net; skips are learned stride4/8 features.
+
+    No raw RGB shortcut or inference forward hook. The existing deep decoder
+    layers keep their keys; new skip fusers initialize as deep+.1*learned skip.
+    """
+    def __init__(self):
+        super().__init__()
+        layers=[];channels=160
+        for width in (48,24,12,8):
+            layers.extend([nn.Conv2d(channels,width*4,3,padding=1),nn.PixelShuffle(2),nn.LeakyReLU(.1)])
+            channels=width
+        self.layers=nn.Sequential(*layers,nn.Conv2d(channels,3,3,padding=1))
+
+        self.skip8=nn.Conv2d(64,48,1);self.skip4=nn.Conv2d(64,24,1)
+        self.fuse8=nn.Conv2d(96,48,3,padding=1);self.fuse4=nn.Conv2d(48,24,3,padding=1)
+        for fuse,width in ((self.fuse8,48),(self.fuse4,24)):
+            nn.init.zeros_(fuse.weight);nn.init.zeros_(fuse.bias)
+            with torch.no_grad():
+                for i in range(width):fuse.weight[i,i,1,1]=1;fuse.weight[i,width+i,1,1]=.1
+
+    def forward(self,x,skips):
+        stem,middle=skips
+        x=self.layers[:3](x)
+        x=F.leaky_relu(self.fuse8(torch.cat([x,self.skip8(middle)],1)),.1)
+        x=self.layers[3:6](x)
+        x=F.leaky_relu(self.fuse4(torch.cat([x,self.skip4(stem)],1)),.1)
+        return self.layers[6:](x).sigmoid()
+
+
+class LearnedHiTPrecisionBridge(HiTPrecisionBridge):
+    """Own HiT, learned stride8 multiscale readout; training U-Net skips.
+
+    Our existing own-HiT checkpoint can initialize all shared keys. New reducer
+    and RGB decoder are initialized locally. Regular forward/predict never
+    calls the decoder. reconstruction_loss is an explicit auxiliary task.
+    Window padding is masked inside attention and cropped before readout.
+    """
+    def __init__(self,dim):
+        super().__init__(dim)
+        self.reduction=LearnedReduction()
+        self.reconstruction_decoder=HiTRGBDecoder()
+        self.readout_fusion=nn.Conv2d(224,160,1,bias=False)
+        with torch.no_grad():
+            self.readout_fusion.weight.zero_()
+            self.readout_fusion.weight[:,:160,0,0].copy_(torch.eye(160))
+            self.readout_fusion.weight[:,160:].normal_(0,.01)
+        self.spatial_stride=8;self.spatial_offset=2
+
+    def encode_images(self,images,query):
+        deep,(_,middle)=self.encode_with_skips(images,query,collect_skips=True)
+        coarse=F.interpolate(deep,size=middle.shape[-2:],mode='bilinear',align_corners=False)
+        fine=self.readout_fusion(torch.cat([coarse,middle],1))
+        return fine[...,:((images.shape[-2]+7)//8),:((images.shape[-1]+7)//8)]
+
+    def encode_with_skips(self,images,query,*,collect_skips=False):
+        height,width=images.shape[-2:]
+        if min(height,width)<16:raise ValueError('HiT frames must be at least16x16')
+        # Replicate only the incomplete border cell, never stretch the frame.
+        images=F.pad(images,(0,(-width)%16,0,(-height)%16),mode='replicate')
+        tokens,(_,h,w)=self.encoder.patch_embed(images);n=tokens.size(0)
+        stem=tokens.transpose(1,2).reshape(n,64,h,w)
+        if collect_skips:features,middle=self.reduction(stem,return_intermediate=True)
+        else:features=self.reduction(stem);middle=None
+        h,w=features.shape[-2:]
+        tokens=self.film(features,query).flatten(2).transpose(1,2)
+        if self.use_checkpoint and tokens.is_cuda and torch.is_grad_enabled() and tokens.requires_grad:
+            first=checkpoint(lambda x:padded_window(self.encoder.lv1_stage,x,(h,w)),tokens,use_reentrant=False)
+            second=checkpoint(lambda x:padded_window(self.encoder.lv2_stage,x,(h,w)),self.encoder.down(first),use_reentrant=False)
+        else:
+            first=padded_window(self.encoder.lv1_stage,tokens,(h,w))
+            second=padded_window(self.encoder.lv2_stage,self.encoder.down(first),(h,w))
+        deep=torch.cat([first,second],-1).transpose(1,2).reshape(n,160,h,w)
+        return deep,(stem,middle) if collect_skips else None
+
+    def reconstruction_loss(self,images,query=None,*,weight=.1):
+        """Add result['loss'] to the task objective during training only.
+
+        RGB input is NCHW in[0,1]. Reconstruction uses learned stride4/8/16
+        feature maps, never raw RGB skips. Explicit calls may evaluate held-out reconstruction;
+        ordinary eval/predict does not execute this task or its decoder.
+        """
+        if query is None:query=images.new_zeros(images.size(0),15)
+        features,skips=self.encode_with_skips(self.priors(images,images),query,collect_skips=True)
+        rgb=self.reconstruction_decoder(features,skips)[...,:images.shape[-2],:images.shape[-1]]
+        target=images.float();rgbf=rgb.float()
+        l1=F.l1_loss(rgbf,target);mse=F.mse_loss(rgbf,target)
+        weights,detail=self.detail_regions(target)
+        error=(rgbf-target).abs().mean(1,keepdim=True)
+        weighted_l1=(error*weights).sum()/weights.sum()
+        weighted_mse=((rgbf-target).square().mean(1,keepdim=True)*weights).sum()/weights.sum()
+        edge=F.l1_loss(rgbf[...,1:,:]-rgbf[...,:-1,:],target[...,1:,:]-target[...,:-1,:])
+        edge=edge+F.l1_loss(rgbf[...,:,1:]-rgbf[...,:,:-1],target[...,:,1:]-target[...,:,:-1])
+        detail_l1=(error*detail).sum()/detail.sum().clamp_min(1)
+        return dict(loss=weight*(weighted_l1+.5*weighted_mse+.5*edge),l1=l1,mse=mse,
+                    weighted_l1=weighted_l1,detail_l1=detail_l1,edge=edge,rgb=rgb,features=features)
+
+    @staticmethod
+    def detail_regions(target):
+        """Training/evaluation RGB contrast weights, no task/color/box knowledge.
+
+        Local contrast is normalized per image, bounded, then mean-normalized.
+        Flat images retain unit weights; detail masks use the same fixed rule
+        for the reconstruction and per-frame mean-color evaluation baseline.
+        """
+        contrast=(target-F.avg_pool2d(F.pad(target,(1,1,1,1),mode='replicate'),3,stride=1)).abs().mean(1,keepdim=True)
+        local=F.max_pool2d(contrast,5,stride=1,padding=2)
+        scale=local.mean((-2,-1),keepdim=True)
+        weights=1+8*(local/(scale+1e-4)).clamp_max(8)
+        weights=weights/weights.mean((-2,-1),keepdim=True)
+        detail=(local>1.5*scale)&(local>1e-4)
+        return weights,detail.to(target.dtype)
+
+    def localization_loss(self,details,target_uv,input_hw):
+        """Explicit label-only training task; logits keep gradients when sharp.
+
+        Target UV enters only the objective. Reuse exact inference geometry and
+        stable log_softmax rather than log(clamp(probability)), which can stop
+        useful gradients on initially missed cells.
+        """
+        packet,scores,coords,offsets,spacing=details
+        target=torch.as_tensor(target_uv,device=packet.tokens.device,dtype=torch.float32).reshape(-1,2)
+        distance=((coords-target[:,None])/spacing).square().sum(-1)
+        desired=(-distance/(2*.55**2)).softmax(-1)
+        heat=-(desired*scores.float().log_softmax(-1)).sum(-1).mean()
+        entropy=-(desired*desired.clamp_min(1e-10).log()).sum(-1).mean()
+        kl=heat-entropy
+        nearest=distance.argmin(-1);batch=torch.arange(target.size(0),device=target.device)
+        want=((target-coords[batch,nearest])/spacing).clamp(-1,1)
+        offset=F.smooth_l1_loss(offsets[batch,nearest],want)
+        return dict(loss=heat+2*offset,heat=heat,offset=offset,entropy=entropy,kl=kl,sanity_loss=kl+2*offset)

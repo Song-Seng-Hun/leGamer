@@ -37,7 +37,7 @@ def setup_policy(mem=0,budget=32):
     from legamer.adapters.hnets import HNetBCPolicy,HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec,VisionHiTConfig
     cfg=HierarchicalHNetConfig(stages=(StageSpec(dim=32,enc_layers=1,dec_layers=1,target_ratio=.5,head_dim=16,gdn_chunk_size=8,gate_rank=16,skip_dropout=0.),),center=CenterSpec(dim=64,pattern='GA',head_dim=16,kv_ratio=2,n_sinks=2,gdn_chunk_size=8,gate_rank=16,lattice_dim=16),n_depth_regs=2,attnres_dyn_rank=8)
     vc=VisionHiTConfig(patch_size=32,d_lv1=32,d_lv2=48,d_lv3=64,heads_lv1=4,heads_lv2=4,heads_lv3=4,num_slots=2,window_size=2,ffn_mult=2.)
-    p=HNetBCPolicy(HierarchicalHNetLM(cfg),vision_cfg=vc,num_mem_tokens=mem,max_center_tokens=budget)
+    p=HNetBCPolicy(HierarchicalHNetLM(cfg),vision_cfg=vc,vision_backend='hit',num_mem_tokens=mem,max_center_tokens=budget)
     from legamer.core.codec import ActionState
     sample=dict(images=np.zeros((4,3,256,256),np.uint8),frame_ids=(None,None,None,'f0'),goal_text='Click red.',state=ActionState(supported=(True,)+(False,)*62),episode_id='ep',decision_ns=0,target_version='window',control_source='demo',input_epoch=1)
     return p,sample
