@@ -125,3 +125,13 @@ screen only with no supervised input labels. SessionController's library default
 stays False for existing embedders. Monitor mode is selected automatically from
 the target kind, not a separate user toggle. Mic non-off / --record-audio opts
 into WAV sidecars from the next start; no live STT. See [TRAY_RECORDER.md](TRAY_RECORDER.md).
+
+
+## Step10C chunk execution
+
+Use predict_chunk + rollout_chunked for cached multi-step execution; prefix4
+sets a virtual5Hz brain/20Hz hand schedule. The existing predict/rollout APIs
+remain single-step compatibility/debug routes. Goal interrupts are on by default;
+scene MAE is off until calibrated for the environment, and stop_predicate is a
+future variable-length boundary hook. No OS scheduler or GPU deadline claim.
+See [CHUNK_EXECUTION.md](CHUNK_EXECUTION.md) for counters, interrupts and safety.

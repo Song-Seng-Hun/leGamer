@@ -371,13 +371,21 @@ class HNetBCPolicy(nn.Module):
         return result
 
     @torch.no_grad()
-    def predict(self,sample):
+    def predict_chunk(self,sample,*,commit_prefix=None):
+        k=self.action.cfg.horizon if commit_prefix is None else commit_prefix
+        if type(k) is not int or not 1<=k<=self.action.cfg.horizon:raise ValueError('commit_prefix must be within the action horizon')
         hidden,state=self.features(sample)
         mark=self._clock()
-        step=self.action.generate_action_chunk(hidden,[state],commit_prefix=1,
-            first_step_only=self.session.accel_active)['chunks'][0].steps[0]
+        chunk=self.action.generate_action_chunk(hidden,[state],commit_prefix=k,
+            first_step_only=k==1 and self.session.accel_active)['chunks'][0]
+        # Native decoding can return the full horizon even for a shorter prefix.
+        chunk=replace(chunk,steps=chunk.steps[:k],profile=sample['state'].profile)
         elapsed=(self._clock()-mark)*1000;self.last_timings['action']=elapsed;self.last_timings['total']+=elapsed
-        return step
+        return chunk
+
+    @torch.no_grad()
+    def predict(self,sample):
+        return self.predict_chunk(sample,commit_prefix=1).steps[0]
 
     def learned_state_dict(self):
         return {k:v.detach().cpu() for k,v in self.state_dict().items() if not k.startswith('lm.')}
