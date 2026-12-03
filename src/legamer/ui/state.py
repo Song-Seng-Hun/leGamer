@@ -87,9 +87,10 @@ class SubtitleState:
 class SessionController:
     """Sync methods belong to one I/O worker. GUI may set the Emergency Event."""
     """Default target is the leftmost monitor's full screen (`target_kind='monitor'`); select_target switches to one window."""
-    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False):
+    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep):
         self.output_dir=output_dir;self.backend=backend;self.monitor_backend=monitor_backend;self.clock_factory=clock_factory;self.session_factory=session_factory
-        self.executor=executor;self.auto_game_dir=auto_game_dir;self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
+        self.executor=executor;self.auto_game_dir=auto_game_dir;self.auto_game_delay_s=float(auto_game_delay_s);self.sleep_fn=sleep_fn
+        self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
         self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0;self.notice=''
 
     def _resolve_root(self,pid=None,*,monitor_rect=None):
@@ -118,6 +119,7 @@ class SessionController:
         from ..capture.backend import QPCClock
         if self.target_kind=='monitor':
             from ..capture.monitor import leftmost_monitor
+            if self.auto_game_dir and self.auto_game_delay_s>0:self.sleep_fn(self.auto_game_delay_s)
             monitor=leftmost_monitor(self.monitor_backend.monitors());clock=(self.clock_factory or QPCClock)()
             mrect=(monitor.left,monitor.top,monitor.right,monitor.bottom)
             self.session=(self.session_factory or MonitorCaptureSession)(self._resolve_root(None,monitor_rect=mrect),monitor.handle,backend=self.monitor_backend,clock=clock)

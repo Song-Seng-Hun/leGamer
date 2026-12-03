@@ -199,6 +199,32 @@ def test_tray_session_controller_auto_game_dir_routes_window_and_monitor(tmp_pat
     ctrl.stop()
     assert opened[-1] == (tmp_path / 'eldenring').resolve()
 
+    # Monitor mode waits auto_game_delay_s (e.g. 0.5s for Alt+Tab) before resolving game name.
+    slept = []
+    switched = {'name': 'OldWindow.exe'}
+    def fake_sleep(sec):
+        slept.append(sec)
+        switched['name'] = 'AltTabGame.exe'
+
+    class DelayedBackend(StubBackend):
+        def foreground_process_name(self, *, monitor_rect=None):
+            return switched['name']
+
+    ctrl_delayed = SessionController(
+        tmp_path,
+        backend=DelayedBackend(),
+        monitor_backend=StubMonitorBackend(),
+        clock_factory=FakeClock,
+        session_factory=StubSession,
+        auto_game_dir=True,
+        auto_game_delay_s=0.5,
+        sleep_fn=fake_sleep,
+    )
+    ctrl_delayed.start()
+    ctrl_delayed.stop()
+    assert slept == [0.5]
+    assert opened[-1] == (tmp_path / 'alttabgame').resolve()
+
     # Window mode uses selected window's process name.
     ctrl.select_target(99)
     ctrl.start()
