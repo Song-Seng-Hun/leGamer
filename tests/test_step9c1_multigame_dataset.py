@@ -106,7 +106,10 @@ def test_aspect_fit_even_and_process_folder_sanitization(tmp_path):
     assert sanitize_game_name('') == 'unknown_game'
     folder = resolve_game_folder(tmp_path, 'HollowKnight.exe')
     assert folder == (tmp_path / 'hollowknight').resolve()
-    assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules
+    import subprocess
+    src = str(Path(__file__).resolve().parents[1] / 'src')
+    code = f"import sys; sys.path.insert(0, {src!r}); import legamer.dataset.mixed; assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules"
+    assert subprocess.run([sys.executable, '-I', '-c', code], check=False).returncode == 0
 
 
 def test_wide_768x432_capture_encode_and_replay(tmp_path):

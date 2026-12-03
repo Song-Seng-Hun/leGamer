@@ -1,0 +1,58 @@
+"""Step 9C multi-game unified trainer CLI (hit_learned + U-Net recon + ActionHNet)."""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+os.environ.setdefault('LEGAMER_HNETS_SOURCE', r'E:\dev\H-nets')
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / 'src'))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--data-root', type=Path, required=True, help='Root folder containing per-game dataset directories')
+    ap.add_argument('--checkpoint', type=Path, required=True, help='Frozen H-nets LM checkpoint (.pt)')
+    ap.add_argument('--output', type=Path, required=True, help='Destination path for learned policy weights (.pt)')
+    ap.add_argument('--stage', choices=['base', 'instruct', 'thinking'], default='instruct')
+    ap.add_argument('--weighting', choices=['equal', 'sqrt', 'proportional'], default='equal')
+    ap.add_argument('--steps', type=int, default=200)
+    ap.add_argument('--lr', type=float, default=3e-4)
+    ap.add_argument('--recon-weight', type=float, default=0.1)
+    ap.add_argument('--keep-idle-ratio', type=float, default=0.05)
+    ap.add_argument('--drop-prob', type=float, default=0.25)
+    ap.add_argument('--device', default='cuda')
+    ap.add_argument('--seed', type=int, default=0)
+    args = ap.parse_args()
+
+    import torch
+    from legamer.adapters.hnets import HNetBCPolicy
+    from legamer.adapters.trainer import MixedGameTrainer
+
+    torch.manual_seed(args.seed)
+    policy = HNetBCPolicy.from_checkpoint(args.checkpoint, device=args.device)
+    trainer = MixedGameTrainer(
+        policy,
+        args.data_root,
+        stage=args.stage,
+        weighting=args.weighting,
+        keep_idle_ratio=args.keep_idle_ratio,
+        drop_prob=args.drop_prob,
+        recon_weight=args.recon_weight,
+        lr=args.lr,
+        seed=args.seed,
+    )
+    history = []
+    for step in range(1, args.steps + 1):
+        row = trainer.train_step()
+        row['step'] = step
+        history.append(row)
+        if step == 1 or step % 25 == 0 or step == args.steps:
+            print(json.dumps(row), flush=True)
+    saved = trainer.save_checkpoint(args.output)
+    print(json.dumps(dict(saved=str(saved), games=trainer.mixed.stats, steps=len(history))), flush=True)
+
+
+if __name__ == '__main__':
+    main()

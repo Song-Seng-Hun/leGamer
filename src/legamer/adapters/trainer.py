@@ -1,0 +1,176 @@
+"""Step 9C unified multi-game trainer for hit_learned + U-Net recon + ActionHNet.
+
+Reuses LeGamerWindowDataset and MixedGameDataset directly without duplicating
+video decoding or observation assembly. Keeps the central H-nets LM frozen in FP32/eval.
+"""
+from pathlib import Path
+import numpy as np
+from ..dataset.mixed import MixedGameDataset, discover_game_roots
+from ..dataset.window import LeGamerWindowDataset
+from ..runtime.instruction_slot import SOURCE_TAG
+
+CURRICULUM_STAGES = ('base', 'instruct', 'thinking')
+
+
+def apply_condition_dropout(goal_text, *, stage='instruct', drop_prob=0.25, source='sys2', rng=None):
+    """Apply Lumine-style curriculum and condition dropout for autonomous + override learning."""
+    if stage not in CURRICULUM_STAGES:
+        raise ValueError(f'stage must be one of {CURRICULUM_STAGES}')
+    if not (0.0 <= drop_prob <= 1.0):
+        raise ValueError('drop_prob must be in [0, 1]')
+    if stage == 'base':
+        return ''
+    text = (goal_text or '').strip()
+    if not text:
+        return ''
+    generator = rng if rng is not None else np.random.default_rng(0)
+    if drop_prob > 0.0 and float(generator.random()) < drop_prob:
+        return ''
+    if text.startswith(('[USER]', '[SYS2]', '[SELF]')):
+        return text
+    tag = SOURCE_TAG['self'] if stage == 'thinking' else SOURCE_TAG.get(source, SOURCE_TAG['sys2'])
+    return f'{tag} {text}'
+
+
+def compute_joint_step_loss(policy, sample, *, recon_weight=0.1):
+    """Compute ActionHNet loss + training-only HiT U-Net RGB reconstruction loss.
+
+    Never enables gradients on the frozen central LM. Reconstruction runs only when
+    policy.vision exposes `reconstruction_loss` and recon_weight > 0.
+    """
+    import torch
+    action_out = policy.loss(sample)
+    action_loss = action_out['loss']
+    recon_loss = action_loss.new_zeros(())
+    if recon_weight > 0.0 and hasattr(policy.vision, 'reconstruction_loss'):
+        images = sample['images']
+        # Latest valid frame (last slot in causal window), normalized to [0, 1] NCHW.
+        latest = torch.as_tensor(images[-1:], device=action_loss.device, dtype=torch.float32) / 255.0
+        recon_out = policy.vision.reconstruction_loss(latest, weight=float(recon_weight))
+        recon_loss = recon_out['loss']
+    total = action_loss + recon_loss
+    return dict(loss=total, action_loss=action_loss, recon_loss=recon_loss)
+
+
+class MixedGameTrainer:
+    """Multi-game balanced trainer connecting MixedGameDataset to HNetBCPolicy."""
+
+    def __init__(
+        self,
+        policy,
+        data_root,
+        *,
+        split='train',
+        stage='instruct',
+        weighting='equal',
+        keep_idle_ratio=0.05,
+        drop_prob=0.25,
+        recon_weight=0.1,
+        lr=3e-4,
+        weight_decay=1e-5,
+        grad_clip=5.0,
+        seed=0,
+        allowed_profiles=('ui_client_px',),
+        cache_bytes=128 * 1024 * 1024,
+        ffmpeg=None,
+    ):
+        if stage not in CURRICULUM_STAGES:
+            raise ValueError(f'stage must be one of {CURRICULUM_STAGES}')
+        self.policy = policy
+        self.policy.lm.requires_grad_(False).eval()
+        self.stage = stage
+        self.drop_prob = drop_prob
+        self.recon_weight = float(recon_weight)
+        self.grad_clip = float(grad_clip)
+        self.rng = np.random.default_rng(seed)
+
+        roots = discover_game_roots(data_root) if isinstance(data_root, (str, Path)) else dict(data_root)
+        self.mixed = MixedGameDataset(
+            roots,
+            keep_idle_ratio=keep_idle_ratio,
+            weighting=weighting,
+            seed=seed,
+            allowed_profiles=allowed_profiles,
+        )
+        self.datasets = {}
+        self.lookup = {}
+        for game in self.mixed.game_names:
+            ds = LeGamerWindowDataset(
+                self.mixed.games[game][0].root,
+                split=split,
+                horizon=policy.action.cfg.horizon,
+                cache_bytes=cache_bytes,
+                ffmpeg=ffmpeg,
+            )
+            self.datasets[game] = ds
+            self.lookup[game] = {pair: idx for idx, pair in enumerate(ds.index)}
+
+        trainable = [p for p in self.policy.parameters() if p.requires_grad]
+        if not trainable:
+            raise ValueError('policy has no trainable parameters')
+        import torch
+        self.optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay)
+        self.use_cuda = next(self.policy.parameters()).is_cuda
+        self.scaler = torch.amp.GradScaler('cuda', init_scale=32) if self.use_cuda else None
+
+    def _next_sample(self):
+        ref = self.mixed.sample(self.rng)
+        ds = self.datasets[ref.game]
+        idx = self.lookup[ref.game][(ref.episode_id, ref.tick_index)]
+        sample = dict(ds[idx])
+        sample['goal_text'] = apply_condition_dropout(
+            sample.get('goal_text', ''),
+            stage=self.stage,
+            drop_prob=self.drop_prob,
+            rng=self.rng,
+        )
+        return ref.game, sample
+
+    def train_step(self):
+        import torch
+        self.policy.train()
+        self.policy.lm.eval()
+        self.policy.reset_memory('episode_start')
+        self.optimizer.zero_grad(set_to_none=True)
+        game, sample = self._next_sample()
+        trainable = [p for p in self.policy.parameters() if p.requires_grad]
+
+        if self.use_cuda:
+            with torch.autocast('cuda', dtype=torch.float16):
+                out = compute_joint_step_loss(self.policy, sample, recon_weight=self.recon_weight)
+            self.scaler.scale(out['loss']).backward()
+            self.scaler.unscale_(self.optimizer)
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, self.grad_clip))
+            before = self.scaler.get_scale()
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            skipped = int(self.scaler.get_scale() < before)
+        else:
+            out = compute_joint_step_loss(self.policy, sample, recon_weight=self.recon_weight)
+            out['loss'].backward()
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, self.grad_clip))
+            self.optimizer.step()
+            skipped = 0
+
+        assert not self.policy.lm.training and not any(p.requires_grad for p in self.policy.lm.parameters())
+        self.policy.detach_memory()
+        return dict(
+            game=game,
+            loss=float(out['loss'].detach()),
+            action_loss=float(out['action_loss'].detach()),
+            recon_loss=float(out['recon_loss'].detach()),
+            grad_norm=grad_norm,
+            skipped=skipped,
+        )
+
+    def train_steps(self, num_steps):
+        if type(num_steps) is not int or num_steps < 1:
+            raise ValueError('num_steps must be a positive integer')
+        return [self.train_step() for _ in range(num_steps)]
+
+    def save_checkpoint(self, path):
+        import torch
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(self.policy.learned_state_dict(), dest)
+        return dest
