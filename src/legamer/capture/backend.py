@@ -147,6 +147,14 @@ class Win32Backend:
         finally:
             self.k.CloseHandle(handle)
 
+    def foreground_process_name(self):
+        """Read-only lookup of the current foreground window's executable basename."""
+        hwnd=self.u.GetForegroundWindow()
+        if not hwnd:return ''
+        pid=W.DWORD();self.u.GetWindowThreadProcessId(hwnd,C.byref(pid))
+        if not pid.value or pid.value==os.getpid():return ''
+        return self.process_name(int(pid.value))
+
     def list_windows(self):
         result=[]
         def visit(hwnd,unused):

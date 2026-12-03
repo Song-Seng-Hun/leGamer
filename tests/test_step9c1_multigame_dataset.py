@@ -161,3 +161,46 @@ def test_win32_backend_process_name_reads_current_python():
     from legamer.capture.backend import Win32Backend
     name = Win32Backend().process_name(os.getpid())
     assert name.lower().endswith('.exe') and 'python' in name.lower()
+
+
+def test_tray_session_controller_auto_game_dir_routes_window_and_monitor(tmp_path):
+    from legamer.ui.state import SessionController
+
+    class StubBackend:
+        def status(self, hwnd):
+            return WindowState(hwnd=hwnd, pid=777, width=1920, height=1080)
+        def process_name(self, pid):
+            return 'HollowKnight.exe' if pid == 777 else ''
+        def foreground_process_name(self):
+            return 'EldenRing.exe'
+
+    class StubMonitorBackend:
+        def monitors(self):
+            from legamer.capture.monitor import MonitorInfo
+            return [MonitorInfo(handle=1, left=0, top=0, right=1920, bottom=1080, primary=True)]
+
+    opened = []
+    class StubSession:
+        def __init__(self, root, hwnd, **kwargs):
+            opened.append(Path(root))
+            self.hwnd = hwnd; self.pid = 777; self.drop_count = 0; self.segment_index = 0; self.discontinuity = ''
+        def close(self): pass
+
+    ctrl = SessionController(
+        tmp_path,
+        backend=StubBackend(),
+        monitor_backend=StubMonitorBackend(),
+        clock_factory=FakeClock,
+        session_factory=StubSession,
+        auto_game_dir=True,
+    )
+    # Monitor mode uses foreground process name.
+    ctrl.start()
+    ctrl.stop()
+    assert opened[-1] == (tmp_path / 'eldenring').resolve()
+
+    # Window mode uses selected window's process name.
+    ctrl.select_target(99)
+    ctrl.start()
+    ctrl.stop()
+    assert opened[-1] == (tmp_path / 'hollowknight').resolve()

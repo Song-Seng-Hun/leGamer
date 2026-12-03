@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 from .backend import WindowState
 from .session import WindowSegment
+from ..dataset.mixed import aspect_fit_even
 
 SRCCOPY=0x00CC0020
 MONITORINFOF_PRIMARY=1
@@ -59,8 +60,11 @@ class _BitmapHeader(C.Structure):
 
 class MonitorBackend:
     """`status(handle)` reports a monitor as an always-admitted target owned by this process (pid = own pid)."""
-    def __init__(self):
+    def __init__(self,*,max_long_side=None):
         if os.name!='nt':raise OSError('monitor capture requires Windows')
+        if max_long_side is not None and (type(max_long_side) is not int or max_long_side<16):
+            raise ValueError('max_long_side must be None or an integer >= 16')
+        self.max_long_side=max_long_side
         self.u=C.WinDLL('user32',use_last_error=True);self.g=C.WinDLL('gdi32',use_last_error=True)
         self.enum_proc=C.WINFUNCTYPE(W.BOOL,W.HMONITOR,W.HDC,C.POINTER(W.RECT),W.LPARAM)
         class CursorInfo(C.Structure):
@@ -111,7 +115,8 @@ class MonitorBackend:
     def capture_client(self,state):
         current=self.status(state.hwnd)
         if current.rejection(state.pid) or current.geometry!=state.geometry:raise OSError('monitor changed before capture')
-        resized=self.grab(current).resize((256,256),Image.Resampling.BILINEAR)
+        target_size=(256,256) if self.max_long_side is None else aspect_fit_even(current.width,current.height,self.max_long_side)
+        resized=self.grab(current).resize(target_size,Image.Resampling.BILINEAR)
         return reject_black(np.asarray(resized,dtype=np.uint8).transpose(2,0,1).copy())
 
     def grab(self,current):

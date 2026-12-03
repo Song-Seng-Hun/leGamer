@@ -87,10 +87,20 @@ class SubtitleState:
 class SessionController:
     """Sync methods belong to one I/O worker. GUI may set the Emergency Event."""
     """Default target is the leftmost monitor's full screen (`target_kind='monitor'`); select_target switches to one window."""
-    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None):
+    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False):
         self.output_dir=output_dir;self.backend=backend;self.monitor_backend=monitor_backend;self.clock_factory=clock_factory;self.session_factory=session_factory
-        self.executor=executor;self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
+        self.executor=executor;self.auto_game_dir=auto_game_dir;self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
         self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0;self.notice=''
+
+    def _resolve_root(self,pid=None):
+        if not self.auto_game_dir:return self.output_dir
+        from ..dataset.mixed import resolve_game_folder
+        name=''
+        if pid is not None and self.backend is not None and hasattr(self.backend,'process_name'):
+            name=self.backend.process_name(pid) or ''
+        elif pid is None and self.backend is not None and hasattr(self.backend,'foreground_process_name'):
+            name=self.backend.foreground_process_name() or ''
+        return resolve_game_folder(self.output_dir,name or ('monitor_capture' if pid is None else 'unknown_game'))
     def select_target(self,hwnd):
         if self.session is not None:raise RuntimeError('stop recording before changing target')
         state=self.backend.status(hwnd)
@@ -108,13 +118,13 @@ class SessionController:
         if self.target_kind=='monitor':
             from ..capture.monitor import leftmost_monitor
             monitor=leftmost_monitor(self.monitor_backend.monitors());clock=(self.clock_factory or QPCClock)()
-            self.session=(self.session_factory or MonitorCaptureSession)(self.output_dir,monitor.handle,backend=self.monitor_backend,clock=clock)
+            self.session=(self.session_factory or MonitorCaptureSession)(self._resolve_root(None),monitor.handle,backend=self.monitor_backend,clock=clock)
             self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING;return
         if self.target is None:raise ValueError('select a target window')
         selected=self.backend.status(self.target)
         if not selected.valid or selected.pid!=self.target_pid:raise ValueError('selected window was replaced; select it again')
         factory=self.session_factory or UiCaptureSession;clock=(self.clock_factory or QPCClock)()
-        self.session=factory(self.output_dir,self.target,backend=self.backend,clock=clock)
+        self.session=factory(self._resolve_root(selected.pid),self.target,backend=self.backend,clock=clock)
         self.emergency.clear();self.error='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING
     def request_emergency(self):
         self.emergency.set()

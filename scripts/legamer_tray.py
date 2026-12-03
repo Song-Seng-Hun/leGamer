@@ -6,6 +6,8 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir',type=Path,default=Path('E:/datasets/legamer_ui'))
+    parser.add_argument('--max-long-side',type=int,default=768,help='aspect-preserving long side in pixels (0 for legacy 256x256)')
+    parser.add_argument('--no-auto-game-dir',action='store_true',help='store directly under --output-dir without per-process subfolders')
     parser.add_argument('--demo-hud',action='store_true');parser.add_argument('--export-preview',type=Path)
     parser.add_argument('--quit-after',type=float)
     parser.add_argument('--preview-empty-subtitle',action='store_true',help='export the preview with no live subtitle')
@@ -19,7 +21,8 @@ def main():
     from PyQt5.QtWidgets import QApplication
     from PyQt5.QtCore import QTimer
     from legamer.ui.app import TrayApp
-    application=QApplication(sys.argv[:1]);shell=TrayApp(args.output_dir,demo=args.demo_hud)
+    application=QApplication(sys.argv[:1]);shell=TrayApp(args.output_dir,demo=args.demo_hud,
+        max_long_side=None if args.max_long_side<=0 else args.max_long_side,auto_game_dir=not args.no_auto_game_dir)
     if args.export_preview:
         args.export_preview.parent.mkdir(parents=True,exist_ok=True)
         extra={'subtitle_text':''} if args.preview_empty_subtitle else {}

@@ -18,13 +18,13 @@ from ..core.schema import TextEvent
 
 class IoWorker(QObject):
     changed=pyqtSignal(object);windows=pyqtSignal(object);closed=pyqtSignal()
-    def __init__(self,controller):super().__init__();self.controller=controller;self.timer=None
+    def __init__(self,controller,*,max_long_side=768):super().__init__();self.controller=controller;self.max_long_side=max_long_side;self.timer=None
     @pyqtSlot()
     def initialize(self):
         from ..capture.backend import Win32Backend
         try:
             from ..capture.monitor import MonitorBackend
-            self.controller.backend=Win32Backend();self.controller.monitor_backend=MonitorBackend();self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(50)
+            self.controller.backend=Win32Backend(max_long_side=self.max_long_side);self.controller.monitor_backend=MonitorBackend(max_long_side=self.max_long_side);self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(50)
         except Exception as e:self.controller.status=TrayStatus.ERROR;self.controller.error=str(e)
         self.changed.emit(self.controller.snapshot())
     @pyqtSlot()
@@ -54,7 +54,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
 
 class TrayApp(QObject):
     command=pyqtSignal(str,object)
-    def __init__(self,output_dir,*,demo=False,prefs_path=None):
+    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True):
         super().__init__();self.application=QApplication.instance();self.application.setQuitOnLastWindowClosed(False)
         # The Windows offscreen plugin has no system font database. Register
         # installed fonts so exported verification images include real text.
@@ -93,7 +93,7 @@ class TrayApp(QObject):
             from ..capture.monitor import MonitorBackend
             self.preview=ReadOnlyInputPreview(Win32Backend());self.side_button=SideButtonToggle(self.preview.api)
             self.monitor_preview=ReadOnlyInputPreview(MonitorBackend(),self.preview.api)
-            self.controller=SessionController(output_dir);self.worker=IoWorker(self.controller);self.thread=QThread(self)
+            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir);self.worker=IoWorker(self.controller,max_long_side=max_long_side);self.thread=QThread(self)
             self.worker.moveToThread(self.thread);self.thread.started.connect(self.worker.initialize)
             self.command.connect(self.worker.command,Qt.QueuedConnection);self.worker.changed.connect(self.apply_state);self.worker.windows.connect(lambda rows:self.menu.set_windows(rows,self.state.get('target')))
             self.worker.closed.connect(self.finish_quit);self.thread.start()
