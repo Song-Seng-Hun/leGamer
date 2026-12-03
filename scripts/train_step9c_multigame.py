@@ -15,6 +15,7 @@ def main():
     ap.add_argument('--data-root', type=Path, required=True, help='Root folder containing per-game dataset directories')
     ap.add_argument('--checkpoint', type=Path, required=True, help='Frozen H-nets LM checkpoint (.pt)')
     ap.add_argument('--output', type=Path, required=True, help='Destination path for learned policy weights (.pt)')
+    ap.add_argument('--vision-checkpoint', type=Path, help='Portable legamer-vision-v1 own-HiT weights; dimension must match policy')
     ap.add_argument('--stage', choices=['base', 'instruct', 'thinking'], default='instruct')
     ap.add_argument('--weighting', choices=['equal', 'sqrt', 'proportional'], default='equal')
     ap.add_argument('--steps', type=int, default=200)
@@ -32,6 +33,9 @@ def main():
 
     torch.manual_seed(args.seed)
     policy = HNetBCPolicy.from_checkpoint(args.checkpoint, device=args.device)
+    if args.vision_checkpoint is not None:
+        from legamer.adapters.vpt import load_vision_checkpoint
+        load_vision_checkpoint(policy.vision, args.vision_checkpoint)
     trainer = MixedGameTrainer(
         policy,
         args.data_root,

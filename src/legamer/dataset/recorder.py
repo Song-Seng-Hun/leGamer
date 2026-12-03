@@ -156,7 +156,7 @@ class EpisodeRecorder:
         frame_h=int(self.frames[0].get('frame_height',256)); frame_w=int(self.frames[0].get('frame_width',256))
         frame_bytes=frame_h*frame_w*3
         video=self.stage/'videos'/'screen'/f'{self.episode_id}.mp4'; video.parent.mkdir(parents=True)
-        encode_video(self.rgb,video,ffmpeg=self.ffmpeg,width=frame_w,height=frame_h,video_profile=self.video['video_profile'],crf=self.video['crf'])
+        encode_video(self.rgb,video,ffmpeg=self.ffmpeg,width=frame_w,height=frame_h,fps=self.info['fps'],video_profile=self.video['video_profile'],crf=self.video['crf'])
         frame_path=self.stage/'frames'/'screen'/f'{self.episode_id}.parquet'
         signal_path=self.stage/'signals'/f'{self.episode_id}.parquet'
         outcome_path=self.stage/'annotations'/'outcomes'/f'{self.episode_id}.parquet'

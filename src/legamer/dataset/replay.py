@@ -39,7 +39,7 @@ class ReplayEnv:
         if len(rows)!=1 or rows[0]['episode_id']!=episode_id or not rows[0]['finalized']: raise ValueError('invalid commit marker')
         self.marker=rows[0]
         self.source_kind=self.marker.get('source_kind','synthetic')
-        if self.source_kind not in ('synthetic','window_capture'):raise ValueError('unsupported episode source')
+        if self.source_kind not in ('synthetic','window_capture','video_import'):raise ValueError('unsupported episode source')
         if 'video_json' not in self.marker: raise ValueError('unsupported pre-profile Step1 format')
         self.video=json.loads(self.marker['video_json'])
         if self.video!=video_settings(self.video['video_profile'],self.video['crf']):
@@ -47,7 +47,7 @@ class ReplayEnv:
         meta=json.loads(self.marker['meta_json'])
         meta['optional_streams']={k:StreamSettings(**v) for k,v in meta['optional_streams'].items()}
         self.meta=EpisodeMeta(**meta)
-        if (self.source_kind=='window_capture')!=(self.meta.task_type=='window_capture'):raise ValueError('episode source/task mismatch')
+        if self.meta.task_type not in {'synthetic':('click','toggle','drag'),'window_capture':('window_capture',),'video_import':('video_import',)}[self.source_kind]:raise ValueError('episode source/task mismatch')
         if self.meta.episode_id!=episode_id: raise ValueError('episode metadata FK')
         expected=[f'{folder}/{episode_id}.{ext}' for folder,ext in (
             ('videos/screen','mp4'),('frames/screen','parquet'),('signals','parquet'),
@@ -96,12 +96,12 @@ class ReplayEnv:
             if hashlib.sha256(image.transpose(1,2,0).tobytes()).hexdigest()!=r['decoded_image_sha256']:
                 raise ValueError('decoded frame checksum mismatch')
             yield UIObservation(image,r['goal_text'],f"{r['target_version']}:f{r['env_frame_seq']}",r['env_frame_seq'],r['target_version'],
-                                r.get('cursor_visible',True),r.get('cursor_valid',True),(r['cursor_u'] or 0.,r['cursor_v'] or 0.))
+                                r.get('cursor_visible',True),r.get('cursor_valid',True),(r['cursor_u'] or 0.,r['cursor_v'] or 0.),width=frame_w,height=frame_h,profile=self.meta.profile)
             count+=1
         if count!=len(self.frames): raise ValueError('missing video frames')
 
     def validate(self):
-        if self.source_kind=='window_capture':
+        if self.source_kind in ('window_capture','video_import'):
             count=sum(1 for _ in self.observations())
             return dict(frames_valid=True,frame_count=count,event_count=len(self.raw),synthetic_replay=False)
         env=SyntheticUIEnv(); env.reset(self.meta.seed,self.meta.split,self.meta.task_type)
