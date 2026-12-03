@@ -17,7 +17,7 @@ if _source:
     if not (root/'hnets'/'model.py').is_file(): raise ImportError('LEGAMER_HNETS_SOURCE is not an H-nets source root')
     sys.path.insert(0,str(root))
 try:
-    from hnets.model import HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec,_stream_center,StreamingState
+    from hnets.model import HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec,StreamingState
     from hnets.vision_hit import VisionHiTConfig,VisionHiTEncoder,CentralPrefixAdapter,VisionPacket
     from hnets.action_hnet import ActionHNet,ActionHNetConfig
     from hnets.action_codec import ActionState as HActionState
@@ -36,54 +36,44 @@ def detached(value):
 
 
 class BoundedSession(MultimodalSession):
-    """Rolling attention window; recurrent S/conv/Lattice state is never reset.
+    """Native rolling session plus leGamer's CUDA training checkpoint boundary.
 
-    Native center count is the retained cache length. total_count is the absolute
-    central event clock used by Lattice; attention RoPE keys are rebased together
-    when the oldest KV entries expire. This is an explicit sliding-window policy,
-    not parity with unbounded full attention after eviction.
+    Rolling KV eviction, absolute clocks and graph execution belong to H-nets.
+    set_acceleration is selected by the policy only for CUDA/eval/no-grad.
+    Checkpoint recomputation replays native append without replaying an event.
     """
-    def __init__(self,*args,checkpoint_center=True,center_cuda_graph=False,**kwargs):
+    def __init__(self,*args,checkpoint_center=True,**kwargs):
         self.checkpoint_center=checkpoint_center
-        self.center_cuda_graph=center_cuda_graph;self._graph_center=None
-        super().__init__(*args,**kwargs)
+        self._native_runner=None;self.accel_active=False
+        super().__init__(*args,rolling_window=True,**kwargs)
+
+    def clear_cuda_graphs(self):
+        if self._native_runner is not None:self._native_runner.clear()
+
+    def set_acceleration(self,active):
+        if active==self.accel_active:return
+        self.clear_cuda_graphs()
+        if active and self._native_runner is None:
+            self._native_runner=self.center.create_cuda_graph_runner(max_center_tokens=self.max_center_tokens)
+        self.accel_active=active
+        self.graph_runner=self._native_runner if active else None
 
     def _append(self,tokens,kind,metadata=None):
-        if not self._active:raise SessionConflict('central dispatch outside owned event')
-        if tokens.ndim!=3 or tokens.size(0)!=1 or tokens.size(-1)!=self.lm.cfg.center.dim:raise ValueError('expected [1,N,D]')
-        n=tokens.size(1)
-        if n>self.max_center_tokens:raise SessionConflict('single event exceeds center budget')
-        old=dict(self.center_state or {});count=old.get('count',0);total=old.get('total_count',count)
-        drop=max(0,count+n-self.max_center_tokens)
-        if drop:
-            blocks=[]
-            for block in old.get('blocks',()):
-                block=dict(block);mix=dict(block['mix'])
-                if 'k' in mix:
-                    key=mix['k'][:,:,drop:];half=key.shape[-1]//2
-                    angle=-drop*10000.**(-torch.arange(half,device=key.device,dtype=torch.float32)/half)
-                    left,right=key.float().chunk(2,-1)
-                    mix['k']=torch.cat([left*angle.cos()-right*angle.sin(),left*angle.sin()+right*angle.cos()],-1).to(key.dtype)
-                    mix['v']=mix['v'][:,:,drop:].clone();mix['rope_offset']=key.size(2)
-                    if not key.size(2):mix.pop('pending_v',None)
-                block['mix']=mix;blocks.append(block)
-            old['blocks']=tuple(blocks);old['count']=count-drop
-        if n==0:return tokens
-        pos=torch.arange(total,total+n,device=tokens.device,dtype=torch.long).unsqueeze(0)
-        if self.center_cuda_graph:
-            from .center_inference import GraphCenter
-            if self._graph_center is None:self._graph_center=GraphCenter(self.max_center_tokens)
-            y,core=self._graph_center(self.center,tokens,old,pos,self.central_cum_ratio)
-        elif self.checkpoint_center and tokens.is_cuda and torch.is_grad_enabled() and (tokens.requires_grad or self.center_state is not None):
-            y,core=checkpoint(_stream_center,self.center,tokens,old,pos,self.central_cum_ratio,use_reentrant=False)
-        else:y,core=_stream_center(self.center,tokens,old,pos,self.central_cum_ratio)
-        self.center_state={**old,**core,**(metadata or {}),'total_count':total+n}
-        self.last_hidden=y[:,-1:];self.last_kind=kind
-        return y
-    def _event(self,stamp,kind,work):
-        result=super()._event(stamp,kind,work)
-        self.tape=self.tape[-self.max_center_tokens:]
-        return result
+        if self.checkpoint_center and tokens.is_cuda and torch.is_grad_enabled() and (tokens.requires_grad or self.center_state is not None):
+            def replay(value,prior):
+                with self._lock:
+                    saved=(self.center_state,self.last_hidden,self.last_kind,self._active,self.graph_runner)
+                    self.center_state=prior;self._active=True;self.graph_runner=None
+                    try:
+                        out=super(BoundedSession,self)._append(value,kind,metadata)
+                        return out,self.center_state
+                    finally:
+                        self.center_state,self.last_hidden,self.last_kind,self._active,self.graph_runner=saved
+            out,core=checkpoint(replay,tokens,self.center_state,use_reentrant=False)
+            self.center_state=core;self.last_hidden=out[:,-1:];self.last_kind=kind
+            return out
+        return super()._append(tokens,kind,metadata)
+
     def detach(self):
         self.center_state=detached(self.center_state);self.text_cache=detached(self.text_cache);self.last_hidden=detached(self.last_hidden)
 
@@ -177,13 +167,19 @@ class NormalizedCondition(nn.Linear):
 class HNetBCPolicy(nn.Module):
     """B=1 causal window policy with explicitly bounded episode-local state.
 
+    realtime_accel="auto" includes native graphs/prefix decode on CUDA eval
+    under no_grad; CPU, training and gradient calls use plain native execution.
+    Use "off" only for baseline comparisons or capture diagnostics. Active
+    capture errors propagate. Mode/device/reset boundaries invalidate caches.
+
     Frozen text LM stays FP32/eval. Caller uses CUDA FP16 autocast. Synthetic UI
     exposes LMB only; profile conversion is an explicit old-H-nets boundary.
     """
-    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center',mem_write_mode='broadcast',center_cuda_graph=False,first_action_only=False):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto"):
         super().__init__()
         self.lm=lm.requires_grad_(False).eval()
-        self.first_action_only=first_action_only
+        if realtime_accel not in ("auto","off"):raise ValueError('realtime_accel must be auto or off')
+        self.realtime_accel=realtime_accel
         d=lm.cfg.center.dim
         if vision_backend not in ('hit','conv_precision','hit_precision'):raise ValueError('unknown vision backend')
         if mem_placement not in ('pre_center','post_center'):raise ValueError('invalid memory placement')
@@ -196,7 +192,7 @@ class HNetBCPolicy(nn.Module):
         self.action.decoder.condition=NormalizedCondition(2*d,self.action.cfg.hidden_dim)
         self.fusion=PlatonSlotFusion(d)
         self.session=BoundedSession(self.lm,vision_adapter=self.vision_adapter,action_model=self.action,
-                                      platon_fusion=self.fusion,max_center_tokens=max_center_tokens,center_cuda_graph=center_cuda_graph)
+                                      platon_fusion=self.fusion,max_center_tokens=max_center_tokens)
 
         if vision_backend=='hit':
             self.goal_embedding=nn.Embedding(258,64);self.goal_projection=nn.Linear(64,d)
@@ -213,7 +209,7 @@ class HNetBCPolicy(nn.Module):
     def _apply(self,fn):
         result=super()._apply(fn)
         if hasattr(self,'session'):
-            self.session._graph_center=None
+            self.session.set_acceleration(False)
             self.reset_memory('discontinuity')
         return result
 
@@ -255,18 +251,21 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center',mem_write_mode='broadcast',center_cuda_graph=False,first_action_only=False):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto"):
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,mem_placement=mem_placement,mem_write_mode=mem_write_mode,center_cuda_graph=center_cuda_graph,first_action_only=first_action_only).to(device)  # No half conversion: lattice weights must stay FP32.
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel).to(device)  # No half conversion: lattice weights must stay FP32.
         model.reset_memory();model.source_step=checkpoint['step']
         return model
 
     def train(self,mode=True):
+        changed=self.training!=mode
         super().train(mode); self.lm.eval()
+        if changed and hasattr(self,'session'):
+            self.session.set_acceleration(False);self.reset_memory('execution_mode')
         return self
 
     def _state(self,state):
@@ -275,7 +274,11 @@ class HNetBCPolicy(nn.Module):
         return HActionState(**values)
 
     def features(self,sample):
-        started=self._clock();at_ms=self._lifecycle(sample);device=next(self.parameters()).device
+        started=self._clock();device=next(self.parameters()).device
+        active=self.realtime_accel=="auto" and device.type=="cuda" and not self.training and not torch.is_grad_enabled()
+        if active!=self.session.accel_active:
+            self.reset_memory('execution_mode');self.session.set_acceleration(active)
+        at_ms=self._lifecycle(sample)
         state=self._state(sample['state']);ids=torch.tensor([list(sample['goal_text'].encode('utf-8')) or [256]],device=device,dtype=torch.long)
         if self.vision_backend=='hit':goal=self.goal_embedding(ids).mean(1)
         else:
@@ -369,10 +372,8 @@ class HNetBCPolicy(nn.Module):
     def predict(self,sample):
         hidden,state=self.features(sample)
         mark=self._clock()
-        if self.first_action_only:
-            from .center_inference import first_action
-            step=first_action(self.action,hidden,state)
-        else:step=self.action.generate_action_chunk(hidden,[state],commit_prefix=1)['chunks'][0].steps[0]
+        step=self.action.generate_action_chunk(hidden,[state],commit_prefix=1,
+            first_step_only=self.session.accel_active)['chunks'][0].steps[0]
         elapsed=(self._clock()-mark)*1000;self.last_timings['action']=elapsed;self.last_timings['total']+=elapsed
         return step
 

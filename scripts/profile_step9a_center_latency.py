@@ -5,15 +5,15 @@ os.environ.setdefault('LEGAMER_HNETS_SOURCE',r'E:\dev\H-nets')
 repo=Path(r'E:\dev\leGamer');sys.path[:0]=[str(repo/'src'),str(repo/'scripts')]
 import torch,numpy as np
 from legamer.adapters.hnets import HNetBCPolicy
-import legamer.adapters.hnets as adapter
+import hnets.multimodal_session as native_session
 import hnets.model as native
 import eval_saturation_gate as gate
 ROOT=Path(r'E:\dev\ml_proj\runs\legamer_step9a_center_latency')
 CP=Path(r'E:\dev\ml_proj\checkpoints\3L_150M_local_cont\step_05000.pt')
 WEIGHTS=Path(r'E:\dev\ml_proj\runs\legamer_step8e_joint_stability\B_hit.pt')
 def write(name,x):ROOT.mkdir(exist_ok=True,parents=True);(ROOT/name).write_text(json.dumps(x,indent=2),encoding='utf8')
-def build():
- torch.manual_seed(1201);p=HNetBCPolicy.from_checkpoint(CP,num_mem_tokens=0,vision_backend='hit_precision').eval().requires_grad_(False)
+def build(realtime_accel="off"):
+ torch.manual_seed(1201);p=HNetBCPolicy.from_checkpoint(CP,num_mem_tokens=0,vision_backend='hit_precision',realtime_accel=realtime_accel).eval().requires_grad_(False)
  r=p.load_state_dict(torch.load(WEIGHTS,map_location='cuda',weights_only=True),strict=False)
  assert not r.unexpected_keys and all(k.startswith('lm.') for k in r.missing_keys);return p
 def samples(n=64):
@@ -38,7 +38,7 @@ def run_profile(p):
   restore.append((obj,name,orig));setattr(obj,name,timed)
  for name in ('_stream_gdn','_stream_attention','_stream_lattice','_stream_conv','_stream_block'):
   wrap(native,name,name)
- wrap(adapter,'_stream_center','_stream_center')
+ wrap(native_session,'_stream_center','_stream_center')
  for name in ('consume_aligned_slot','consume_action','action_readout'):wrap(p.session,name,name)
  hooks=[];start={}
  for name,m in p.session.center.named_modules():
