@@ -70,8 +70,8 @@ def run_rest_round(policy,*,round_dir,rollout_fn,grade_fn,train_steps=8,trainer_
         save(dict(status='failed',phase=phase,error=type(error).__name__+': '+str(error)));raise
 
 
-def run_synthetic_demo(round_dir,*,train_steps=2):
-    """Engineered white=pending/black=done pixels test wiring, not learned skill."""
+def synthetic_demo_components():
+    """One own-HiT policy plus scripted collector and visible-indicator ROI judge."""
     import torch
     from dataclasses import replace
     from .hnets import HNetBCPolicy,HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec
@@ -93,4 +93,10 @@ def run_synthetic_demo(round_dir,*,train_steps=2):
     templates=[RoiTemplate('pending',box,extract_roi_patch(red,box),threshold=.99),RoiTemplate('done',box,extract_roi_patch(green,box),threshold=.99)]
     rules=[GradeRule('pending',reward=-2.,window_ms=100,cooldown_ms=2000),GradeRule('done',reward=1.,outcome='win',cooldown_ms=2000)]
     grader=OfflineGradePhase(rules,roi_detector=RoiStateDetector(templates,min_consecutive=1),sample_stride=1)
+    return policy,collect,grader
+
+
+def run_synthetic_demo(round_dir,*,train_steps=2):
+    """Engineered white=pending/black=done pixels test wiring, not learned skill."""
+    policy,collect,grader=synthetic_demo_components()
     return run_rest_round(policy,round_dir=round_dir,rollout_fn=collect,grade_fn=grader,train_steps=train_steps,trainer_kwargs=dict(keep_idle_ratio=1.,drop_prob=0.))

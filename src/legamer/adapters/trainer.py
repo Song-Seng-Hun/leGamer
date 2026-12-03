@@ -49,7 +49,7 @@ def compute_joint_step_loss(policy, sample, *, recon_weight=0.1, quality_weight=
         recon_out = policy.vision.reconstruction_loss(latest, weight=float(recon_weight))
         recon_loss = recon_out['loss']
     total = action_loss + recon_loss if quality_weight == 1.0 else quality_weight * action_loss + recon_loss
-    return dict(loss=total, action_loss=action_loss, recon_loss=recon_loss)
+    return dict(loss=total, action_loss=action_loss, recon_loss=recon_loss, action_out=action_out)
 
 
 class MixedGameTrainer:
@@ -137,8 +137,8 @@ class MixedGameTrainer:
         self.use_cuda = next(self.policy.parameters()).is_cuda
         self.scaler = torch.amp.GradScaler('cuda', init_scale=32) if self.use_cuda else None
 
-    def _next_sample(self):
-        ref = self.mixed.sample(self.rng)
+    def _next_sample(self,reference=None):
+        ref = self.mixed.sample(self.rng) if reference is None else reference
         ds = self.datasets[ref.game]
         idx = self.lookup[ref.game][(ref.episode_id, ref.tick_index)]
         sample = dict(ds[idx])
