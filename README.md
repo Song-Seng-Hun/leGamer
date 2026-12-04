@@ -71,12 +71,16 @@ dataset_root/
     └── plan_action_links/*.parquet # post-hoc 1:N / N:M plan-to-execution links
 ```
 
-## Roadmap (v0.1 Minimal Usable Path)
+## Roadmap & Current Implementation Status (2026-12-04)
 
-1. **Pure Contract & Synthetic UI `record → replay`**: Action codec, profiles, raw events, execution receipts, and deterministic synthetic UI replay with zero oracle leakage.
-2. **Dataset Windowing + `H-nets` Adapter + First BC Pilot**: Causal 4-frame + future-`H` action windows, train-only stats, and closed-loop evaluation on 6GB VRAM.
-3. **Windows Window-Scoped Capture (Read-Only)**: Focus-gated recording of a user-selected local sandbox window with crash-safe segment finalization (no input injection).
-4. **Opt-In Sandboxed Execution**: Live closed-loop evaluation with verified STOP, user takeover, lease expiry, and owned-key release.
+> **Verified scope**: Core contracts, capture/tray UI, custom HiT vision, multi-game BC/RL/dialogue trainers, 5Hz/20Hz chunk runner, Lumine 2 import/distillation, and NAS staging are implemented and pass **338 CPU tests** (5 GPU-only tests skipped in CPU runs). **Unverified scope**: live-game Windows hook/microphone hardware capture, RTX 2060 (6GB) 150M training/5Hz latency benchmarks, real NAS network throughput, and real-game policy skill gains remain to be measured.
+
+1. **Core Contract, Replay & Causal Windows (Steps 1–2)**: Action codec (`ui_client_px` / `game_raw_counts`), short-GOP H.264 MP4 + Parquet + raw JSONL `schema 0.4`, deterministic replay, causal `LeGamerWindowDataset`, and `HNetBCPolicy` adapter.
+2. **Windows Capture, Sandboxed Execution & Tray App (Steps 3–5, 10B, 10D)**: Monitor/window capture, opt-in sandbox executor, PyQt5 tray app with default-ON supervised keyboard/mouse capture, opt-in mic WAV sidecars, `Ctrl+Alt+F9/F10` quality marks, and ROM-safe Unicode/manual game folder naming ([docs/GAME_NAMING.md](docs/GAME_NAMING.md)).
+3. **Custom HiT Vision, Multi-Game Blending & Mini VPT (Steps 9B–9D)**: 100% from-scratch 768px aspect-fit `hit_learned` vision bridge, `MixedGameDataset` (`equal`/`sqrt`/`proportional` weighting + ~95% idle filtering), internet video ingestion, standalone HiT vision pretraining, and shared-HiT inverse dynamics pseudo-labeling.
+4. **Specialist Teachers, Quality Feedback, Auto-Grader ReST & BC→RL (Steps 9E–9I)**: Per-game discrete teacher distillation, 3-channel quality feedback (loopback mod bridge / hotkeys / post-hoc grader), pure-NumPy ROI state detector + offline `EmbeddingGemma 2` auto-grader, 6GB-safe sequential ReST loop, and BC-initialized RL fine-tuning (`awr` / `ppo_clip`).
+5. **Joint Action+Dialogue & 5Hz/20Hz Chunk Execution (Steps 10A, 10C)**: Shared-brain action AR + natural-language dialogue AR (`lm_head` LoRA + `SpeakGateHead`) and `ChunkExecutionController` (5Hz brain chunk prediction, 20Hz virtual execution, goal/scene/conflict interrupts with guaranteed key release).
+6. **Lumine 2 Import, NAS Staging & Remote Teacher Distillation (Steps 11–12B)**: Streaming `LumineResearch/Lumine2-data` TAR importer ([docs/LUMINE2_IMPORT.md](docs/LUMINE2_IMPORT.md)), NAS cold archive → bounded local `E:` segment staging ([docs/NAS_STAGING.md](docs/NAS_STAGING.md)), and license-gated remote Lumine 2 (9B) distillation (`relabel` / `dagger` / `bootstrap`, [docs/LUMINE2_DISTILL.md](docs/LUMINE2_DISTILL.md)).
 
 > See [DESIGN.md](DESIGN.md) for the full technical design and [docs/BACKLOG.md](docs/BACKLOG.md) for v0.2+ backlog ideas.
 
