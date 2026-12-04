@@ -23,7 +23,7 @@ class GoalSegment:
         if any(type(n) is not int or not 0<=n<2**63 for n in (self.start_ns,self.end_ns)) or self.start_ns>self.end_ns:raise ValueError('invalid goal span')
         if not isinstance(self.goal_text,str) or not self.goal_text.strip() or len(self.goal_text.strip())>512:raise ValueError('goal text must have1..512 characters')
         object.__setattr__(self,'goal_text',self.goal_text.strip())
-        if self.source not in ('voice_whisper','voice_live','manual_timeline'):raise ValueError('invalid goal source')
+        if self.source not in ('voice_whisper','voice_live','manual_timeline','lumine2_teacher'):raise ValueError('invalid goal source')
         if self.speaker not in ('user','assistant','self'):raise ValueError('invalid dialogue speaker')
         if self.confidence is not None and (type(self.confidence) not in (int,float) or not math.isfinite(self.confidence) or not 0<=self.confidence<=1):raise ValueError('confidence must lie in[0,1]')
         path=self.audio_relpath
@@ -108,3 +108,7 @@ def resolve_dialogue_for_tick(tick_ns,goal_rows,*,fallback_goal=''):
 
 def resolve_goal_for_tick(tick_ns,goal_rows,fallback_goal=''):
     return resolve_dialogue_for_tick(tick_ns,goal_rows,fallback_goal=fallback_goal)['user_goal']
+
+# Public event names requested by the offline teacher pipeline; same schema/implementation.
+write_goal_events = write_episode_goals
+read_goal_events = read_episode_goals

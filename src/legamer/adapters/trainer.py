@@ -113,6 +113,7 @@ class MixedGameTrainer:
                 from ..dataset.voice_goals import read_episode_goals
                 self.voice_goals[game]={eid:read_episode_goals(ds.root,eid) for eid in ds.episodes}
             self.lookup[game] = {pair: idx for idx, pair in enumerate(ds.index)}
+            self.mixed.games[game]=[ref for ref in self.mixed.games[game] if (ref.episode_id,ref.tick_index) in self.lookup[game]]
 
         if self.use_quality_weights:
             from ..dataset.feedback import read_episode_feedback,compute_tick_weights
@@ -122,11 +123,12 @@ class MixedGameTrainer:
                     weights=compute_tick_weights(episode['signals'],read_episode_feedback(ds.root,eid),exclude_negative=exclude_negative,max_weight=max_quality_weight)
                     self.quality_weights[game][eid]=weights
                 refs=self.mixed.games[game]
-                self.mixed.games[game]=[ref for ref in refs if (ref.episode_id,ref.tick_index) in self.lookup[game] and self.quality_weights[game][ref.episode_id][ref.tick_index]>0]
-            self.mixed.games={game:refs for game,refs in self.mixed.games.items() if refs}
-            if not self.mixed.games:raise ValueError('quality feedback excludes all supervised training ticks')
-            self.mixed.game_names=tuple(self.mixed.games)
-            self.mixed.probabilities=self.mixed._compute_probabilities(weighting)
+                self.mixed.games[game]=[ref for ref in refs if self.quality_weights[game][ref.episode_id][ref.tick_index]>0]
+        self.mixed.games={game:refs for game,refs in self.mixed.games.items() if refs}
+        if not self.mixed.games:raise ValueError('quality feedback excludes all supervised training ticks' if self.use_quality_weights else 'requested split excludes all supervised training ticks')
+        self.mixed.game_names=tuple(self.mixed.games)
+        self.mixed.probabilities=self.mixed._compute_probabilities(weighting)
+        if self.use_quality_weights:
             for game in self.mixed.game_names:self.mixed.stats[game]['quality_kept']=len(self.mixed.games[game])
 
         trainable = [p for p in self.policy.parameters() if p.requires_grad]

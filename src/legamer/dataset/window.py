@@ -7,7 +7,7 @@ import numpy as np
 import pyarrow.parquet as pq
 from ..core.codec import ActionState,ActionStep,CHANNELS
 from ..core.schema import FrameRecord,ns
-from .replay import ReplayEnv,list_episodes
+from .replay import ReplayEnv,list_episodes,DISTILL_SOURCES
 
 
 class ObservationAssembler:
@@ -99,6 +99,12 @@ class LeGamerWindowDataset:
                         raise ValueError('invalid Lumine2 label contract')
                     if row['loss_mask'] and (not row.get('input_state_known') or not row.get('action_json')):
                         raise ValueError('Lumine2 action missing causal state')
+            if replay.source_kind in DISTILL_SOURCES:
+                for row in signals:
+                    if row['labeler_version']!='lumine2-distill-v1' or len(row.get('supported',()))!=63:
+                        raise ValueError('invalid distillation label contract')
+                    if row['loss_mask'] and (not row.get('input_state_known') or not row.get('action_json')):
+                        raise ValueError('distillation label missing state/action')
             if replay.source_kind=='teacher_adapter':
                 for row in signals:
                     if row['labeler_version']!='teacher-adapter-v1' or len(row.get('supported',()))!=63:raise ValueError('invalid teacher label contract')
@@ -137,7 +143,7 @@ class LeGamerWindowDataset:
         cursor=(latest['cursor_u'],latest['cursor_v']) if cursor_valid else (0.,0.)
         held=tuple(row['held_before'])
         window=episode['replay'].source_kind=='window_capture'
-        replay_video=episode['replay'].source_kind in ('video_import','teacher_adapter','lumine2_import')
+        replay_video=episode['replay'].source_kind in ('video_import','teacher_adapter','lumine2_import')+DISTILL_SOURCES
         known=window and row.get('labeler_version')=='window-labeled-v1' and row.get('input_state_known') is True
         state=ActionState(profile=episode['replay'].meta.profile,cursor_uv=cursor,cursor_position_valid=cursor_valid,cursor_visible=bool(latest and latest.get('cursor_visible',True)),
                           width=latest.get('client_width',256) if latest else 256,height=latest.get('client_height',256) if latest else 256,held=held,owned=held,
@@ -150,6 +156,8 @@ class LeGamerWindowDataset:
             j=tick+future; valid=j<len(episode['signals']) and episode['signals'][j]['decision_ns']<=episode['terminal_ns']
             label=episode['signals'][j] if j<len(episode['signals']) else None
             valid=bool(valid and label['loss_mask'])
+            if episode['replay'].source_kind in DISTILL_SOURCES:
+                valid=bool(valid and row.get('input_state_known') and label.get('input_epoch')==row.get('input_epoch'))
             if window:valid=bool(valid and known and label.get('input_epoch')==row.get('input_epoch') and label.get('control_source')==row.get('control_source'))
             if valid:
                 obj=json.loads(label['action_json']); obj['commands']=tuple(obj['commands']); step=ActionStep(**obj)

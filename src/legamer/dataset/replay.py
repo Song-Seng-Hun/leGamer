@@ -14,6 +14,8 @@ from .recorder import digest,state_snapshot
 from .video import ffmpeg_path,decode_frames,video_settings,verify_quality
 
 
+DISTILL_SOURCES=('lumine2_distill_relabel','lumine2_distill_dagger','lumine2_distill_bootstrap')
+
 def list_episodes(root):
     result=[]
     for p in sorted((Path(root)/'meta'/'episodes').glob('*.parquet')):
@@ -39,7 +41,7 @@ class ReplayEnv:
         if len(rows)!=1 or rows[0]['episode_id']!=episode_id or not rows[0]['finalized']: raise ValueError('invalid commit marker')
         self.marker=rows[0]
         self.source_kind=self.marker.get('source_kind','synthetic')
-        if self.source_kind not in ('synthetic','window_capture','video_import','teacher_adapter','lumine2_import'):raise ValueError('unsupported episode source')
+        if self.source_kind not in ('synthetic','window_capture','video_import','teacher_adapter','lumine2_import')+DISTILL_SOURCES:raise ValueError('unsupported episode source')
         if 'video_json' not in self.marker: raise ValueError('unsupported pre-profile Step1 format')
         self.video=json.loads(self.marker['video_json'])
         if self.video!=video_settings(self.video['video_profile'],self.video['crf']):
@@ -47,7 +49,7 @@ class ReplayEnv:
         meta=json.loads(self.marker['meta_json'])
         meta['optional_streams']={k:StreamSettings(**v) for k,v in meta['optional_streams'].items()}
         self.meta=EpisodeMeta(**meta)
-        if self.meta.task_type not in {'synthetic':('click','toggle','drag'),'window_capture':('window_capture',),'video_import':('video_import',),'teacher_adapter':('teacher_adapter',),'lumine2_import':('video_import',)}[self.source_kind]:raise ValueError('episode source/task mismatch')
+        if self.meta.task_type not in {'synthetic':('click','toggle','drag'),'window_capture':('window_capture',),'video_import':('video_import',),'teacher_adapter':('teacher_adapter',),'lumine2_import':('video_import',),**{kind:('video_import',) for kind in DISTILL_SOURCES}}[self.source_kind]:raise ValueError('episode source/task mismatch')
         if self.meta.episode_id!=episode_id: raise ValueError('episode metadata FK')
         expected=[f'{folder}/{episode_id}.{ext}' for folder,ext in (
             ('videos/screen','mp4'),('frames/screen','parquet'),('signals','parquet'),
@@ -101,7 +103,7 @@ class ReplayEnv:
         if count!=len(self.frames): raise ValueError('missing video frames')
 
     def validate(self):
-        if self.source_kind in ('window_capture','video_import','teacher_adapter','lumine2_import'):
+        if self.source_kind in ('window_capture','video_import','teacher_adapter','lumine2_import')+DISTILL_SOURCES:
             count=sum(1 for _ in self.observations())
             return dict(frames_valid=True,frame_count=count,event_count=len(self.raw),synthetic_replay=False)
         env=SyntheticUIEnv(); env.reset(self.meta.seed,self.meta.split,self.meta.task_type)
