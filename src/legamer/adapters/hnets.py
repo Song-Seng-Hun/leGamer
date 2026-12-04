@@ -175,8 +175,10 @@ class HNetBCPolicy(nn.Module):
     Frozen text LM stays FP32/eval. Caller uses CUDA FP16 autocast. Synthetic UI
     exposes LMB only; profile conversion is an explicit old-H-nets boundary.
     """
-    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit_learned',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto"):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit_learned',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px"):
         super().__init__()
+        if action_profile not in ("ui_client_px","game_raw_counts"):raise ValueError("unknown action profile")
+        self.input_profile=action_profile
         self.lm=lm.requires_grad_(False).eval()
         if realtime_accel not in ("auto","off"):raise ValueError('realtime_accel must be auto or off')
         self.realtime_accel=realtime_accel
@@ -188,7 +190,9 @@ class HNetBCPolicy(nn.Module):
         self.vision=LearnedHiTPrecisionBridge(d) if vision_backend=='hit_learned' else HiTPrecisionBridge(d) if vision_backend=='hit_precision' else ConvVisionBridge(d) if vision_backend=='conv_precision' else VisionHiTEncoder(vision_cfg or VisionHiTConfig(patch_size=32,d_lv1=64,d_lv2=96,d_lv3=d,
             heads_lv1=4,heads_lv2=4,heads_lv3=16,num_slots=2,window_size=2,ffn_mult=2.))
         self.vision_adapter=CentralPrefixAdapter(d)
-        self.action=ActionHNet(ActionHNetConfig(d_center=d,hidden_dim=64,horizon=horizon))
+        action_cfg=ActionHNetConfig(d_center=d,hidden_dim=64,horizon=horizon)
+        if action_profile=="game_raw_counts":action_cfg=replace(action_cfg,profiles=(action_profile,))
+        self.action=ActionHNet(action_cfg)
         self.action.decoder.condition=NormalizedCondition(2*d,self.action.cfg.hidden_dim)
         self.fusion=PlatonSlotFusion(d)
         self.session=BoundedSession(self.lm,vision_adapter=self.vision_adapter,action_model=self.action,
@@ -251,13 +255,13 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit_learned',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto"):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit_learned',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px"):
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel).to(device)  # No half conversion: lattice weights must stay FP32.
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel,action_profile=action_profile).to(device)  # No half conversion: lattice weights must stay FP32.
         model.reset_memory();model.source_step=checkpoint['step']
         return model
 
@@ -269,7 +273,7 @@ class HNetBCPolicy(nn.Module):
         return self
 
     def _state(self,state):
-        if state.profile!='ui_client_px': raise ValueError('pilot supports the UI pixel profile only')
+        if state.profile!=self.input_profile: raise ValueError('sample/policy action profile mismatch')
         values=dict(vars(state)); values['profile']=self.action.cfg.profiles[0]
         return HActionState(**values)
 

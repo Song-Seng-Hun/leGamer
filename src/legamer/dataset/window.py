@@ -93,6 +93,12 @@ class LeGamerWindowDataset:
                     if row['labeler_version'] not in ('video-unlabeled-v1','idm-pseudo-v1'):raise ValueError('unknown video label version')
                     if len(row.get('supported',()))!=63 or any(type(v) is not bool for v in row['supported']):raise ValueError('invalid video support mask')
                     if row['loss_mask'] and (row['labeler_version']!='idm-pseudo-v1' or not row.get('action_json')):raise ValueError('unlabeled video cannot supervise actions')
+            if replay.source_kind=='lumine2_import':
+                for row in signals:
+                    if row['labeler_version']!='lumine2-raw-v1' or len(row.get('supported',()))!=63:
+                        raise ValueError('invalid Lumine2 label contract')
+                    if row['loss_mask'] and (not row.get('input_state_known') or not row.get('action_json')):
+                        raise ValueError('Lumine2 action missing causal state')
             if replay.source_kind=='teacher_adapter':
                 for row in signals:
                     if row['labeler_version']!='teacher-adapter-v1' or len(row.get('supported',()))!=63:raise ValueError('invalid teacher label contract')
@@ -131,9 +137,9 @@ class LeGamerWindowDataset:
         cursor=(latest['cursor_u'],latest['cursor_v']) if cursor_valid else (0.,0.)
         held=tuple(row['held_before'])
         window=episode['replay'].source_kind=='window_capture'
-        replay_video=episode['replay'].source_kind in ('video_import','teacher_adapter')
+        replay_video=episode['replay'].source_kind in ('video_import','teacher_adapter','lumine2_import')
         known=window and row.get('labeler_version')=='window-labeled-v1' and row.get('input_state_known') is True
-        state=ActionState(cursor_uv=cursor,cursor_position_valid=cursor_valid,cursor_visible=bool(latest and latest.get('cursor_visible',True)),
+        state=ActionState(profile=episode['replay'].meta.profile,cursor_uv=cursor,cursor_position_valid=cursor_valid,cursor_visible=bool(latest and latest.get('cursor_visible',True)),
                           width=latest.get('client_width',256) if latest else 256,height=latest.get('client_height',256) if latest else 256,held=held,owned=held,
                           supported=tuple(row['supported']) if replay_video else tuple(row['supported']) if known else (False,)*63 if window else (True,)+(False,)*62,
                           kind='SOURCE_MISSING' if window and not known else 'STATE',last_executed=(0.,0.,0.))

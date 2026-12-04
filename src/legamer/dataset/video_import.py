@@ -30,7 +30,7 @@ def detect_scene_cuts(frames_rgb, *, mad_threshold=32.0, min_segment_frames=16):
 
 
 class _VideoSegment(EpisodeRecorder):
-    def __init__(self,root,*,ffmpeg,width,height,fps,profile,provenance):
+    def __init__(self,root,*,ffmpeg,width,height,fps,profile,provenance,info_updates=None):
         from types import SimpleNamespace
         self.root=Path(root).resolve();self.root.mkdir(parents=True,exist_ok=True)
         self.ffmpeg=ffmpeg;self.video=video_settings();self.episode_id=uuid4().hex
@@ -42,6 +42,7 @@ class _VideoSegment(EpisodeRecorder):
         self.meta=EpisodeMeta('video-import',self.episode_id,uuid4().hex,'unlabeled-video',0,'train','video_import',profile=profile)
         self.info=dict(format='legamer-video-v1',schema_version='0.4',dataset_id='video-import',profile=profile,
                        fps=fps,label_tick_hz=20,video_codec='h264',labeler_version='video-unlabeled-v1',quality_psnr_min=MIN_PSNR_DB,**self.video)
+        if info_updates:self.info.update(info_updates)
         try:
             info=self.root/'meta/info.json'
             if info.exists() and json.loads(info.read_text(encoding='utf8'))!=self.info:raise ValueError('dataset schema/config mismatch')
