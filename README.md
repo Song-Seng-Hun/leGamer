@@ -7,6 +7,8 @@
 
 # leGamer
 
+**License: [PolyForm Noncommercial 1.0.0](LICENSE) — noncommercial use; separate permission required for commercial use outside the license's permitted purposes.**
+
 **A LeRobot-inspired data, capture, training, and safe execution pipeline for PC & game agents.**
 
 `leGamer` replaces robot joints and cameras with **computer actions and streams** — screen video, raw keyboard/mouse input, plus **independently optional** system audio, player microphone, player webcam, and timestamped player plan/speech transcripts — using the same core efficiency philosophy as [LeRobot](https://github.com/huggingface/lerobot):
@@ -86,7 +88,14 @@ dataset_root/
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE).
+Project-owned code is available under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**.
+
+- Noncommercial use, modification, and redistribution are permitted under the license, including its personal-use and qualifying-organization provisions.
+- Commercial use outside those permitted purposes requires a separate written license from the copyright holder. Contact [Song-Seng-Hun](https://github.com/Song-Seng-Hun) to discuss permission.
+- Keep the license and the [Required Notice](NOTICE) with redistributions.
+- Third-party software, model weights, datasets, and other assets retain their own licenses and notices; this project license does not replace them or grant rights to them.
+
+**상업용 이용은 별도 서면 허가가 필요합니다. 비상업적 이용 범위와 예외는 LICENSE 원문을 따릅니다.**
 
 ## Step 1: CPU synthetic episode record/replay
 
