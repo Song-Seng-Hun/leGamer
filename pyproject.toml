@@ -15,9 +15,12 @@ dependencies = []
 dataset = ["numpy>=1.24", "pyarrow>=14.0"]
 video = ["av>=12.0"]
 capture = ["numpy>=1.24", "pyarrow>=14.0", "Pillow>=9.1"]
-ui = ["PyQt5>=5.15", "numpy>=1.24", "pyarrow>=14.0", "Pillow>=9.1"]
+ui = ["PySide6-Essentials>=6.9.3,<6.10", "numpy>=1.24", "pyarrow>=14.0", "Pillow>=9.1"]
 
 dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+license-files = ["LICENSE", "NOTICE", "LICENSES/*.txt"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

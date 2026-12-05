@@ -2,8 +2,8 @@
 Idle keys are faint outlines; held keys glow in ACCENT. Other keys appear briefly as small text."""
 import math,time
 from dataclasses import dataclass
-from PyQt5.QtCore import Qt,QRectF,QPointF
-from PyQt5.QtGui import QPainter,QColor,QPen,QFont,QPolygonF,QPainterPath,QFontMetricsF
+from PySide6.QtCore import Qt,QRectF,QPointF
+from PySide6.QtGui import QPainter,QColor,QPen,QFont,QPolygonF,QPainterPath,QFontMetricsF
 from .hud import ProtectedOverlay
 from .state import InputHudState,TrayStatus
 from .icons import COLORS,ACCENT,UI_FONT

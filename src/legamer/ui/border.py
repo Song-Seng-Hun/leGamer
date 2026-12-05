@@ -1,6 +1,6 @@
 """Capture-area preview: a thin blue frame around what would be recorded, shown while the tray icon is hovered or its menu is open."""
-from PyQt5.QtCore import Qt,QRect,QRectF
-from PyQt5.QtGui import QPainter,QPen,QColor
+from PySide6.QtCore import Qt,QRect,QRectF
+from PySide6.QtGui import QPainter,QPen,QColor
 from .hud import ProtectedOverlay
 
 BORDER_COLOR='#2f80ff'

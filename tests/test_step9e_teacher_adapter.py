@@ -14,7 +14,7 @@ def visible_teacher(obs,space):
 
 def test_imports_and_action_semantics():
     src=str(Path(__file__).resolve().parents[1]/'src')
-    cmd="import sys;sys.path.insert(0,sys.argv[1]);import legamer.runtime.teacher_adapter,legamer.adapters.specialist;assert 'torch' not in sys.modules;assert not any(k.startswith('PyQt5') for k in sys.modules)"
+    cmd="import sys;sys.path.insert(0,sys.argv[1]);import legamer.runtime.teacher_adapter,legamer.adapters.specialist;assert 'torch' not in sys.modules;assert not any(k.startswith(('PyQt5','PySide6')) for k in sys.modules)"
     r=subprocess.run([sys.executable,'-I','-B','-c',cmd,src],capture_output=True,text=True,timeout=20);assert r.returncode==0,r.stderr
     with pytest.raises(ValueError):TeacherActionSpace('g',(ActionDef(1,'wrong'),))
     with pytest.raises(ValueError):TeacherActionSpace('g',(ActionDef(0,'same'),ActionDef(1,'same')))

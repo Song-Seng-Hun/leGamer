@@ -49,7 +49,7 @@ def test_instruction_slot_autonomous_override_priority_and_expiry():
     assert slot.poll(6_100_000_000) == ''
     import subprocess
     src = str(Path(__file__).resolve().parents[1] / 'src')
-    code = f"import sys; sys.path.insert(0, {src!r}); import legamer.runtime.instruction_slot, legamer.adapters.trainer; assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules"
+    code = f"import sys; sys.path.insert(0, {src!r}); import legamer.runtime.instruction_slot, legamer.adapters.trainer; assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules and 'PySide6' not in sys.modules"
     assert subprocess.run([sys.executable, '-I', '-c', code], check=False).returncode == 0
 
 

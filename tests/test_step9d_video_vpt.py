@@ -45,7 +45,7 @@ def tiny_policy():
 
 def test_torch_free_import_and_scene_partition():
     src=str(Path(__file__).resolve().parents[1]/'src')
-    r=subprocess.run([sys.executable,'-I','-B','-c',"import sys;sys.path.insert(0,sys.argv[1]);import legamer.dataset.video_import,legamer.adapters.vpt;assert 'torch' not in sys.modules;assert not any(k.startswith('PyQt5') for k in sys.modules)",src],capture_output=True,text=True,timeout=20)
+    r=subprocess.run([sys.executable,'-I','-B','-c',"import sys;sys.path.insert(0,sys.argv[1]);import legamer.dataset.video_import,legamer.adapters.vpt;assert 'torch' not in sys.modules;assert not any(k.startswith(('PyQt5','PySide6')) for k in sys.modules)",src],capture_output=True,text=True,timeout=20)
     assert r.returncode==0,r.stderr
     a=np.zeros((8,8,3),np.uint8);b=np.full_like(a,255)
     assert detect_scene_cuts([a]*16+[b]*16)==[(0,16),(16,32)]

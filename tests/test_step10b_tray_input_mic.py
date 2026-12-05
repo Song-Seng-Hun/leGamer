@@ -114,7 +114,7 @@ def test_native_factory_failure_is_explicit_not_unlabeled_fallback(tmp_path):
 
 @pytest.fixture
 def app():
-    from PyQt5.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
     return QApplication.instance() or QApplication([])
 
 
@@ -150,7 +150,7 @@ def test_tray_cli_help_has_opt_out():
 @pytest.mark.parametrize('cli_audio,mic,enabled',[(False,'off',False),(False,'text_only',True),(True,'off',True)])
 def test_normal_tray_constructor_uses_default_input_and_saved_mic(tmp_path,app,monkeypatch,cli_audio,mic,enabled):
     from types import SimpleNamespace
-    from PyQt5.QtCore import QAbstractNativeEventFilter
+    from PySide6.QtCore import QAbstractNativeEventFilter
     from legamer.ui import app as ui
     from legamer.ui.prefs import RecordingPrefs
     import legamer.capture.backend as backend
@@ -179,7 +179,7 @@ def test_normal_tray_constructor_uses_default_input_and_saved_mic(tmp_path,app,m
 
 
 def test_controller_shutdown_on_io_worker_closes_input(tmp_path,app):
-    from PyQt5.QtCore import QThread,QMetaObject,Qt
+    from PySide6.QtCore import QThread,QMetaObject,Qt
     from legamer.ui.app import IoWorker
     ctrl,c,b,seen=controller(tmp_path);ctrl.start();worker=IoWorker(ctrl);thread=QThread();worker.moveToThread(thread);thread.start()
     try:

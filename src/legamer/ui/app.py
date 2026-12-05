@@ -1,9 +1,9 @@
-"""PyQt5 shell. Capture/encoding runs on a separate single I/O owner thread."""
+"""PySide6 shell. Capture/encoding runs on a separate single I/O owner thread."""
 import ctypes as C,os,math,time
 from ctypes import wintypes as W
-from PyQt5.QtCore import Qt,QObject,QThread,QTimer,pyqtSignal,pyqtSlot,QAbstractNativeEventFilter,QUrl,QMetaObject
-from PyQt5.QtGui import QDesktopServices,QFontDatabase,QCursor
-from PyQt5.QtWidgets import QApplication,QDialog,QSystemTrayIcon,QWidget
+from PySide6.QtCore import Qt,QObject,QThread,QTimer,Signal,Slot,QAbstractNativeEventFilter,QUrl,QMetaObject
+from PySide6.QtGui import QDesktopServices,QFontDatabase,QCursor
+from PySide6.QtWidgets import QApplication,QDialog,QSystemTrayIcon,QWidget
 from .state import SessionController,TrayStatus,InputHudState,SubtitleState,overlays_wanted
 from .icons import tray_icon,app_icon
 from .tray_menu import TrayMenu
@@ -17,9 +17,9 @@ from .native import native_allowed,GlobalHotkeys,ReadOnlyInputPreview,SideButton
 from ..core.schema import TextEvent
 
 class IoWorker(QObject):
-    changed=pyqtSignal(object);windows=pyqtSignal(object);closed=pyqtSignal()
+    changed=Signal(object);windows=Signal(object);closed=Signal()
     def __init__(self,controller,*,max_long_side=768,game_name=None,exe_aliases=None):super().__init__();self.controller=controller;self.max_long_side=max_long_side;self.timer=None;self.initial_game_name=game_name;self.initial_exe_aliases=dict(exe_aliases or {})
-    @pyqtSlot()
+    @Slot()
     def initialize(self):
         from ..capture.backend import Win32Backend
         try:
@@ -28,9 +28,9 @@ class IoWorker(QObject):
             self.controller.backend=Win32Backend(max_long_side=self.max_long_side);self.controller.monitor_backend=MonitorBackend(max_long_side=self.max_long_side);self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(50)
         except Exception as e:self.controller.status=TrayStatus.ERROR;self.controller.error=str(e)
         self.changed.emit(self.controller.snapshot())
-    @pyqtSlot()
+    @Slot()
     def tick(self):self.controller.poll();self.changed.emit(self.controller.snapshot())
-    @pyqtSlot(str,object)
+    @Slot(str,object)
     def command(self,name,value):
         try:
             if name=='pick':self.windows.emit([w for w in self.controller.list_windows() if w['pid']!=os.getpid() and w['client_rect'][0]>=2 and w['client_rect'][1]>=2])
@@ -49,7 +49,7 @@ class IoWorker(QObject):
         except Exception as e:self.controller.status=TrayStatus.ERROR;self.controller.error=str(e)
         self.changed.emit(self.controller.snapshot())
 
-    @pyqtSlot()
+    @Slot()
     def shutdown(self):
         """Finish capture on its I/O owner before the GUI stops that thread."""
         if self.timer:self.timer.stop()
@@ -66,12 +66,12 @@ class HotkeyFilter(QAbstractNativeEventFilter):
         return False,0
 
 class TrayApp(QObject):
-    command=pyqtSignal(str,object)
+    command=Signal(str,object)
     def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=True,observer_factory=None,game_name=None):
         super().__init__();self.application=QApplication.instance();self.application.setQuitOnLastWindowClosed(False)
         # The Windows offscreen plugin has no system font database. Register
         # installed fonts so exported verification images include real text.
-        if os.environ.get('QT_QPA_PLATFORM') in ('offscreen','minimal') and not QFontDatabase().families():
+        if os.environ.get('QT_QPA_PLATFORM') in ('offscreen','minimal') and not QFontDatabase.families():
             from pathlib import Path
             for name in ('malgun.ttf','consola.ttf'):
                 font=Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'/name
@@ -198,7 +198,7 @@ class TrayApp(QObject):
             self.apply_state(self.state);return
         if name=='stop':self.controller.request_emergency();return
         self.command.emit(name,value)
-    @pyqtSlot(object)
+    @Slot(object)
     def apply_state(self,state):
         self.state=dict(state);status=TrayStatus(self.state['status']);self.inputs.status=status
         if status==TrayStatus.ERROR:self.closing=False
@@ -264,7 +264,7 @@ class TrayApp(QObject):
             dx,dy=packet['motion']
             if dx or dy:self.inputs.motion(dx,dy,time.monotonic_ns())
         except (OSError,RuntimeError):self.inputs.clear()
-    @pyqtSlot(object,object)
+    @Slot(object,object)
     def feed_subtitle(self,event,now_ns):
         if self.subtitle.episode_id not in (None,event.episode_id):self.subtitle.clear()
         self.subtitle.set_active(True,now_ns);self.subtitle.feed(event,now_ns);self.subtitle_hud.update()
@@ -278,7 +278,7 @@ class TrayApp(QObject):
         text=('데모 · 다음 버튼으로…','데모 · 다음 버튼으로 이동합니다.','데모 · 오른쪽 버튼으로 이동합니다.','')[phase]
         event=TextEvent(f'd{n}','demo',f'u{n//4}',phase+1,'live_stt',status,text,0,now,now,supersedes_text_event_id=f'd{n-1}' if phase else None)
         self.feed_subtitle(event,now);self.apply_state(self.state)
-    @pyqtSlot()
+    @Slot()
     def finish_quit(self):self.io_shutdown_complete=True;self.thread.quit();self.application.quit()
     def cleanup(self):
         if self.game_name_dialog is not None:self.game_name_dialog.reject()

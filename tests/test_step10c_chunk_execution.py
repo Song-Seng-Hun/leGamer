@@ -14,7 +14,7 @@ def proposal(sample,*,commit_prefix=4,commands=None):
 
 
 def test_layer_isolation_and_normalized_image_difference():
-    repo=Path(__file__).resolve().parents[1];code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.runtime.chunk_runner;assert 'torch' not in sys.modules and not any(k.startswith('PyQt5') for k in sys.modules)"
+    repo=Path(__file__).resolve().parents[1];code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.runtime.chunk_runner;assert 'torch' not in sys.modules and not any(k.startswith(('PyQt5','PySide6')) for k in sys.modules)"
     run=subprocess.run([sys.executable,'-I','-B','-c',code,str(repo/'src')],capture_output=True,text=True);assert run.returncode==0,run.stderr
     for shape in ((3,5,7),(5,7,3)):
         a=np.zeros(shape,np.uint8);b=np.full(shape,255,np.uint8)

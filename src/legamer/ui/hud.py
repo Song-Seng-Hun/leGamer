@@ -2,16 +2,16 @@
 Native protection (capture exclusion + click-through) is verified before an overlay is displayed.
 The input overlay lives in input_hud.py."""
 import os
-from PyQt5.QtCore import Qt,QEvent,pyqtSignal,QTimer
-from PyQt5.QtGui import QPainter,QColor,QPen,QFont,QPainterPath,QFontMetricsF
-from PyQt5.QtWidgets import QWidget,QApplication
+from PySide6.QtCore import Qt,QEvent,Signal,QTimer
+from PySide6.QtGui import QPainter,QColor,QPen,QFont,QPainterPath,QFontMetricsF
+from PySide6.QtWidgets import QWidget,QApplication
 from .state import SubtitleState
 from .icons import UI_FONT
 from .native import OverlayProtection,native_allowed
 
 class ProtectedOverlay(QWidget):
     """Frameless, click-through, never-focused window shown only after protection readback succeeds."""
-    protection_failed=pyqtSignal(str)
+    protection_failed=Signal(str)
     def __init__(self,protection=None):
         super().__init__(None,Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|Qt.Tool|Qt.WindowTransparentForInput|Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground);self.setAttribute(Qt.WA_ShowWithoutActivating)

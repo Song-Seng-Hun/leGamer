@@ -169,7 +169,7 @@ def test_cli_opt_in_help_and_no_qt_torch_dependency():
     repo=Path(__file__).resolve().parents[1]
     result=subprocess.run([sys.executable,'-I','-B',str(repo/'scripts/record_window.py'),'--help'],capture_output=True,text=True,timeout=15)
     assert result.returncode==0 and '--capture-input' in result.stdout and '--split' in result.stdout
-    code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.capture.input_observer,legamer.core.window_labels,legamer.dataset.window;assert 'torch' not in sys.modules;assert not any(k.startswith('PyQt5') for k in sys.modules)"
+    code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.capture.input_observer,legamer.core.window_labels,legamer.dataset.window;assert 'torch' not in sys.modules;assert not any(k.startswith(('PyQt5','PySide6')) for k in sys.modules)"
     result=subprocess.run([sys.executable,'-I','-B','-c',code,str(repo/'src')],capture_output=True,text=True,timeout=15)
     assert result.returncode==0,result.stderr
 

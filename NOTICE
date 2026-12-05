@@ -1,1 +1,13 @@
 Required Notice: Copyright 2026 Song-Seng-Hun (https://github.com/Song-Seng-Hun)
+
+The optional UI uses PySide6 Essentials / Shiboken6 and Qt libraries from The Qt
+Company and their contributors. These are separately licensed components, not
+relicensed under this project's noncommercial terms. We use the LGPLv3 option
+for eligible QtCore/QtGui/QtWidgets modules; see LGPL-3.0.txt and GPL-3.0.txt
+(LICENSES/ in the source tree; package .dist-info/ in wheels), the upstream
+package notices and source docs/LICENSING.md.
+Upstream: https://code.qt.io/pyside/pyside-setup.git/
+Qt: https://code.qt.io/qt/
+
+H-nets adapters load the separately installed H-nets project. External FFmpeg,
+model weights and datasets retain their own licenses; they are not bundled here.

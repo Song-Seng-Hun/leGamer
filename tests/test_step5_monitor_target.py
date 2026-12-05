@@ -34,7 +34,7 @@ class FakeWindows:
 
 @pytest.fixture(scope='module')
 def app():
-    from PyQt5.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
     yield QApplication.instance() or QApplication([])
 
 
@@ -46,7 +46,7 @@ def test_leftmost_monitor_uses_virtual_x_and_breaks_ties_upward():
 
 
 def test_tray_icon_red_circle_recording_blue_square_otherwise(app):
-    from PyQt5.QtGui import QColor
+    from PySide6.QtGui import QColor
     from legamer.ui.icons import tray_icon_image,TRAY_RED,TRAY_BLUE,TRAY_ERROR
     def look(status):
         """(centre colour, filled share of the mark's bounding box): ~0.79 for a circle, ~1 for a square."""
@@ -140,14 +140,14 @@ def test_black_frames_drop_and_show_one_tooltip_line(app,tmp_path):
 
 CHILD_EXCLUSION=r'''
 import json,os,sys,time
-from PyQt5.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication
 app=QApplication([])
 from legamer.capture.monitor import MonitorBackend,leftmost_monitor
 from legamer.ui.border import CaptureBorder,BORDER_COLOR
 from legamer.ui.input_hud import InputOverlay
 from legamer.ui.state import InputHudState
 from legamer.ui.icons import ACCENT
-from PyQt5.QtGui import QColor
+from PySide6.QtGui import QColor
 import numpy as np
 backend=MonitorBackend();m=leftmost_monitor(backend.monitors())
 area=(m.left+m.width//4,m.top+m.height//4,m.width//2,m.height//2)   # inner rect: the edges sit on ordinary desktop content
@@ -196,7 +196,7 @@ def test_capture_area_per_target():
 
 
 def test_hover_hold_rules():
-    from PyQt5.QtCore import QRect,QPoint
+    from PySide6.QtCore import QRect,QPoint
     from legamer.ui.border import HoverHold,HOLD_NS
     hold=HoverHold();icon=QRect(100,100,24,24)
     assert hold.wanted(0,icon,QPoint(110,110),False)
@@ -206,8 +206,8 @@ def test_hover_hold_rules():
 
 
 def test_border_shows_on_hover_or_menu_and_hides_after(app,tmp_path):
-    from PyQt5.QtCore import QRect,QPoint
-    from PyQt5.QtWidgets import QApplication
+    from PySide6.QtCore import QRect,QPoint
+    from PySide6.QtWidgets import QApplication
     from legamer.ui.app import TrayApp
     shell=TrayApp(tmp_path/'out',demo=True);shell.demo_timer.stop();shell.preview_timer.stop()
     cursor=[QPoint(500,500)];icon=[QRect(480,480,32,32)]

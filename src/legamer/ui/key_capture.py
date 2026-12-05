@@ -1,6 +1,6 @@
 """Plain capture prompt for the record key. A normal focused window reads the next key press; no hook."""
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QDialog,QLabel,QVBoxLayout
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QDialog,QLabel,QVBoxLayout
 from .prefs import RECORD_KEY_TITLE,RECORD_KEY_PROMPT,record_key_problem
 
 class KeyCaptureDialog(QDialog):

@@ -27,7 +27,7 @@ def test_memory_oracle_determinism_and_hidden_cue_is_not_external_state():
     assert a.observe().goal_text==b.observe().goal_text and a.action_state()==b.action_state()
     a.close();b.close()
     repo=Path(__file__).resolve().parents[1]
-    r=subprocess.run([sys.executable,'-I','-B','-c',"import sys;sys.path.insert(0,sys.argv[1]);import legamer.envs.memory_cue;assert 'torch' not in sys.modules;assert not any(k.startswith('PyQt5') for k in sys.modules)",str(repo/'src')],capture_output=True,text=True,timeout=15)
+    r=subprocess.run([sys.executable,'-I','-B','-c',"import sys;sys.path.insert(0,sys.argv[1]);import legamer.envs.memory_cue;assert 'torch' not in sys.modules;assert not any(k.startswith(('PyQt5','PySide6')) for k in sys.modules)",str(repo/'src')],capture_output=True,text=True,timeout=15)
     assert r.returncode==0,r.stderr
 
 

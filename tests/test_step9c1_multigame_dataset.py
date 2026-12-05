@@ -108,7 +108,7 @@ def test_aspect_fit_even_and_process_folder_sanitization(tmp_path):
     assert folder == (tmp_path / 'hollowknight').resolve()
     import subprocess
     src = str(Path(__file__).resolve().parents[1] / 'src')
-    code = f"import sys; sys.path.insert(0, {src!r}); import legamer.dataset.mixed; assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules"
+    code = f"import sys; sys.path.insert(0, {src!r}); import legamer.dataset.mixed; assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules and 'PySide6' not in sys.modules"
     assert subprocess.run([sys.executable, '-I', '-c', code], check=False).returncode == 0
 
 

@@ -1,7 +1,7 @@
 """Overlay palette and the hand-drawn tray/app icons; no font glyph icons or external assets."""
 import struct
-from PyQt5.QtCore import Qt,QRectF,QPointF,QByteArray,QBuffer,QIODevice
-from PyQt5.QtGui import QPainter,QPen,QColor,QPixmap,QIcon,QImage,QLinearGradient,QRadialGradient
+from PySide6.QtCore import Qt,QRectF,QPointF,QByteArray,QBuffer,QIODevice
+from PySide6.QtGui import QPainter,QPen,QColor,QPixmap,QIcon,QImage,QLinearGradient,QRadialGradient
 
 COLORS={'idle':'#8a93a3','recording':'#ff4a4a','paused_focus':'#ffb238','executing':'#4fd6ff','error':'#ff6b6b'}
 ACCENT='#4fd6ff'          # the one accent: pressed keys and buttons

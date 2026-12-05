@@ -88,7 +88,7 @@ def test_io_startup_loads_explicit_aliases_without_restoring_manual_name(tmp_pat
 
 @pytest.fixture
 def app():
-    from PyQt5.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
     return QApplication.instance() or QApplication([])
 
 
@@ -115,7 +115,10 @@ def test_tray_recent_one_click_manual_auto_and_explicit_alias_only(tmp_path,app)
         ctrl.start();shell.state.update(ctrl.snapshot());shell.set_game_name('젤다');assert '다음 녹화부터' in shell.tray.toolTip() and ctrl.session.root.name=='포켓몬_에메랄드'
         auto=next(a for a in shell.menu.game_names.actions() if a.text()=='자동 (exe 이름)');auto.trigger();assert ctrl.game_name_override is None and '다음 녹화부터' in shell.tray.toolTip()
         shell.set_game_name('별명',remember_exe=True,exe_key='retroarch');assert ctrl.exe_aliases=={'retroarch':'별명'}
-        aliases=next(a.menu() for a in shell.menu.game_names.actions() if a.menu() is not None);aliases.actions()[0].trigger();assert not ctrl.exe_aliases and not shell.prefs.exe_aliases
+        aliases=next(a.menu() for a in shell.menu.game_names.actions() if a.menu() is not None)
+        alias_action=aliases.actions()[0]
+        alias_action.trigger()
+        assert not ctrl.exe_aliases and not shell.prefs.exe_aliases
         saved=json.loads(shell.prefs_path.read_text());assert 'game_name_override' not in saved
         shell.ask_game_name();assert not shell.game_name_dialog.remember_exe.isChecked();shell.game_name_dialog.reject();assert shell.game_name_dialog is None
     finally:ctrl.stop();shell.cleanup()

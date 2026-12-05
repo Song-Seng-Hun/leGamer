@@ -8,7 +8,7 @@ from legamer.ui.state import InputHudState
 
 @pytest.fixture(scope='module')
 def app():
-    from PyQt5.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
     application=QApplication.instance() or QApplication([])
     yield application
 
@@ -51,7 +51,7 @@ def test_input_overlay_lights_pressed_keys(app):
     from legamer.ui.input_hud import InputOverlay
     from legamer.ui.preview import widget_image
     from legamer.ui.icons import ACCENT
-    from PyQt5.QtGui import QColor
+    from PySide6.QtGui import QColor
     state=InputHudState();widget=InputOverlay(state)
     def accent_pixels():
         image=widget_image(widget);accent=QColor(ACCENT)
@@ -89,7 +89,7 @@ def test_input_overlay_fades_when_idle_and_returns_on_press(app):
 
 def test_extra_keys_appear_and_fade(app):
     import time
-    from PyQt5.QtCore import QRect
+    from PySide6.QtCore import QRect
     from legamer.ui.input_hud import InputOverlay,CLUSTER,EXTRA_NS
     from legamer.ui.preview import widget_image
     t=1_000_000_000;state=InputHudState()
@@ -147,3 +147,11 @@ def test_failed_mode_save_keeps_choice_and_shows_in_tooltip(app,tmp_path):
         shell.prefs_path=tmp_path/'prefs.json';mic('audio_and_text').trigger()
         assert '저장 실패' not in shell.tray.toolTip() and RecordingPrefs.load(shell.prefs_path).mic==MicMode.AUDIO_AND_TEXT
     finally:shell.cleanup()
+
+
+def test_qt_import_preserves_python_typing_self():
+    # Qt <6.9.2 injected an invalid typing.Self on Python3.10, breaking torch.
+    import subprocess,sys
+    code="import typing; before=getattr(typing,'Self',None); import PySide6.QtWidgets; assert getattr(typing,'Self',None) is before"
+    result=subprocess.run([sys.executable,'-I','-B','-c',code],capture_output=True,text=True,timeout=20)
+    assert result.returncode==0,result.stdout+result.stderr

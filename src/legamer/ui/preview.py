@@ -1,8 +1,8 @@
 """Offscreen verification composite: a painted mock game scene with the real overlay widgets on top."""
 import math,random
-from PyQt5.QtCore import Qt,QRectF,QPointF
-from PyQt5.QtGui import QPainter,QColor,QPen,QLinearGradient,QRadialGradient,QPainterPath,QImage,QFont,QPolygonF
-from PyQt5.QtWidgets import QWidget
+from PySide6.QtCore import Qt,QRectF,QPointF
+from PySide6.QtGui import QPainter,QColor,QPen,QLinearGradient,QRadialGradient,QPainterPath,QImage,QFont,QPolygonF
+from PySide6.QtWidgets import QWidget
 from .icons import tray_icon,UI_FONT
 
 TASKBAR=40
@@ -10,7 +10,7 @@ TASKBAR=40
 def widget_image(widget):
     """Render a translucent widget (and children) without any window background."""
     image=QImage(widget.size(),QImage.Format_ARGB32_Premultiplied);image.fill(Qt.transparent)
-    widget.render(image,flags=QWidget.DrawChildren);return image
+    widget.render(image,renderFlags=QWidget.DrawChildren);return image
 
 def ridge(p,w,base,amp,seed,color):
     path=QPainterPath();path.moveTo(0,base)

@@ -107,14 +107,14 @@ def test_preview_polls_hud_only_keys():
 
 @pytest.fixture(scope='module')
 def app():
-    from PyQt5.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
     application=QApplication.instance() or QApplication([])
     yield application
 
 
 def test_offscreen_tray_icon_hud_and_no_menu_at_startup(app,tmp_path):
-    from PyQt5.QtCore import Qt
-    from PyQt5.QtWidgets import QApplication,QMenu
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication,QMenu
     from legamer.ui.icons import tray_icon
     from legamer.ui.hud import SubtitleOverlay
     from legamer.ui.input_hud import InputOverlay
@@ -131,8 +131,8 @@ def test_offscreen_tray_icon_hud_and_no_menu_at_startup(app,tmp_path):
         QApplication.processEvents()
         assert not shell.menu.isVisible() and not any(isinstance(w,QMenu) and w.isVisible() for w in QApplication.topLevelWidgets())
         assert shell.tray.contextMenu() is shell.menu
-        from PyQt5.QtGui import QFontDatabase
-        assert QFontDatabase().families(), 'preview must have text fonts'
+        from PySide6.QtGui import QFontDatabase
+        assert QFontDatabase.families(), 'preview must have text fonts'
         shell.export_preview(tmp_path/'preview.png');assert (tmp_path/'preview.png').stat().st_size>1000
         assert not (tmp_path/'not-created').exists()
         shell.action('save');assert shell.state['status']=='idle'
@@ -182,12 +182,12 @@ def test_recording_prefs_choose_and_json_round_trip(tmp_path):
 
 def test_core_import_boundary_and_demo_cli(tmp_path):
     repo=Path(__file__).resolve().parents[1]
-    code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.core.schema,legamer.dataset,legamer.capture.session,legamer.exec,legamer.ui.state;assert 'torch' not in sys.modules;assert not any(k.startswith('PyQt5') for k in sys.modules)"
+    code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.core.schema,legamer.dataset,legamer.capture.session,legamer.exec,legamer.ui.state;assert 'torch' not in sys.modules;assert not any(k.startswith(('PyQt5','PySide6')) for k in sys.modules)"
     r=subprocess.run([sys.executable,'-I','-B','-c',code,str(repo/'src')],capture_output=True,text=True,timeout=20)
     assert r.returncode==0,r.stderr
     for folder in ('core','dataset','capture','exec'):
         for p in (repo/'src/legamer'/folder).rglob('*.py'):
-            assert 'import torch' not in p.read_text() and 'PyQt5' not in p.read_text()
+            assert 'import torch' not in p.read_text() and 'PySide6' not in p.read_text()
     output=tmp_path/'demo.png'
     r=subprocess.run([sys.executable,'-I','-B',str(repo/'scripts/legamer_tray.py'),'--demo-hud','--export-preview',str(output),'--quit-after','.3'],capture_output=True,text=True,timeout=20)
     assert r.returncode==0,r.stderr

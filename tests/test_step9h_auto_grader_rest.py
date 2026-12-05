@@ -10,7 +10,7 @@ from legamer.dataset.feedback import read_episode_feedback
 
 def test_imports_roi_background_flat_debounce_and_pack(tmp_path):
     repo=Path(__file__).resolve().parents[1]
-    code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.runtime.roi_detector,legamer.adapters.auto_grader,legamer.adapters.rest;assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules and 'transformers' not in sys.modules"
+    code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.runtime.roi_detector,legamer.adapters.auto_grader,legamer.adapters.rest;assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules and 'PySide6' not in sys.modules and 'transformers' not in sys.modules"
     p=subprocess.run([sys.executable,'-I','-B','-c',code,str(repo/'src')],capture_output=True,text=True);assert p.returncode==0,p.stderr
     box=RoiBox(.25,.25,.75,.75);frame=np.zeros((3,64,64),np.uint8);frame[:,16:48,16:48]=255
     template=RoiTemplate('win',box,extract_roi_patch(frame,box),threshold=.99)

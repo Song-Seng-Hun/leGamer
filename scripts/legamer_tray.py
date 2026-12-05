@@ -25,8 +25,8 @@ def main():
         from legamer.ui.native import single_instance
         instance=single_instance()
         if instance is None:print('leGamer 트레이가 이미 실행 중입니다. (already running)',file=sys.stderr);raise SystemExit(3)
-    from PyQt5.QtWidgets import QApplication
-    from PyQt5.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtCore import QTimer
     from legamer.ui.app import TrayApp
     bridge=None
     if args.feedback_bridge_port is not None:
@@ -41,5 +41,5 @@ def main():
         extra={'subtitle_text':''} if args.preview_empty_subtitle else {}
         QTimer.singleShot(100,lambda:shell.export_preview(args.export_preview,**extra))
     if args.quit_after is not None:QTimer.singleShot(max(200,int(args.quit_after*1000)),application.quit)
-    raise SystemExit(application.exec_())
+    raise SystemExit(application.exec())
 if __name__=='__main__':main()

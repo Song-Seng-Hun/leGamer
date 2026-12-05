@@ -303,8 +303,10 @@ STT remains a separate post-processing step. System audio and webcam remain
 unconnected preferences. Normal tray recording captures supervised physical
 keyboard/mouse input by default; `--no-input-capture` selects screen-only.
 See [docs/TRAY_RECORDER.md](docs/TRAY_RECORDER.md) for boundaries and verification. The demo never writes recording preferences.
-Qt dependencies are optional (`ui`
-extra) and isolated under `ui/`.
+Qt dependencies are optional (`ui` extra) and isolated under `ui/`. The UI uses
+**PySide6 Essentials** (QtCore/QtGui/QtWidgets), not PyQt5. Install with
+`python -m pip install ".[ui]"` in your activated virtual environment. See
+[licensing and Qt distribution requirements](docs/LICENSING.md).
 
 On Windows, each overlay verifies `WDA_EXCLUDEFROMCAPTURE` and click-through/no-focus
 styles before display. If protection fails, it stays hidden and reports the

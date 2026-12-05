@@ -26,7 +26,7 @@ def chat_file(path):
 
 def test_imports_are_lazy_and_core_data_has_no_torch():
     repo=Path(__file__).resolve().parents[1]
-    code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.dataset.dialogue,legamer.dataset.voice_goals,legamer.adapters.dialogue_lora,legamer.adapters.dialogue_trainer;assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules"
+    code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.dataset.dialogue,legamer.dataset.voice_goals,legamer.adapters.dialogue_lora,legamer.adapters.dialogue_trainer;assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules and 'PySide6' not in sys.modules"
     p=subprocess.run([sys.executable,'-I','-B','-c',code,str(repo/'src')],capture_output=True,text=True);assert p.returncode==0,p.stderr
 
 

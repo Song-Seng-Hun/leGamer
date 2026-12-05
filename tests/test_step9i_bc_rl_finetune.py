@@ -25,7 +25,7 @@ def policy():
 def test_lazy_import_and_reference_restores_without_lm_snapshot(tmp_path):
     import torch
     from legamer.adapters.trainer import MixedGameTrainer
-    repo=Path(__file__).resolve().parents[1];code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.adapters.rl_finetune;assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules"
+    repo=Path(__file__).resolve().parents[1];code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.adapters.rl_finetune;assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules and 'PySide6' not in sys.modules"
     p=subprocess.run([sys.executable,'-I','-B','-c',code,str(repo/'src')],capture_output=True,text=True);assert p.returncode==0,p.stderr
     actor=policy();lm=actor.lm;reference=BCReferenceSnapshot(actor)
     assert reference.weights and not any(k.startswith('lm.') for k in reference.weights) and all(v.device.type=='cpu' for v in reference.weights.values())

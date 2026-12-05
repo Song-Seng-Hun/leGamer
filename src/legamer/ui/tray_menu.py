@@ -1,6 +1,7 @@
 """Plain, system-styled tray menu. It opens only from the tray icon; no custom card or stylesheet."""
-from PyQt5.QtCore import pyqtSignal
-from PyQt5.QtWidgets import QMenu,QActionGroup
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import QMenu
+from PySide6.QtGui import QActionGroup
 from .prefs import FIELDS,MODES,MODE_TITLES,NOT_CONNECTED,SIDE_BUTTON_TITLE,SIDE_BUTTON_MODES,RECORD_KEY_TITLE,VK_PAUSE,record_key_name
 
 STATUS_TEXT={'idle':'대기','recording':'녹화 중','paused_focus':'일시정지','executing':'실행 중','error':'오류'}
@@ -18,12 +19,12 @@ def short(title):
     return title[:TITLE_LIMIT-1]+'…' if len(title)>TITLE_LIMIT else title
 
 class TrayMenu(QMenu):
-    selected=pyqtSignal(object)      # hwnd of the chosen target window
-    mode_chosen=pyqtSignal(str,str)  # prefs field, mode value
-    game_name_requested=pyqtSignal()
-    game_name_chosen=pyqtSignal(object)
-    exe_alias_removed=pyqtSignal(str)
-    record_key_requested=pyqtSignal()
+    selected=Signal(object)      # hwnd of the chosen target window
+    mode_chosen=Signal(str,str)  # prefs field, mode value
+    game_name_requested=Signal()
+    game_name_chosen=Signal(object)
+    exe_alias_removed=Signal(str)
+    record_key_requested=Signal()
     def __init__(self,actions):
         """`actions` maps toggle/record/cancel/stop/folder/power/pick/monitor to callables."""
         super().__init__();self.setToolTipsVisible(True);self.actions_by_name=actions;self.items={};self.choice_labels={}
@@ -33,7 +34,7 @@ class TrayMenu(QMenu):
         for name in ('record','cancel'):self.add_command(name)
         self.addSeparator()
         self.windows=self.addMenu(TARGET_TITLE);self.items['pick']=self.windows.menuAction();self.set_windows(None)
-        self.game_names=self.addMenu('저장 폴더 · 자동 (exe)');self.game_group=None;self.game_names_key=None;self.game_name_override=None
+        self.game_names=self.addMenu('저장 폴더 · 자동 (exe)');self.game_group=None;self.game_names_key=None;self.game_name_override=None;self.alias_menu=None
         self.modes=self.addMenu('기록할 항목');self.mode_menus={};self.mode_groups={}
         for field in FIELDS:self.add_choice_menu(self.modes,field,MODE_TITLES[field],MODES[field])
         self.modes.addSeparator();note=self.modes.addAction(NOT_CONNECTED);note.setEnabled(False)
@@ -64,7 +65,7 @@ class TrayMenu(QMenu):
         self.game_name_override=override
         key=(prefs.recent_game_names,tuple(sorted(prefs.exe_aliases.items())),override)
         if key==self.game_names_key:return
-        self.game_names_key=key;self.game_names.clear()
+        self.game_names_key=key;self.game_names.clear();self.alias_menu=None
         if self.game_group is not None:self.game_group.deleteLater()
         group=QActionGroup(self.game_names);group.setExclusive(True);self.game_group=group
         automatic=self.game_names.addAction('자동 (exe 이름)');automatic.setCheckable(True);automatic.setChecked(override is None);automatic.setData(None);group.addAction(automatic)
@@ -76,7 +77,7 @@ class TrayMenu(QMenu):
                 action=self.game_names.addAction(name);action.setCheckable(True);action.setChecked(name==override);action.setData(name);group.addAction(action)
                 action.triggered.connect(lambda checked=False,n=name:self.game_name_chosen.emit(n))
         if prefs.exe_aliases:
-            self.game_names.addSeparator();aliases=self.game_names.addMenu('저장된 exe 별명 지우기')
+            self.game_names.addSeparator();aliases=QMenu('저장된 exe 별명 지우기',self.game_names);self.alias_menu=aliases;self.game_names.addMenu(aliases)
             for exe,name in sorted(prefs.exe_aliases.items()):
                 action=aliases.addAction(f'{exe} → {name}');action.setData(exe);action.triggered.connect(lambda checked=False,k=exe:self.exe_alias_removed.emit(k))
         self.game_names.setTitle('저장 폴더 · '+(f'{override} (수동)' if override else '자동 (exe)'))

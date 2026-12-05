@@ -10,7 +10,7 @@ from legamer.runtime.instruction_slot import InstructionSlot
 
 
 def test_import_boundary_and_timeline_words_segments():
-    repo=Path(__file__).resolve().parents[1];code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.dataset.voice_goals,legamer.runtime.voice_capture,legamer.runtime.voice_override;assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules"
+    repo=Path(__file__).resolve().parents[1];code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.dataset.voice_goals,legamer.runtime.voice_capture,legamer.runtime.voice_override;assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules and 'PySide6' not in sys.modules"
     p=subprocess.run([sys.executable,'-I','-B','-c',code,str(repo/'src')],capture_output=True,text=True);assert p.returncode==0,p.stderr
     rows=align_transcript_to_goals({'words':[{'start':0.,'end':.5,'word':'open'},{'start':.6,'end':1.,'word':'door'},{'start':4.,'end':5.,'word':'run'}]},episode_id='e',episode_start_ns=1_000_000_000,hold_ms=15000)
     assert [r.goal_text for r in rows]==['open door','run'] and rows[0].start_ns==1_000_000_000 and rows[0].end_ns==5_000_000_000 and rows[1].end_ns==21_000_000_000

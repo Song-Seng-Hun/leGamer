@@ -1,6 +1,6 @@
 """Small native dialog; executable aliases require a fresh explicit unchecked opt-in."""
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QDialog,QVBoxLayout,QLabel,QLineEdit,QCheckBox,QDialogButtonBox
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QDialog,QVBoxLayout,QLabel,QLineEdit,QCheckBox,QDialogButtonBox
 from ..dataset.mixed import sanitize_game_name
 
 

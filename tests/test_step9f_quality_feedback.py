@@ -24,7 +24,7 @@ def originals(root):
 
 def test_feedback_boundary_validation_and_anticheet_notice(tmp_path):
     repo=Path(__file__).resolve().parents[1];src=str(repo/'src')
-    code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.dataset.feedback,legamer.runtime.feedback_bridge;assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules"
+    code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.dataset.feedback,legamer.runtime.feedback_bridge;assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules and 'PySide6' not in sys.modules"
     r=subprocess.run([sys.executable,'-I','-B','-c',code,src],capture_output=True,text=True);assert r.returncode==0,r.stderr
     for bad in (float('nan'),float('inf'),True):
         with pytest.raises(ValueError):FeedbackEvent('e',0,'hotkey',bad)

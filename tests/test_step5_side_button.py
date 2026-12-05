@@ -24,7 +24,7 @@ class FakeClock:
 
 @pytest.fixture(scope='module')
 def app():
-    from PyQt5.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication
     yield QApplication.instance() or QApplication([])
 
 

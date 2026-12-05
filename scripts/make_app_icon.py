@@ -9,7 +9,7 @@ def main():
     parser.add_argument('--ico',type=Path,default=ROOT/'assets'/'legamer.ico');parser.add_argument('--preview-png',type=Path)
     args=parser.parse_args()
     os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
-    from PyQt5.QtGui import QGuiApplication
+    from PySide6.QtGui import QGuiApplication
     application=QGuiApplication(sys.argv[:1])
     from legamer.ui.icons import ICON_SIZES,app_icon_image,ico_bytes
     args.ico.parent.mkdir(parents=True,exist_ok=True);args.ico.write_bytes(ico_bytes([app_icon_image(n) for n in ICON_SIZES]))
