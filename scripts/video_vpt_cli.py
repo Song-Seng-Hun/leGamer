@@ -9,11 +9,12 @@ def main(mode):
     if mode=='import':
         group=ap.add_mutually_exclusive_group(required=True);group.add_argument('--video',type=Path);group.add_argument('--url')
         ap.add_argument('--game',required=True);ap.add_argument('--output-dir',type=Path,required=True)
-        ap.add_argument('--max-long-side',type=int,default=768);ap.add_argument('--fps',type=int,default=10);ap.add_argument('--cut-threshold',type=float,default=32.)
+        ap.add_argument('--max-long-side',type=int,default=768);ap.add_argument('--fps',type=int,default=None);ap.add_argument('--cut-threshold',type=float,default=32.)
+        ap.add_argument('--frame-stack',type=int,choices=(1,4),default=1)
         args=ap.parse_args()
         from legamer.dataset.video_import import import_video_to_episodes,download_video_url
         path=args.video or download_video_url(args.url,args.output_dir/'_downloads')
-        print(json.dumps(import_video_to_episodes(path,args.output_dir,game_name=args.game,max_long_side=args.max_long_side,fps=args.fps,cut_threshold=args.cut_threshold)));return
+        print(json.dumps(import_video_to_episodes(path,args.output_dir,game_name=args.game,max_long_side=args.max_long_side,fps=args.fps,cut_threshold=args.cut_threshold,frame_stack=args.frame_stack)));return
     ap.add_argument('--data-root',type=Path,required=True);ap.add_argument('--output',type=Path,required=True)
     ap.add_argument('--device',default='cuda');ap.add_argument('--seed',type=int,default=0)
     if mode=='pseudo':

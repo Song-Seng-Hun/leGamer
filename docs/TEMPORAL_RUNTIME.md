@@ -1,0 +1,120 @@
+# Temporal frames and asynchronous runtime
+
+Temporal mode is opt-in: frame_stack=4 with VisionHiT t_patch=4. Existing datasets,
+policy checkpoints and tray flows default to frame_stack=1. No old data is
+rewritten. Temporal vision/action weights need training before agent use.
+
+## Shared observation contract
+
+legamer.core.frame_stack is torch-free. Source frames are uint8 RGB CHW.
+Every clip has four chronological positions spaced50,000,000ns on a grid
+anchored to the first available frame of the current target epoch. Each
+position selects the latest frame with capture/availability no later than that
+position. Startup targets clamp to first availability and replicate the first
+frame: 0000,0001,0012,0123. Capture jitter can repeat a source or defer the newest
+source until the next grid position. Requested grid times, effective startup
+sample times, source capture/availability times and padding are explicit.
+
+RecentFrameStack retains four canonical slots and one pending source; it never
+accumulates raw history. A target-version transition resets it. Shared resize
+uses full-client Pillow bilinear to256x256 before stacking. ObservationAssembler,
+temporal replay, video-import windows and live capture share the selector and
+resize. Dataset clips are [T,C,H,W]; H-nets receives normalized[B,C,T,H,W].
+
+LeGamerWindowDataset(frame_stack=4,tick_stride_range=(1,3),seed=0) reproducibly
+samples model decision intervals50-150ms while clip positions stay50ms apart.
+state.dt measures the selected decision interval. Action labels remain
+consecutive50ms horizon steps. Existing mixed-game weighting is retained. The
+trainer forwards these options to every game dataset and rejects policy/stack
+mismatch. Raw recordings are assembled through the shared selector at loading.
+
+scripts/import_video.py --frame-stack 4 extracts at20Hz; conflicting explicit
+fps is rejected. The legacy default import stays10Hz.
+scripts/train_step9c_multigame.py --frame-stack 4 --tick-stride-range 1 3 ...
+selects temporal VisionHiT. The old portable2D vision checkpoint is incompatible.
+
+## Three-process entrypoint
+
+From the checkout, set PowerShell `$env:PYTHONPATH=(Resolve-Path src).Path`
+(or use an already installed package). Then
+`python -m legamer.runtime.async_pipeline --config host.json --seconds 10`
+loads an explicit host-owned configuration. Factories are module:factory plus
+kwargs. No default desktop target or armed input driver is selected. Structure:
+
+```json
+{
+  "capture":{"factory":"legamer.runtime.async_backends:WindowCaptureSource","kwargs":{"hwnd":123,"pid":42}},
+  "policy":{"factory":"legamer.runtime.async_backends:HNetPolicyBackend","kwargs":{"checkpoint":"E:/models/lm.pt","policy_checkpoint":"E:/models/temporal-policy.pt"}},
+  "actuator":{"factory":"legamer.runtime.async_backends:SafeActuatorBackend","kwargs":{"binding":{"hwnd":123,"pid":42,"geometry":[256,256,0,0],"obs_id":"host","lease_until_ms":123456789},"allow_os_input":false}},
+  "runtime":{"width":256,"height":256,"goal_text":"task","target_version":"host-epoch"}
+}
+```
+
+Supply a future lease using time.monotonic_ns()//1_000_000. Default DryRunDriver
+rejects action execution. A real input run requires explicit allow_os_input=true
+host approval. SafeActuatorBackend supports ui_client_px; raw-count profile
+boundaries remain. WindowCaptureSource uses existing Win32 capture and checks
+PID/focus/visibility/geometry. Changes stop the runtime; a fresh host epoch,
+binding and pipeline are needed to resume.
+
+Capture owns20Hz resize/stacking. The model child alone imports Torch and owns
+GPU weights, mandatory serialized fixed-signature prewarm, Vision/Brain/Action,
+and free-running inference on the newest advanced frame sequence. Prewarm
+restores functional policy/session history while retaining transient graph
+caches. In-capture CUDA failure is fatal; discard the model process. Plan SHM
+contains core ActionChunk intent, source sequence and produced time. Images and
+plans never build a queue behind a slow model.
+
+The actuator polls the latest plan, replaces the unused suffix through existing
+ChunkExecutionController, and hands one microstep per50ms. Fresh host dispatch
+time plus5ms lead lets controller validation complete before the microstep.
+Existing lateness/lease/geometry checks, held/tap compilation and owned-only
+release remain. Model intent cannot replace host bindings. Actual actuator
+state feeds back through a bounded SHM slot.
+
+The actuator enforces400ms validity from the earlier of plan production and
+the newest capture actually included in its clip. A fresh plan from an older
+capture is rejected before installation; fresh production cannot refresh stale
+observations. Expiry, a failed child, rejected step or explicit stop sets STOP
+and releases owned inputs. A late model cannot publish after STOP. There are
+three actual spawn children and three double-buffered SharedMemory blocks for
+frame/plan/state, with bounded lock waits. Diagnostics/history are bounded.
+Each child checks multiprocessing.parent_process().is_alive() on its loop and
+after blocking capture/prewarm/inference before publishing. Parent death sets
+STOP and invokes existing actuator-owned cleanup. Stop/ready/cleanup are
+monotone shared-byte signals with3ms polling, avoiding multiprocessing.Event
+notify waits on a dead parent. Orphan children discard diagnostic feeder joins.
+Parent joins are bounded, terminate only owned remaining children, and unlink
+all blocks. cleanup_confirmed requires an actuator acknowledgment after
+successful owned-input cleanup. Forced actuator termination leaves release
+unconfirmed. A new pipeline is required to rearm after STOP.
+
+The tray recording/UI path retains its existing I/O process contract because
+UI changes are outside this task. The explicit CLI is the new temporal
+inference/execution entrypoint.
+
+## Verification scope
+
+Runtime tests use actual spawn/SharedMemory, fake capture/slow or crashing
+policy, and existing SafeExecutionController with fake input driver. They check
+overwrite, replacement, continuation, deadman, raised/hard model crashes,
+foreign-held preservation and SHM/process cleanup. H-nets GPU tests separately
+check temporal still/clip/carry/delta/reset parity. Fake-backend evidence does
+not establish live desktop capture, OS injection, model-runtime GPU integration,
+training quality or checkpoint migration.
+
+
+A completed four-step chunk does not implicitly release held inputs. The pure
+executor retains DOWN across KEEP/empty suffixes for smooth continuation; UP,
+ALL_RELEASED, tap deadlines, takeover/lease/STOP/deadman release through the
+existing owned ledger. The actuator keeps polling tap cleanup after the suffix
+ends. No additional policy steps execute after exhaustion. Parent-death tests
+use a real hard-terminated owned host and safe fake input driver; they require
+owned-LMB release within400ms, foreign-A preservation, all child exits and all
+Windows SHM names removed. A stale-capture/fresh-production test separately
+checks the actuator's observation-age gate.
+
+Live direct256 and recording/video768-intermediate paths preserve geometry and
+normalized cursor coordinates; resampling/codec softness can differ. No pixel
+augmentation or training change is included. The causal grid's possible0-50ms
+newest-source delay remains intentional and explicit in source metadata.

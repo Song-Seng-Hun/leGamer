@@ -102,6 +102,14 @@ class ReplayEnv:
             count+=1
         if count!=len(self.frames): raise ValueError('missing video frames')
 
+    def temporal_observations(self,*,frame_stack=4,frame_size=(256,256)):
+        """Decode recordings/video through the same bounded live frame contract."""
+        from ..core.frame_stack import RecentFrameStack
+        ring=RecentFrameStack(frame_stack,frame_size=frame_size)
+        for row,obs in zip(self.frames,self.observations()):
+            clip=ring.push(obs.image,capture_ns=row['capture_ns'],available_ns=row['available_ns'],frame_seq=row['frame_seq'],frame_id=row['frame_id'],target_version=row['target_version'])
+            yield dict(clip,episode_id=self.episode_id,goal_text=obs.goal_text)
+
     def validate(self):
         if self.source_kind in ('window_capture','video_import','teacher_adapter','lumine2_import')+DISTILL_SOURCES:
             count=sum(1 for _ in self.observations())

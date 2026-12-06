@@ -187,8 +187,11 @@ class HNetBCPolicy(nn.Module):
         if mem_placement not in ('pre_center','post_center'):raise ValueError('invalid memory placement')
         self.mem_placement=mem_placement
         self.vision_backend=vision_backend
+        if isinstance(vision_cfg,dict):vision_cfg=VisionHiTConfig(**dict({'d_lv3':d},**vision_cfg))
         self.vision=LearnedHiTPrecisionBridge(d) if vision_backend=='hit_learned' else HiTPrecisionBridge(d) if vision_backend=='hit_precision' else ConvVisionBridge(d) if vision_backend=='conv_precision' else VisionHiTEncoder(vision_cfg or VisionHiTConfig(patch_size=32,d_lv1=64,d_lv2=96,d_lv3=d,
             heads_lv1=4,heads_lv2=4,heads_lv3=16,num_slots=2,window_size=2,ffn_mult=2.))
+        self.frame_stack=self.vision.cfg.t_patch if vision_backend=='hit' else 1
+        self.frame_size=self.vision.cfg.img_hw if vision_backend=='hit' else None
         self.vision_adapter=CentralPrefixAdapter(d)
         action_cfg=ActionHNetConfig(d_center=d,hidden_dim=64,horizon=horizon)
         if action_profile=="game_raw_counts":action_cfg=replace(action_cfg,profiles=(action_profile,))
@@ -196,7 +199,7 @@ class HNetBCPolicy(nn.Module):
         self.action.decoder.condition=NormalizedCondition(2*d,self.action.cfg.hidden_dim)
         self.fusion=PlatonSlotFusion(d)
         self.session=BoundedSession(self.lm,vision_adapter=self.vision_adapter,action_model=self.action,
-                                      platon_fusion=self.fusion,max_center_tokens=max_center_tokens)
+                                      platon_fusion=self.fusion,max_center_tokens=max_center_tokens,use_cuda_graph=False)
 
         if vision_backend=='hit':
             self.goal_embedding=nn.Embedding(258,64);self.goal_projection=nn.Linear(64,d)
@@ -222,10 +225,30 @@ class HNetBCPolicy(nn.Module):
         self.session.reset();self.mem_state=self.memory.reset_state();self._binding=None;self._last_decision=None;self._goal_text=None
         self._context_start_ns=None if reason in ('window_change','user_takeover','source_change','discontinuity') else 0
         self._seen=OrderedDict();self.reset_count+=1;self.reset_history.append(reason);self.last_timings={}
+        self._vision_state=None;self._last_clip=None
 
     def detach_memory(self):
         self.session.detach()
         if self.mem_state is not None:self.mem_state=self.mem_state.detach()
+
+    @torch.no_grad()
+    def prewarm(self,sample,*,steps=12):
+        """Warm fixed signatures without retaining artificial observation history."""
+        if self.training or type(steps) is not int or steps<1:raise ValueError('eval policy and positive warmup budget required')
+        active=self.realtime_accel=='auto' and next(self.parameters()).is_cuda
+        self.session.set_acceleration(active)
+        policy_names=('mem_state','_binding','_last_decision','_goal_text','_context_start_ns','_vision_state','_last_clip','last_timings')
+        saved={name:getattr(self,name) for name in policy_names};saved['_seen']=self._seen.copy()
+        session_names=('session_epoch','revision','event_seq','last_available_at_ms','center_state','text_cache','last_hidden','last_kind','session_mode','raw_cursors','observations','frames','pending_proposals','tape')
+        prior={name:getattr(self.session,name) for name in session_names}
+        try:
+            for i in range(steps):
+                warm=dict(sample,decision_ns=sample['decision_ns']+i*50_000_000,
+                          frame_ids=tuple(f'prewarm:{i}:{j}' for j in range(len(sample['images']))))
+                self.predict_chunk(warm,commit_prefix=self.action.cfg.horizon)
+        finally:
+            for name,value in saved.items():setattr(self,name,value)
+            for name,value in prior.items():setattr(self.session,name,value)
 
     @contextmanager
     def memory_chunk(self):
@@ -305,6 +328,12 @@ class HNetBCPolicy(nn.Module):
         available=sample.get('frame_available_ns',(self._context_start_ns,)*len(sample['frame_ids']))
         eligible=[i for i,fid in enumerate(sample['frame_ids']) if fid is not None and versions[i]==sample.get('target_version',versions[i]) and available[i]>=self._context_start_ns]
         new=[i for i in eligible if sample['frame_ids'][i] not in self._seen]
+        temporal_indices=None
+        if self.frame_stack>1:
+            if sample.get('frame_stack')!=self.frame_stack or len(sample['images'])!=self.frame_stack:raise ValueError('temporal sample/policy frame-stack mismatch')
+            temporal_indices=([eligible[0]]*(self.frame_stack-len(eligible))+eligible[-self.frame_stack:]) if eligible else []
+            clip_key=tuple(sample['frame_ids'][i] for i in temporal_indices)
+            new=eligible if temporal_indices and clip_key!=self._last_clip else []
         # A repeated frame ID is not a new observation. Stateless resets naturally
         # ingest the whole four-frame tape; persistent sessions ingest only new IDs.
         images=torch.as_tensor(sample['images'],device=device,dtype=torch.float32)/255.
@@ -320,6 +349,11 @@ class HNetBCPolicy(nn.Module):
                     previous=[max((j for j in eligible if j<i),default=i) for i in unique]
                     packet=self.vision(images[unique],goal,state.cursor_uv,context,state.cursor_visible,previous_images=images[previous])
                 else:packet=self.vision(images[unique],goal,state.cursor_uv,context,state.cursor_visible)
+            elif self.frame_stack>1:
+                clip=images[temporal_indices].permute(1,0,2,3).unsqueeze(0)
+                packet,self._vision_state=self.vision.encode_stream_step(clip,self._vision_state,frame_id=at_ms,
+                    use_cuda_graph=None if active else False)
+                self._last_clip=clip_key
             else:packet=self.vision(images[unique])
             tokens=self.vision_adapter.project_vision(packet).reshape(1,-1,self.lm.cfg.center.dim)
         else:tokens=self.fusion.modal_idle['vision'].view(1,1,-1)

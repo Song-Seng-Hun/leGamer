@@ -94,13 +94,16 @@ def _decoded_video(path,exe,width,height,fps):
         process.wait(timeout=10)
 
 
-def import_video_to_episodes(video_path,output_root,*,game_name,max_long_side=768,fps=10,cut_threshold=32.0,
-                             min_segment_frames=16,max_segment_frames=1200,profile='ui_client_px',ffmpeg=None):
+def import_video_to_episodes(video_path,output_root,*,game_name,max_long_side=768,fps=None,cut_threshold=32.0,
+                             min_segment_frames=16,max_segment_frames=1200,profile='ui_client_px',ffmpeg=None,frame_stack=1):
     """Decode incrementally, spool each scene on disk, publish marker only after verification.
 
     Source time is retained in provenance; episode-local ns/20Hz decision ticks restart
     at each cut. Tiny scenes/tails are counted and dropped, never joined across a cut.
     """
+    if frame_stack not in (1,4):raise ValueError('frame_stack must be1 or4')
+    fps=(20 if frame_stack==4 else 10) if fps is None else fps
+    if frame_stack==4 and fps!=20:raise ValueError('temporal4 video extraction requires20Hz')
     source=Path(video_path).resolve()
     if not source.is_file():raise FileNotFoundError(source)
     ActionProfile(profile)
@@ -128,7 +131,8 @@ def import_video_to_episodes(video_path,output_root,*,game_name,max_long_side=76
                 pending.append(image)
                 if len(pending)>=min_segment_frames:
                     segment=_VideoSegment(root,ffmpeg=exe,width=w,height=h,fps=fps,profile=profile,
-                                          provenance=dict(source_path=str(source),source_sha256=source_hash,source_start_frame=start,sampled_fps=fps))
+                                          provenance=dict(source_path=str(source),source_sha256=source_hash,source_start_frame=start,sampled_fps=fps),
+                                          info_updates=dict(frame_stack=4,frame_period_ns=50_000_000) if frame_stack==4 else None)
                     for frame in pending:segment.append(frame)
                     pending=[]
             else:segment.append(image)

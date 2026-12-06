@@ -8,18 +8,37 @@ import pyarrow.parquet as pq
 from ..core.codec import ActionState,ActionStep,CHANNELS
 from ..core.schema import FrameRecord,ns
 from .replay import ReplayEnv,list_episodes,DISTILL_SOURCES
+from ..core.frame_stack import select_frame_stack,FRAME_PERIOD_NS,resize_frame
 
 
 class ObservationAssembler:
-    def __init__(self,offsets_ns=(-150_000_000,-100_000_000,-50_000_000,0)):
+    def __init__(self,offsets_ns=(-150_000_000,-100_000_000,-50_000_000,0),*,frame_stack=1,frame_size=None):
         if not offsets_ns or any(type(x) is not int or x>0 for x in offsets_ns) or tuple(sorted(set(offsets_ns)))!=tuple(offsets_ns):
             raise ValueError('ordered unique causal offsets required')
         self.offsets_ns=tuple(offsets_ns)
+        if frame_stack not in (1,4):raise ValueError('frame_stack must be1 or4')
+        self.frame_stack=frame_stack
+        self.frame_size=frame_size
 
     def assemble(self,episode_id,decision_ns,frames,get_image,*,goal_text='',state=None):
         ns(decision_ns)
         frames=tuple(frames)
         if any(r.episode_id!=episode_id for r in frames): raise ValueError('cross-episode frame candidates')
+        if self.frame_stack==4:
+            eligible=sorted((r for r in frames if r.available_ns<=decision_ns),key=lambda r:(r.available_ns,r.frame_seq))
+            if not eligible:raise ValueError('no causally available frame')
+            # A target/window transition starts a fresh temporal episode.
+            start=len(eligible)-1
+            while start and eligible[start-1].target_version==eligible[-1].target_version:start-=1
+            rows,requested,targets,pad=select_frame_stack(eligible[start:],decision_ns)
+            images=[resize_frame(get_image(r.frame_id),self.frame_size) for r in rows]
+            if any(x.dtype!=np.uint8 or x.ndim!=3 or x.shape[0]!=3 or x.shape!=images[0].shape for x in images):raise ValueError('matching uint8 CHW frames required')
+            return dict(episode_id=episode_id,decision_ns=decision_ns,images=np.stack(images),frame_ids=tuple(r.frame_id for r in rows),
+                        frame_pad_mask=np.array(pad,dtype=bool),frame_age_ns=np.array([t-r.capture_ns for t,r in zip(targets,rows)],dtype=np.int64),
+                        frame_available_ns=tuple(r.available_ns for r in rows),frame_capture_ns=tuple(r.capture_ns for r in rows),
+                        frame_target_versions=tuple(r.target_version for r in rows),target_version=rows[-1].target_version,
+                        frame_requested_ns=requested,frame_sample_ns=targets,frame_period_ns=FRAME_PERIOD_NS,frame_stack=4,
+                        goal_text=goal_text,state=state or ActionState(supported=(True,)+(False,)*62))
         ordered=sorted(frames,key=lambda r:(r.available_ns,r.frame_seq))
         images=[]; ids=[]; pad=[]; age=[]; available=[]; versions=[]; previous=None;image_shape=None
         for delta in self.offsets_ns:
@@ -67,10 +86,12 @@ class LeGamerWindowDataset:
     Episode-local decode is sequential on a cache miss, then reused under an LRU
     byte bound. This Step2 does not claim indexed random seek for very long media.
     """
-    def __init__(self,root,*,split,horizon=4,cache_bytes=128*1024*1024,ffmpeg=None):
+    def __init__(self,root,*,split,horizon=4,cache_bytes=128*1024*1024,ffmpeg=None,frame_stack=1,tick_stride_range=(1,1),seed=0,frame_size=(256,256)):
         if split not in ('train','eval') or horizon not in (4,8): raise ValueError('invalid split/horizon')
         self.root=Path(root); self.split=split; self.horizon=horizon
-        self.assembler=ObservationAssembler(); self.cache=DecodedFrameCache(cache_bytes)
+        self.assembler=ObservationAssembler(frame_stack=frame_stack,frame_size=frame_size if frame_stack==4 else None); self.cache=DecodedFrameCache(cache_bytes)
+        if len(tick_stride_range)!=2 or any(type(x) is not int or x<1 for x in tick_stride_range) or tick_stride_range[1]<tick_stride_range[0]:raise ValueError('ordered positive tick stride range required')
+        self.tick_stride_range=tuple(tick_stride_range);rng=np.random.default_rng(seed);self.tick_dt={}
         self.episodes={}; self.index=[]
         names={f.name for f in fields(FrameRecord)}
         for eid in list_episodes(self.root):
@@ -117,7 +138,11 @@ class LeGamerWindowDataset:
             self.episodes[eid]=dict(replay=replay,signals=signals,terminal_ns=terminal,
                 frame_records=tuple(FrameRecord(**{k:r[k] for k in names}) for r in replay.frames),
                 image_index={r['frame_id']:i for i,r in enumerate(replay.frames)})
-            self.index.extend((eid,i) for i in range(len(signals)))
+            tick=0;previous=None
+            while tick<len(signals):
+                if frame_stack==1 or any(r['available_ns']<=signals[tick]['decision_ns'] for r in replay.frames):
+                    self.index.append((eid,tick));self.tick_dt[eid,tick]=FRAME_PERIOD_NS if previous is None else signals[tick]['decision_ns']-signals[previous]['decision_ns'];previous=tick
+                tick+=int(rng.integers(tick_stride_range[0],tick_stride_range[1]+1))
         self.episode_ids=list(self.episodes)
         if not self.index: raise ValueError('no episodes in requested split')
 
@@ -148,7 +173,7 @@ class LeGamerWindowDataset:
         state=ActionState(profile=episode['replay'].meta.profile,cursor_uv=cursor,cursor_position_valid=cursor_valid,cursor_visible=bool(latest and latest.get('cursor_visible',True)),
                           width=latest.get('client_width',256) if latest else 256,height=latest.get('client_height',256) if latest else 256,held=held,owned=held,
                           supported=tuple(row['supported']) if replay_video else tuple(row['supported']) if known else (False,)*63 if window else (True,)+(False,)*62,
-                          kind='SOURCE_MISSING' if window and not known else 'STATE',last_executed=(0.,0.,0.))
+                          kind='SOURCE_MISSING' if window and not known else 'STATE',last_executed=(0.,0.,0.),dt=self.tick_dt[eid,tick]/1e9)
         sample=self.assembler.assemble(eid,decision,frames,lambda fid:self.frame_image(eid,fid),
             goal_text=episode['replay'].frames[0]['goal_text'],state=state)
         steps=[]; mask=[]

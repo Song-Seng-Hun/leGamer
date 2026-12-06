@@ -34,6 +34,17 @@ class ChunkExecutionController:
     def reject_last_step(self):
         if self.last_step is not None:self.executed_steps-=1
         self.invalidate()
+    def replace_chunk(self,proposal,obs_sample,*,current_frame=None,count_call=True):
+        """Install the latest asynchronous plan; discard its predecessor suffix."""
+        k=proposal.commit_prefix
+        if type(k) is not int or not 1<=k<=min(self.commit_prefix,len(proposal.steps)):raise ValueError('invalid predicted commit prefix')
+        if proposal.profile!=getattr(obs_sample.get('state'),'profile',PROFILE):raise ValueError('predicted action profile differs from observation')
+        steps=tuple(ActionStep(s.step_id,s.offset_ms,s.dx,s.dy,tuple(s.commands),s.wheel_y,s.text,s.kind) for s in proposal.steps[:k])
+        if any(s.offset_ms!=i*50 for i,s in enumerate(steps)):raise ValueError('chunk runner requires offsets0,50,... milliseconds')
+        self.pending.clear();self.pending.extend(steps);self.start_goal=obs_sample.get('goal_text','')
+        self.start_frame=np.array(current_frame,copy=True) if self.scene_change_threshold is not None else None
+        self.index=0;self.last_step=None;self.pending_reason=None
+        if count_call:self.brain_calls+=1
     def next_step(self,obs_sample,*,current_frame=None,goal_text=None):
         goal=obs_sample.get('goal_text','') if goal_text is None else goal_text
         if not isinstance(goal,str):raise ValueError('goal text must be a string')
@@ -54,12 +65,7 @@ class ChunkExecutionController:
             started=time.perf_counter();self.brain_calls+=1
             proposal=self.predict_chunk(dict(obs_sample,goal_text=goal),commit_prefix=self.commit_prefix)
             latency=(time.perf_counter()-started)*1000
-            k=proposal.commit_prefix
-            if type(k) is not int or not 1<=k<=min(self.commit_prefix,len(proposal.steps)):raise ValueError('invalid predicted commit prefix')
-            if proposal.profile!=getattr(obs_sample.get('state'),'profile',PROFILE):raise ValueError('predicted action profile differs from observation')
-            steps=tuple(ActionStep(s.step_id,s.offset_ms,s.dx,s.dy,tuple(s.commands),s.wheel_y,s.text,s.kind) for s in proposal.steps[:k])
-            if any(s.offset_ms!=i*50 for i,s in enumerate(steps)):raise ValueError('chunk runner requires offsets0,50,... milliseconds')
-            self.pending.extend(steps);self.start_goal=goal;self.start_frame=np.array(frame,copy=True) if self.scene_change_threshold is not None else None;self.index=0
+            self.replace_chunk(proposal,dict(obs_sample,goal_text=goal),current_frame=frame,count_call=False)
         step=self.pending.popleft();index=self.index;self.index+=1;self.last_step=step;self.executed_steps+=1;self.pending_reason=None
         return step,dict(reused_chunk=reused,chunk_step_index=index,interrupt_reason=reason,brain_latency_ms=latency,**self.stats())
     def stats(self):

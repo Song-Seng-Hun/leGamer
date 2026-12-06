@@ -27,6 +27,8 @@ def main():
     ap.add_argument('--use-quality-weights',action='store_true',help='Fine-tune using optional feedback sidecars; excludes negative ticks')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--frame-stack',type=int,choices=(1,4),default=1)
+    ap.add_argument('--tick-stride-range',type=int,nargs=2,default=(1,1))
     args = ap.parse_args()
 
     import torch
@@ -34,7 +36,8 @@ def main():
     from legamer.adapters.trainer import MixedGameTrainer
 
     torch.manual_seed(args.seed)
-    policy = HNetBCPolicy.from_checkpoint(args.checkpoint, device=args.device)
+    if args.frame_stack==4 and args.vision_checkpoint is not None:ap.error('temporal4 uses VisionHiT weights; the legacy portable2D vision checkpoint is incompatible')
+    policy = HNetBCPolicy.from_checkpoint(args.checkpoint, device=args.device,**(dict(vision_backend='hit',vision_cfg=dict(t_patch=4)) if args.frame_stack==4 else {}))
     if args.vision_checkpoint is not None:
         from legamer.adapters.vpt import load_vision_checkpoint
         load_vision_checkpoint(policy.vision, args.vision_checkpoint)
@@ -50,6 +53,7 @@ def main():
         seed=args.seed,
         use_quality_weights=args.use_quality_weights,
         use_voice_goals=args.use_voice_goals,
+        frame_stack=args.frame_stack,tick_stride_range=tuple(args.tick_stride_range),
     )
     history = []
     for step in range(1, args.steps + 1):

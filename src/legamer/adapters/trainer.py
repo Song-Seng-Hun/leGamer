@@ -77,6 +77,8 @@ class MixedGameTrainer:
         use_quality_weights=False,
         exclude_negative=True,
         max_quality_weight=3.0,
+        frame_stack=None,
+        tick_stride_range=(1,1),
     ):
         if stage not in CURRICULUM_STAGES:
             raise ValueError(f'stage must be one of {CURRICULUM_STAGES}')
@@ -87,6 +89,10 @@ class MixedGameTrainer:
         self.recon_weight = float(recon_weight)
         self.grad_clip = float(grad_clip)
         self.rng = np.random.default_rng(seed)
+        temporal=getattr(policy,'frame_stack',1)
+        frame_stack=temporal if frame_stack is None else frame_stack
+        if frame_stack!=temporal:raise ValueError('dataset frame_stack must match policy temporal patch')
+        self.frame_stack=frame_stack;self.tick_stride_range=tuple(tick_stride_range)
 
         roots = discover_game_roots(data_root) if isinstance(data_root, (str, Path)) else dict(data_root)
         self.mixed = MixedGameDataset(
@@ -107,6 +113,8 @@ class MixedGameTrainer:
                 horizon=policy.action.cfg.horizon,
                 cache_bytes=cache_bytes,
                 ffmpeg=ffmpeg,
+                frame_stack=frame_stack,tick_stride_range=tick_stride_range,seed=seed,
+                frame_size=getattr(policy,'frame_size',None) or (256,256),
             )
             self.datasets[game] = ds
             if self.use_voice_goals:

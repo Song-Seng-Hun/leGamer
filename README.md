@@ -19,6 +19,10 @@
 - **Two-Process Low-RAM Runtime**: A lightweight, `torch`-free **CPU I/O Owner** (capture, raw input, recording, safety STOP/takeover, execution) separated from the **GPU Policy Process** — designed from day one for consumer hardware (e.g., 16GB RAM / 6GB VRAM).
 - **Model-Agnostic Core**: Core package has zero dependency on any specific neural architecture. Plug in models such as [H-nets](https://github.com/Song-Seng-Hun/H-nets) or your own policy via thin adapters.
 
+Temporal4 inference has an explicit three-process Capture/Model/Actuator
+entrypoint with latest-wins shared memory. See [temporal runtime](docs/TEMPORAL_RUNTIME.md)
+for dataset flags, shape/timestamp contracts and backend configuration.
+
 ---
 
 ## Architecture at a Glance
