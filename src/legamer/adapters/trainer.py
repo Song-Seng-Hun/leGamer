@@ -40,7 +40,8 @@ def compute_joint_step_loss(policy, sample, *, recon_weight=0.1, quality_weight=
     """
     import torch
     action_out = policy.loss(sample)
-    action_loss = action_out['loss']
+    policy_loss=action_out['loss']
+    action_loss = action_out.get('action_loss',policy_loss)
     recon_loss = action_loss.new_zeros(())
     if recon_weight > 0.0 and hasattr(policy.vision, 'reconstruction_loss'):
         images = sample['images']
@@ -48,8 +49,10 @@ def compute_joint_step_loss(policy, sample, *, recon_weight=0.1, quality_weight=
         latest = torch.as_tensor(images[-1:], device=action_loss.device, dtype=torch.float32) / 255.0
         recon_out = policy.vision.reconstruction_loss(latest, weight=float(recon_weight))
         recon_loss = recon_out['loss']
-    total = action_loss + recon_loss if quality_weight == 1.0 else quality_weight * action_loss + recon_loss
-    return dict(loss=total, action_loss=action_loss, recon_loss=recon_loss, action_out=action_out)
+    total = policy_loss + recon_loss if quality_weight == 1.0 else quality_weight * policy_loss + recon_loss
+    result=dict(loss=total,action_loss=action_loss,recon_loss=recon_loss,action_out=action_out)
+    if 'talk_loss' in action_out:result['talk_loss']=action_out['talk_loss']
+    return result
 
 
 class MixedGameTrainer:
@@ -78,11 +81,15 @@ class MixedGameTrainer:
         exclude_negative=True,
         max_quality_weight=3.0,
         frame_stack=None,
+        architecture=None,
         tick_stride_range=(1,1),
     ):
         if stage not in CURRICULUM_STAGES:
             raise ValueError(f'stage must be one of {CURRICULUM_STAGES}')
         self.policy = policy
+        actual_architecture=getattr(policy,'architecture','legacy')
+        if architecture is not None and architecture!=actual_architecture:raise ValueError('trainer/policy architecture mismatch')
+        self.architecture=actual_architecture
         self.policy.lm.requires_grad_(False).eval()
         self.stage = stage
         self.drop_prob = drop_prob
@@ -205,6 +212,7 @@ class MixedGameTrainer:
             recon_loss=float(out['recon_loss'].detach()),
             grad_norm=grad_norm,
             skipped=skipped,
+            **({'talk_loss':float(out['talk_loss'].detach())} if 'talk_loss' in out else {}),
             **({'quality_weight':sample['quality_weight']} if self.use_quality_weights else {}),
         )
 

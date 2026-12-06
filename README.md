@@ -25,6 +25,9 @@ for dataset flags, shape/timestamp contracts and backend configuration.
 
 ---
 
+[Unified Haru training/runtime](docs/UNIFIED_HARU.md) provides a single-center
+Vision/State tick with full-context S16 Action and optional conditional AR Talk.
+
 ## Architecture at a Glance
 
 ```text

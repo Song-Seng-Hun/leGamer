@@ -12,6 +12,7 @@ from ..dataset.voice_goals import read_episode_goals,resolve_dialogue_for_tick
 
 class JointDialogueTrainer:
     def __init__(self,policy,data_root,*,dialogue_jsonl=None,dialogue_ratio=0.,lora_rank=4,lora_alpha=8.,text_weight=1.,speak_weight=1.,max_bytes=512,lr=3e-4,seed=0,**game_kwargs):
+        if getattr(policy,'architecture','legacy')!='legacy':raise ValueError('JointDialogueTrainer owns legacy text events; unified_haru uses policy.loss talk targets')
         if not math.isfinite(dialogue_ratio) or not 0<=dialogue_ratio<=1 or not all(math.isfinite(x) and x>=0 for x in (text_weight,speak_weight)):raise ValueError('valid dialogue ratio and loss weights required')
         if dialogue_ratio>0 and dialogue_jsonl is None:raise ValueError('positive dialogue_ratio requires a chat JSONL')
         from .trainer import MixedGameTrainer

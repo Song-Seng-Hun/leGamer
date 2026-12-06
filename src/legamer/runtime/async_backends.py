@@ -23,12 +23,12 @@ class WindowCaptureSource:
 
 
 class HNetPolicyBackend:
-    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256):
+    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8):
         import torch
         from ..adapters.hnets import HNetBCPolicy
         config=dict(vision_config or {});config.setdefault('t_patch',4)
-        self.torch=torch;self.device=device
-        self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=device,horizon=horizon,vision_cfg=config,vision_backend='hit',max_center_tokens=max_center_tokens).eval()
+        self.torch=torch;self.device=device;self.last_talk=None;self.generate_talk=generate_talk;self._talk_sample=None
+        self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=device,horizon=horizon,vision_cfg=config,vision_backend='hit',architecture=architecture,max_center_tokens=max_center_tokens,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes).eval()
         if self.policy.frame_stack!=4:raise ValueError('async backend requires temporal4 policy')
         if policy_checkpoint is not None:
             state=torch.load(policy_checkpoint,map_location='cpu',weights_only=False)
@@ -38,9 +38,19 @@ class HNetPolicyBackend:
     def prewarm(self,sample):
         with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):self.policy.prewarm(sample)
     def predict_chunk(self,sample,*,commit_prefix):
-        with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):chunk=self.policy.predict_chunk(sample,commit_prefix=commit_prefix)
+        with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):chunk=self.policy.predict_chunk(sample,commit_prefix=commit_prefix,generate_talk=False)
+        self.last_talk=None
+        self._talk_sample={k:sample[k] for k in ('goal_text','talk_prompt_ids') if k in sample} if self.generate_talk else None
         steps=tuple(ActionStep(s.step_id,s.offset_ms,s.dx,s.dy,tuple(s.commands),s.wheel_y,s.text,s.kind) for s in chunk.steps)
         return ActionChunk(chunk.chunk_id,steps,chunk.commit_prefix,profile=sample['state'].profile)
+    def after_plan_publish(self):
+        """Run optional AR only after the model worker has published ready action."""
+        sample=self._talk_sample;self._talk_sample=None
+        if sample is None:return
+        with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):
+            talk=self.policy.readout_talk(sample)
+        self.policy.last_talk=talk;ids=talk['generated_ids'].cpu().tolist()[0]
+        self.last_talk=dict(ids=ids,text=bytes(ids).decode('utf8',errors='replace'))
     def close(self):self.policy=None
 
 

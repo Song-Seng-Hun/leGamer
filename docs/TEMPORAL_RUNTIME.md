@@ -44,7 +44,7 @@ kwargs. No default desktop target or armed input driver is selected. Structure:
 ```json
 {
   "capture":{"factory":"legamer.runtime.async_backends:WindowCaptureSource","kwargs":{"hwnd":123,"pid":42}},
-  "policy":{"factory":"legamer.runtime.async_backends:HNetPolicyBackend","kwargs":{"checkpoint":"E:/models/lm.pt","policy_checkpoint":"E:/models/temporal-policy.pt"}},
+  "policy":{"factory":"legamer.runtime.async_backends:HNetPolicyBackend","kwargs":{"architecture":"unified_haru","checkpoint":"E:/models/lm.pt","policy_checkpoint":"E:/models/temporal-policy.pt"}},
   "actuator":{"factory":"legamer.runtime.async_backends:SafeActuatorBackend","kwargs":{"binding":{"hwnd":123,"pid":42,"geometry":[256,256,0,0],"obs_id":"host","lease_until_ms":123456789},"allow_os_input":false}},
   "runtime":{"width":256,"height":256,"goal_text":"task","target_version":"host-epoch"}
 }
@@ -118,3 +118,8 @@ Live direct256 and recording/video768-intermediate paths preserve geometry and
 normalized cursor coordinates; resampling/codec softness can differ. No pixel
 augmentation or training change is included. The causal grid's possible0-50ms
 newest-source delay remains intentional and explicit in source metadata.
+
+The example selects new unified_haru learned weights explicitly. Temporal policy
+checkpoints saved before Haru unification require policy kwargs
+`"architecture":"legacy"` with their matching vision configuration. Loading
+never falls back between architectures after a key/shape mismatch.

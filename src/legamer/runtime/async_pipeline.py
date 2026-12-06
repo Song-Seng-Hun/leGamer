@@ -182,6 +182,11 @@ def _model_loop(backend,config,slots,stop,ready,events,counters):
         plans.write(json.dumps(dict(chunk=encode_chunk(proposal),produced_ns=produced,observation_capture_ns=sample['frame_capture_ns'][-1],frame_seq=sample['frame_seq'],target_version=config.target_version),allow_nan=False).encode())
         counters[1]+=1;seen=seq;previous=decision
         _emit(events,'model','plan',frame_seq=sample['frame_seq'],produced_ns=produced)
+        after_publish=getattr(backend,'after_plan_publish',None)
+        if after_publish is not None:after_publish()
+        if not _running(stop):break
+        talk=getattr(backend,'last_talk',None)
+        if talk is not None:_emit(events,'model','talk',frame_seq=sample['frame_seq'],action_produced_ns=produced,**talk)
 
 
 def _actuator_loop(backend,config,slots,stop,ready,events,counters):

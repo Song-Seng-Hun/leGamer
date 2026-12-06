@@ -175,9 +175,16 @@ class HNetBCPolicy(nn.Module):
     Frozen text LM stays FP32/eval. Caller uses CUDA FP16 autocast. Synthetic UI
     exposes LMB only; profile conversion is an explicit old-H-nets boundary.
     """
-    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit_learned',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px"):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8):
         super().__init__()
         if action_profile not in ("ui_client_px","game_raw_counts"):raise ValueError("unknown action profile")
+        if architecture not in ('legacy','unified_haru'):raise ValueError('unknown policy architecture')
+        self.architecture=architecture
+        if type(generate_talk) is not bool or type(max_talk_bytes) is not int or not 0<=max_talk_bytes<=256:raise ValueError('bool talk toggle and byte budget0..256 required')
+        if generate_talk and architecture!='unified_haru':raise ValueError('shared-center talk requires unified_haru')
+        self.generate_talk=generate_talk;self.max_talk_bytes=max_talk_bytes
+        if vision_backend is None:vision_backend='hit' if architecture=='unified_haru' else 'hit_learned'
+        if architecture=='unified_haru' and (vision_backend!='hit' or num_mem_tokens):raise ValueError('unified_haru requires direct hit vision and no extra recurrent slots')
         self.input_profile=action_profile
         self.lm=lm.requires_grad_(False).eval()
         if realtime_accel not in ("auto","off"):raise ValueError('realtime_accel must be auto or off')
@@ -188,20 +195,23 @@ class HNetBCPolicy(nn.Module):
         self.mem_placement=mem_placement
         self.vision_backend=vision_backend
         if isinstance(vision_cfg,dict):vision_cfg=VisionHiTConfig(**dict({'d_lv3':d},**vision_cfg))
+        if architecture=='unified_haru':
+            vision_cfg=vision_cfg or VisionHiTConfig(d_lv3=d,t_patch=4)
+            if vision_cfg.t_patch not in (1,4) or vision_cfg.num_slots!=32 or vision_cfg.n_registers!=4:raise ValueError('unified_haru requires tpatch1/4,32 slots,4 registers')
         self.vision=LearnedHiTPrecisionBridge(d) if vision_backend=='hit_learned' else HiTPrecisionBridge(d) if vision_backend=='hit_precision' else ConvVisionBridge(d) if vision_backend=='conv_precision' else VisionHiTEncoder(vision_cfg or VisionHiTConfig(patch_size=32,d_lv1=64,d_lv2=96,d_lv3=d,
             heads_lv1=4,heads_lv2=4,heads_lv3=16,num_slots=2,window_size=2,ffn_mult=2.))
         self.frame_stack=self.vision.cfg.t_patch if vision_backend=='hit' else 1
         self.frame_size=self.vision.cfg.img_hw if vision_backend=='hit' else None
-        self.vision_adapter=CentralPrefixAdapter(d)
-        action_cfg=ActionHNetConfig(d_center=d,hidden_dim=64,horizon=horizon)
+        self.vision_adapter=CentralPrefixAdapter(d,slot_order='row_major' if architecture=='unified_haru' else 'none',keep_first_slot=architecture!='unified_haru')
+        action_cfg=ActionHNetConfig.parallel(d_center=d,hidden_dim=256,horizon=horizon) if architecture=='unified_haru' else ActionHNetConfig(d_center=d,hidden_dim=64,horizon=horizon)
         if action_profile=="game_raw_counts":action_cfg=replace(action_cfg,profiles=(action_profile,))
         self.action=ActionHNet(action_cfg)
-        self.action.decoder.condition=NormalizedCondition(2*d,self.action.cfg.hidden_dim)
-        self.fusion=PlatonSlotFusion(d)
+        if architecture=='legacy':self.action.decoder.condition=NormalizedCondition(2*d,self.action.cfg.hidden_dim)
+        self.fusion=PlatonSlotFusion(d) if architecture=='legacy' else None
         self.session=BoundedSession(self.lm,vision_adapter=self.vision_adapter,action_model=self.action,
-                                      platon_fusion=self.fusion,max_center_tokens=max_center_tokens,use_cuda_graph=False)
+                                      platon_fusion=self.fusion,enable_platon=architecture=='legacy',max_center_tokens=max_center_tokens,use_cuda_graph=False)
 
-        if vision_backend=='hit':
+        if vision_backend=='hit' and architecture=='legacy':
             self.goal_embedding=nn.Embedding(258,64);self.goal_projection=nn.Linear(64,d)
             self.spatial_keys=nn.Linear(5,64);self.spatial_query=nn.Linear(d+64,64);self.spatial_projection=nn.Linear(64,d)
         else:
@@ -225,7 +235,7 @@ class HNetBCPolicy(nn.Module):
         self.session.reset();self.mem_state=self.memory.reset_state();self._binding=None;self._last_decision=None;self._goal_text=None
         self._context_start_ns=None if reason in ('window_change','user_takeover','source_change','discontinuity') else 0
         self._seen=OrderedDict();self.reset_count+=1;self.reset_history.append(reason);self.last_timings={}
-        self._vision_state=None;self._last_clip=None
+        self._vision_state=None;self._last_clip=None;self._last_shared_hidden=None;self.last_talk=None
 
     def detach_memory(self):
         self.session.detach()
@@ -237,7 +247,7 @@ class HNetBCPolicy(nn.Module):
         if self.training or type(steps) is not int or steps<1:raise ValueError('eval policy and positive warmup budget required')
         active=self.realtime_accel=='auto' and next(self.parameters()).is_cuda
         self.session.set_acceleration(active)
-        policy_names=('mem_state','_binding','_last_decision','_goal_text','_context_start_ns','_vision_state','_last_clip','last_timings')
+        policy_names=('mem_state','_binding','_last_decision','_goal_text','_context_start_ns','_vision_state','_last_clip','_last_shared_hidden','last_talk','last_timings')
         saved={name:getattr(self,name) for name in policy_names};saved['_seen']=self._seen.copy()
         session_names=('session_epoch','revision','event_seq','last_available_at_ms','center_state','text_cache','last_hidden','last_kind','session_mode','raw_cursors','observations','frames','pending_proposals','tape')
         prior={name:getattr(self.session,name) for name in session_names}
@@ -278,13 +288,13 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend='hit_learned',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px"):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8):
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel,action_profile=action_profile).to(device)  # No half conversion: lattice weights must stay FP32.
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,architecture=architecture,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel,action_profile=action_profile,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes).to(device)  # No half conversion: lattice weights must stay FP32.
         model.reset_memory();model.source_step=checkpoint['step']
         return model
 
@@ -300,7 +310,29 @@ class HNetBCPolicy(nn.Module):
         values=dict(vars(state)); values['profile']=self.action.cfg.profiles[0]
         return HActionState(**values)
 
+    def _unified_features(self,sample):
+        started=self._clock();device=next(self.parameters()).device
+        active=self.realtime_accel=='auto' and device.type=='cuda' and not self.training and not torch.is_grad_enabled()
+        if active!=self.session.accel_active:
+            self.reset_memory('execution_mode');self.session.set_acceleration(active)
+        at_ms=self._lifecycle(sample);state=self._state(sample['state'])
+        ids=torch.tensor([list(sample.get('goal_text','').encode('utf8')) or [256]],device=device,dtype=torch.long)
+        goal=self.goal_projection(self.goal_text_projection(self.lm.embed(ids).mean(1))).unsqueeze(1)*.1
+        images=torch.as_tensor(sample['images'],device=device,dtype=torch.float32)/255.
+        if self.frame_stack==4:
+            if sample.get('frame_stack')!=4 or images.shape[0]!=4:raise ValueError('temporal4 sample required')
+            image=images.permute(1,0,2,3).unsqueeze(0)
+        else:image=images[-1:]
+        mark=self._clock()
+        packet,self._vision_state=self.vision.encode_stream_step(image,self._vision_state,frame_id=at_ms,use_cuda_graph=None if active else False)
+        vision_ms=(self._clock()-mark)*1000;mark=self._clock()
+        out=self.session.step_parallel(packet,state,self.session.stamp(at_ms,source='window',frame_seq=at_ms,target_version=sample.get('target_version','')),decode_action=False,action_state_bias=goal)
+        self._last_shared_hidden=out['hidden']
+        self.last_timings=dict(vision=vision_ms,center=(self._clock()-mark)*1000,memory=0.,action=0.,total=(self._clock()-started)*1000)
+        return out['hidden'],state
+
     def features(self,sample):
+        if self.architecture=='unified_haru':return self._unified_features(sample)
         started=self._clock();device=next(self.parameters()).device
         active=self.realtime_accel=="auto" and device.type=="cuda" and not self.training and not torch.is_grad_enabled()
         if active!=self.session.accel_active:
@@ -406,20 +438,46 @@ class HNetBCPolicy(nn.Module):
         mask=torch.tensor(sample['action_loss_mask'][None],device=device,dtype=torch.bool)
         result=self.action.compute_action_losses(hidden,[state],targets,valid_steps=mask)
         result['central_hidden']=hidden
+        if self.architecture=='unified_haru':
+            result['action_loss']=result['loss']
+            if 'talk_target_ids' in sample:
+                targets=torch.as_tensor(sample['talk_target_ids'],device=device,dtype=torch.long).reshape(1,-1)
+                prompt=torch.as_tensor(sample['talk_prompt_ids'],device=device,dtype=torch.long).reshape(1,-1) if 'talk_prompt_ids' in sample else torch.cat((targets.new_full((1,1),256),targets[:,:-1]),dim=1)
+                talk=self.lm.readout_shared_text(hidden,prompt,target_ids=targets,text_adapter=self.vision_adapter.adapt_text,use_cuda_graph=False)
+                result['talk_loss']=talk['loss'];result['loss']=result['loss']+talk['loss']
         return result
 
     @torch.no_grad()
-    def predict_chunk(self,sample,*,commit_prefix=None):
+    def predict_chunk(self,sample,*,commit_prefix=None,generate_talk=None,talk_prompt_ids=None,max_talk_bytes=None):
+        enabled=self.generate_talk if generate_talk is None else generate_talk
+        if type(enabled) is not bool or (enabled and self.architecture!='unified_haru'):raise ValueError('shared talk requires unified_haru and bool toggle')
         k=self.action.cfg.horizon if commit_prefix is None else commit_prefix
         if type(k) is not int or not 1<=k<=self.action.cfg.horizon:raise ValueError('commit_prefix must be within the action horizon')
         hidden,state=self.features(sample)
         mark=self._clock()
         chunk=self.action.generate_action_chunk(hidden,[state],commit_prefix=k,
-            first_step_only=k==1 and self.session.accel_active)['chunks'][0]
+            first_step_only=k==1 and self.session.accel_active,use_cuda_graph=None if self.session.accel_active else False)['chunks'][0]
         # Native decoding can return the full horizon even for a shorter prefix.
         chunk=replace(chunk,steps=chunk.steps[:k],profile=sample['state'].profile)
         elapsed=(self._clock()-mark)*1000;self.last_timings['action']=elapsed;self.last_timings['total']+=elapsed
+        self.last_talk=None
+        if enabled:
+            mark=self._clock()
+            self.last_talk=self.readout_talk(sample,talk_prompt_ids=talk_prompt_ids,max_talk_bytes=max_talk_bytes)
+            self.last_timings['talk']=(self._clock()-mark)*1000;self.last_timings['total']+=self.last_timings['talk']
         return chunk
+
+    def readout_talk(self,sample,*,talk_prompt_ids=None,max_talk_bytes=None):
+        """AR readout of the latest owned tick; never recompute/advance the center."""
+        if self.architecture!='unified_haru' or self._last_shared_hidden is None:raise ValueError('shared talk requires a completed unified tick')
+        prompt=talk_prompt_ids if talk_prompt_ids is not None else sample.get('talk_prompt_ids',[256]+list(sample.get('goal_text','').encode('utf8')))
+        prompt=torch.as_tensor(prompt,device=self._last_shared_hidden.device,dtype=torch.long)
+        if prompt.ndim==1:prompt=prompt.unsqueeze(0)
+        return self.lm.readout_shared_text(self._last_shared_hidden,prompt,max_new_tokens=self.max_talk_bytes if max_talk_bytes is None else max_talk_bytes,text_adapter=self.vision_adapter.adapt_text,use_cuda_graph=None if self.session.accel_active else False)
+
+    def predict_parallel(self,sample,**kwargs):
+        chunk=self.predict_chunk(sample,**kwargs)
+        return dict(action=chunk,talk=self.last_talk)
 
     @torch.no_grad()
     def predict(self,sample):
