@@ -28,6 +28,10 @@ def main():
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--architecture',choices=('unified_haru','legacy'),default='unified_haru')
+    ap.add_argument('--action-format',choices=('action-v1','action-v2'),default='action-v1')
+    ap.add_argument('--action-profile',choices=('ui_client_px','game_raw_counts'),default='ui_client_px')
+    ap.add_argument('--raw-count-transform',help='Explicit raw-counts:<source> transform for action-v2 FPS')
+    ap.add_argument('--training-capabilities',help='JSON deployment manifest; independent of recorded observer masks')
     ap.add_argument('--frame-stack',type=int,choices=(1,4),default=None)
     ap.add_argument('--tick-stride-range',type=int,nargs=2,default=(1,1))
     args = ap.parse_args()
@@ -39,7 +43,19 @@ def main():
     torch.manual_seed(args.seed)
     args.frame_stack=args.frame_stack or (4 if args.architecture=='unified_haru' else 1)
     if (args.architecture=='unified_haru' or args.frame_stack==4) and args.vision_checkpoint is not None:ap.error('temporal4 uses VisionHiT weights; the legacy portable2D vision checkpoint is incompatible')
-    policy = HNetBCPolicy.from_checkpoint(args.checkpoint,device=args.device,architecture=args.architecture,**(dict(vision_backend='hit',vision_cfg=dict(t_patch=args.frame_stack)) if args.architecture=='unified_haru' or args.frame_stack==4 else {}))
+    motion=None
+    training_capabilities=None
+    if args.action_format=='action-v2':
+        from legamer.core.action_registry import CHANNEL_TABLE_HASH
+        if not args.training_capabilities:ap.error('v2 training requires --training-capabilities manifest.json')
+        declaration=json.loads(Path(args.training_capabilities).read_text(encoding='utf8'))
+        if declaration.get('action_format')!='action-v2' or declaration.get('channel_table_hash')!=CHANNEL_TABLE_HASH or declaration.get('ownership_assumption')!='unknown-conservative-false':ap.error('v2 deployment manifest must bind registry and unknown-conservative-false offline ownership')
+        training_capabilities=tuple(declaration['capabilities'])
+    if args.action_format=='action-v2' and args.action_profile=='game_raw_counts':
+        from hnets.action_v2 import MotionSpec
+        if not args.raw_count_transform:ap.error('v2 FPS requires --raw-count-transform raw-counts:<source>')
+        motion=MotionSpec('GAME_RAW_COUNTS','raw_count',coordinate_transform_id=args.raw_count_transform)
+    policy = HNetBCPolicy.from_checkpoint(args.checkpoint,device=args.device,architecture=args.architecture,action_format=args.action_format,action_profile=args.action_profile,motion=motion,**(dict(vision_backend='hit',vision_cfg=dict(t_patch=args.frame_stack)) if args.architecture=='unified_haru' or args.frame_stack==4 else {}))
     if args.vision_checkpoint is not None:
         from legamer.adapters.vpt import load_vision_checkpoint
         load_vision_checkpoint(policy.vision, args.vision_checkpoint)
@@ -56,6 +72,8 @@ def main():
         use_quality_weights=args.use_quality_weights,
         use_voice_goals=args.use_voice_goals,
         architecture=args.architecture,frame_stack=args.frame_stack,tick_stride_range=tuple(args.tick_stride_range),
+        allowed_profiles=(args.action_profile,),
+        training_capabilities=training_capabilities,
     )
     history = []
     for step in range(1, args.steps + 1):

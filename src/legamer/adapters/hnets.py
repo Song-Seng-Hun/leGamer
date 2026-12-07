@@ -2,7 +2,8 @@
 import os
 import sys
 from pathlib import Path
-from dataclasses import replace
+from dataclasses import replace,asdict
+import json
 from collections import OrderedDict,deque
 from contextlib import contextmanager
 import time,math
@@ -21,6 +22,8 @@ try:
     from hnets.vision_hit import VisionHiTConfig,VisionHiTEncoder,CentralPrefixAdapter,VisionPacket
     from hnets.action_hnet import ActionHNet,ActionHNetConfig
     from hnets.action_codec import ActionState as HActionState
+    from hnets.action_head_v2 import ActionHNetV2,ActionV2Config
+    from hnets.action_v2 import ActionStateV2 as HActionStateV2,MotionSpec as HMotionSpec
     from hnets.multimodal_session import MultimodalSession,PlatonSlotFusion,SessionConflict
 except ImportError as exc:
     raise ImportError('H-nets adapter requires torch and an installed H-nets package or LEGAMER_HNETS_SOURCE') from exc
@@ -175,11 +178,22 @@ class HNetBCPolicy(nn.Module):
     Frozen text LM stays FP32/eval. Caller uses CUDA FP16 autocast. Synthetic UI
     exposes LMB only; profile conversion is an explicit old-H-nets boundary.
     """
-    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None):
         super().__init__()
         if action_profile not in ("ui_client_px","game_raw_counts"):raise ValueError("unknown action profile")
         if architecture not in ('legacy','unified_haru'):raise ValueError('unknown policy architecture')
         self.architecture=architecture
+        if action_format not in ('action-v1','action-v2'):raise ValueError('explicit action format required')
+        if action_format=='action-v2' and architecture!='unified_haru':raise ValueError('action-v2 requires unified_haru')
+        self.action_format=action_format
+        if action_format=='action-v2':
+            if motion is None and action_profile=='ui_client_px':motion=HMotionSpec()
+            if motion is None:raise ValueError('FPS v2 requires explicit raw-count MotionSpec')
+            if not isinstance(motion,HMotionSpec):motion=HMotionSpec(**vars(motion))
+            if motion.profile!=action_profile or tuple(motion.axis_range)!=(256.,256.):raise ValueError('policy requires matching profile and fixed +/-256 axis range')
+        elif motion is not None:raise ValueError('motion metadata is action-v2 only')
+        self.motion=motion
+        self.training_capabilities=None
         if type(generate_talk) is not bool or type(max_talk_bytes) is not int or not 0<=max_talk_bytes<=256:raise ValueError('bool talk toggle and byte budget0..256 required')
         if generate_talk and architecture!='unified_haru':raise ValueError('shared-center talk requires unified_haru')
         self.generate_talk=generate_talk;self.max_talk_bytes=max_talk_bytes
@@ -205,7 +219,7 @@ class HNetBCPolicy(nn.Module):
         self.vision_adapter=CentralPrefixAdapter(d,slot_order='row_major' if architecture=='unified_haru' else 'none',keep_first_slot=architecture!='unified_haru')
         action_cfg=ActionHNetConfig.parallel(d_center=d,hidden_dim=256,horizon=horizon) if architecture=='unified_haru' else ActionHNetConfig(d_center=d,hidden_dim=64,horizon=horizon)
         if action_profile=="game_raw_counts":action_cfg=replace(action_cfg,profiles=(action_profile,))
-        self.action=ActionHNet(action_cfg)
+        self.action=ActionHNetV2(ActionV2Config(d_center=d,hidden_dim=256,horizon=horizon)) if action_format=='action-v2' else ActionHNet(action_cfg)
         if architecture=='legacy':self.action.decoder.condition=NormalizedCondition(2*d,self.action.cfg.hidden_dim)
         self.fusion=PlatonSlotFusion(d) if architecture=='legacy' else None
         self.session=BoundedSession(self.lm,vision_adapter=self.vision_adapter,action_model=self.action,
@@ -288,13 +302,13 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None):
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,architecture=architecture,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel,action_profile=action_profile,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes).to(device)  # No half conversion: lattice weights must stay FP32.
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,architecture=architecture,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel,action_profile=action_profile,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,motion=motion).to(device)  # No half conversion: lattice weights must stay FP32.
         model.reset_memory();model.source_step=checkpoint['step']
         return model
 
@@ -306,10 +320,11 @@ class HNetBCPolicy(nn.Module):
         return self
 
     def _state(self,state):
-        if getattr(state,'action_format','action-v1')!='action-v1':raise ValueError('H-nets v1 policy cannot consume action-v2; Step B head required')
+        if getattr(state,'action_format','action-v1')!=getattr(self,'action_format','action-v1'):raise ValueError('sample/policy action format mismatch; explicit Step B v2 selection required')
         if state.profile!=self.input_profile: raise ValueError('sample/policy action profile mismatch')
-        values=dict(vars(state)); values['profile']=self.action.cfg.profiles[0]
-        return HActionState(**values)
+        values=dict(vars(state))
+        if self.action_format=='action-v1':values['profile']=self.action.cfg.profiles[0]
+        return (HActionStateV2 if self.action_format=='action-v2' else HActionState)(**values)
 
     def _unified_features(self,sample):
         started=self._clock();device=next(self.parameters()).device
@@ -430,12 +445,22 @@ class HNetBCPolicy(nn.Module):
         return hidden
 
     def loss(self,sample):
+        if self.action_format=='action-v2':
+            from ..core.action_v2 import MotionSpec as RecordMotionSpec
+            observed_motion=sample.get('motion')
+            if not isinstance(observed_motion,(RecordMotionSpec,HMotionSpec)) or HMotionSpec(**vars(observed_motion))!=self.motion:raise ValueError('sample/policy MotionSpec mismatch')
+            caps=sample.get('training_capabilities')
+            if not isinstance(caps,tuple) or len(caps)!=112 or any(type(v) is not bool for v in caps):raise ValueError('v2 training requires112 explicit independent deployment capability booleans')
         hidden,state=self.features(sample)
         device=hidden.device
         steps=sample['target_steps']
         targets=dict(dx=torch.tensor([[s.dx for s in steps]],device=device),dy=torch.tensor([[s.dy for s in steps]],device=device),
             channels=torch.tensor([[s.commands for s in steps]],device=device),wheel=torch.tensor([[s.wheel_y for s in steps]],device=device),
             text=torch.tensor([[int(s.text is not None) for s in steps]],device=device))
+        if self.action_format=='action-v2':
+            if 'channel_label_mask' not in sample:raise ValueError('v2 training requires observed channel_label_mask')
+            targets['channel_label_mask']=torch.as_tensor(sample['channel_label_mask'],device=device,dtype=torch.bool).unsqueeze(0)
+            targets['training_capabilities']=torch.tensor(caps,device=device,dtype=torch.bool).view(1,1,112).expand(1,len(steps),112)
         mask=torch.tensor(sample['action_loss_mask'][None],device=device,dtype=torch.bool)
         result=self.action.compute_action_losses(hidden,[state],targets,valid_steps=mask)
         result['central_hidden']=hidden
@@ -457,7 +482,8 @@ class HNetBCPolicy(nn.Module):
         hidden,state=self.features(sample)
         mark=self._clock()
         chunk=self.action.generate_action_chunk(hidden,[state],commit_prefix=k,
-            first_step_only=k==1 and self.session.accel_active,use_cuda_graph=None if self.session.accel_active else False)['chunks'][0]
+            first_step_only=k==1 and self.session.accel_active,use_cuda_graph=None if self.session.accel_active else False,
+            **({'bindings':[{'motion':self.motion}]} if self.action_format=='action-v2' else {}))['chunks'][0]
         # Native decoding can return the full horizon even for a shorter prefix.
         chunk=replace(chunk,steps=chunk.steps[:k],profile=sample['state'].profile)
         elapsed=(self._clock()-mark)*1000;self.last_timings['action']=elapsed;self.last_timings['total']+=elapsed
@@ -486,6 +512,44 @@ class HNetBCPolicy(nn.Module):
 
     def learned_state_dict(self):
         return {k:v.detach().cpu() for k,v in self.state_dict().items() if not k.startswith('lm.')}
+
+    def checkpoint_metadata(self,training_capabilities):
+        from ..core.action_registry import CHANNEL_TABLE_ID,CHANNEL_TABLE_HASH
+        if not isinstance(training_capabilities,(tuple,list)) or len(training_capabilities)!=112 or any(type(v) is not bool for v in training_capabilities):raise ValueError('v2 checkpoint requires declared training capabilities')
+        return json.loads(json.dumps(dict(action_format='action-v2',action_profile=self.input_profile,motion=asdict(self.motion),
+            channel_table_id=CHANNEL_TABLE_ID,channel_table_hash=CHANNEL_TABLE_HASH,architecture=self.architecture,
+            action_config=asdict(self.action.cfg),vision_config=asdict(self.vision.cfg),frame_stack=self.frame_stack,
+            training_capabilities=list(training_capabilities),ownership_assumption='unknown-conservative-false')))
+
+    def checkpoint_payload(self,learned=None):
+        learned=self.learned_state_dict() if learned is None else learned
+        if self.action_format=='action-v1':return learned
+        return dict(format='legamer-policy-v2',metadata=self.checkpoint_metadata(self.training_capabilities),learned=learned)
+
+    def unpack_policy_checkpoint(self,payload):
+        if self.action_format=='action-v1':
+            if not isinstance(payload,dict) or payload.get('format')=='legamer-policy-v2':raise ValueError('v1 policy requires a v1 raw learned mapping')
+            return payload
+        if not isinstance(payload,dict) or set(payload)!= {'format','metadata','learned'} or payload['format']!='legamer-policy-v2':raise ValueError('v2 policy checkpoint envelope required')
+        metadata=payload['metadata']
+        if not isinstance(metadata,dict) or metadata!=self.checkpoint_metadata(metadata.get('training_capabilities')):raise ValueError('v2 checkpoint profile/MotionSpec/registry/config mismatch')
+        if torch.is_autocast_enabled('cuda') or torch.is_autocast_enabled('cpu'):raise ValueError('load v2 policy outside autocast before prewarm')
+        return payload['learned']
+
+    def load_policy_checkpoint(self,payload):
+        learned=self.unpack_policy_checkpoint(payload)
+        expected={k:v for k,v in self.state_dict().items() if not k.startswith('lm.')}
+        if not isinstance(learned,dict) or set(learned)!=set(expected) or any(not torch.is_tensor(v) or v.shape!=expected[k].shape or (self.action_format=='action-v2' and v.dtype!=expected[k].dtype) or not torch.isfinite(v).all() for k,v in learned.items()):raise ValueError('policy checkpoint key/shape/dtype/nonfinite mismatch')
+        # Exact non-LM contract validated above; the one frozen LM is deliberately absent.
+        self.load_state_dict(learned,strict=False)
+        if self.action_format=='action-v2':self.training_capabilities=tuple(payload['metadata']['training_capabilities'])
+        self.invalidate_policy_runtime()
+
+    def invalidate_policy_runtime(self):
+        for module in (self.vision,self.action,self.lm,self.session):
+            clear=getattr(module,'clear_cuda_graphs',None)
+            if clear is not None:clear()
+        self.reset_memory('discontinuity')
 
 # Public descriptive alias; HNetBCPolicy remains the existing import contract.
 HNetPolicyAdapter=HNetBCPolicy

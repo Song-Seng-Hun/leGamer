@@ -95,6 +95,7 @@ def _summary(root,data):
 
 
 def finetune_bc_policy_rl(policy,data_root,*,out_dir,mode='awr',steps=8,lr=1e-4,beta=1.,min_weight=.05,max_weight=3.,kl_coef=.1,clip_eps=.2,max_kl=.1,gamma=.95,recon_weight=.05,grad_clip=1.,use_voice_goals=False,seed=0,reference_snapshot=None,trainer_kwargs=None):
+    if getattr(policy,'action_format','action-v1')!='action-v1':raise ValueError('v2 RL actor score is not implemented; use explicit v2 BC training')
     import torch
     from .trainer import MixedGameTrainer
     from .vpt import _optimize,_atomic_checkpoint

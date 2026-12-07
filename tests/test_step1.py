@@ -15,11 +15,19 @@ from legamer.dataset import EpisodeRecorder, ReplayEnv, list_episodes
 
 
 def test_every_module_imports_without_torch():
-    import legamer
-    for mod in pkgutil.walk_packages(legamer.__path__, legamer.__name__+'.'):
-        if mod.name != 'legamer.adapters.hnets':
-            importlib.import_module(mod.name)
-    assert 'torch' not in sys.modules
+    import subprocess
+    from pathlib import Path
+    code='''import sys,importlib,pkgutil
+sys.path.insert(0,sys.argv[1])
+assert 'torch' not in sys.modules
+import legamer
+for mod in pkgutil.walk_packages(legamer.__path__,legamer.__name__+'.'):
+    if mod.name!='legamer.adapters.hnets':
+        importlib.import_module(mod.name)
+assert 'torch' not in sys.modules
+'''
+    result=subprocess.run([sys.executable,'-I','-B','-c',code,str(Path(__file__).resolve().parents[1]/'src')],capture_output=True,text=True)
+    assert result.returncode==0,result.stdout+result.stderr
 
 
 def test_codec_release_is_not_permanent_stop_and_profiles():

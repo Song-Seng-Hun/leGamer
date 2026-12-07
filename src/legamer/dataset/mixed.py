@@ -60,7 +60,8 @@ def resolve_game_folder(base_root, process_name):
 
 def is_active_action(step):
     """Return True if an ActionStep performs any motion, wheel, channel event, or text commit."""
-    if step.dx != NEUTRAL_MOTION_BIN or step.dy != NEUTRAL_MOTION_BIN:
+    neutral=0. if getattr(step,'action_format','action-v1')=='action-v2' else NEUTRAL_MOTION_BIN
+    if step.dx != neutral or step.dy != neutral:
         return True
     if step.wheel_y != 0 or step.text is not None:
         return True
@@ -76,7 +77,17 @@ class IdleFilterResult:
     idle_kept: int
 
 
-def filter_idle_ticks(signal_rows, *, keep_idle_ratio=0.05, rng=None):
+def _read_action(raw_action,action_format,index):
+    if action_format=='action-v2':
+        from ..core.action_v2 import decode_label
+        return decode_label(raw_action)[0]
+    data=json.loads(raw_action)
+    return ActionStep(step_id=str(data.get('step_id',index)),offset_ms=int(data.get('offset_ms',0)),
+        dx=int(data.get('dx',NEUTRAL_MOTION_BIN)),dy=int(data.get('dy',NEUTRAL_MOTION_BIN)),
+        wheel_y=int(data.get('wheel_y',0)),commands=tuple(int(c) for c in data.get('commands',(0,)*63)),text=data.get('text'))
+
+
+def filter_idle_ticks(signal_rows, *, keep_idle_ratio=0.05, rng=None, action_format='action-v1'):
     """Keep 100% of active supervised ticks and sample keep_idle_ratio of pure-idle ticks.
 
     Follows the Lumine-1 ~95% idle filtering rule while retaining intentional waiting
@@ -93,21 +104,12 @@ def filter_idle_ticks(signal_rows, *, keep_idle_ratio=0.05, rng=None):
     for idx, row in enumerate(signal_rows):
         if not row.get('loss_mask', False):
             continue
-        if row.get('action_format','action-v1')!='action-v1':raise ValueError('v1 idle filter cannot reinterpret action-v2 labels')
+        if row.get('action_format','action-v1')!=action_format:raise ValueError('idle filter action format mismatch')
         raw_action = row.get('action_json')
         if not raw_action:
             continue
         total_valid += 1
-        data = json.loads(raw_action)
-        step = ActionStep(
-            step_id=str(data.get('step_id', idx)),
-            offset_ms=int(data.get('offset_ms', 0)),
-            dx=int(data.get('dx', NEUTRAL_MOTION_BIN)),
-            dy=int(data.get('dy', NEUTRAL_MOTION_BIN)),
-            wheel_y=int(data.get('wheel_y', 0)),
-            commands=tuple(int(c) for c in data.get('commands', (0,) * 63)),
-            text=data.get('text'),
-        )
+        step = _read_action(raw_action,action_format,idx)
         if is_active_action(step):
             active_count += 1
             kept.append(idx)
@@ -157,7 +159,9 @@ class MixedGameDataset:
       - 'proportional': probability proportional to raw tick count.
       - dict[str, float]: explicit per-game weights.
     """
-    def __init__(self, game_roots, *, keep_idle_ratio=0.05, weighting='equal', seed=0, allowed_profiles=None):
+    def __init__(self, game_roots, *, keep_idle_ratio=0.05, weighting='equal', seed=0, allowed_profiles=None, action_format='action-v1'):
+        if action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
+        self.action_format=action_format
         if isinstance(game_roots, (str, Path)):
             game_roots = discover_game_roots(game_roots)
         if not isinstance(game_roots, dict) or not game_roots:
@@ -172,7 +176,7 @@ class MixedGameDataset:
             root = Path(path).resolve()
             info_path = root / 'meta' / 'info.json'
             info = json.loads(info_path.read_text(encoding='utf-8')) if info_path.is_file() else {}
-            if info.get('action_format','action-v1')!='action-v1':raise ValueError('mixed v1 policy dataset cannot consume action-v2 until Step B')
+            if info.get('action_format','action-v1')!=action_format:raise ValueError('mixed dataset action format mismatch')
             profile = str(info.get('profile', 'ui_client_px'))
             if self.allowed_profiles is not None and profile not in self.allowed_profiles:
                 continue
@@ -183,7 +187,7 @@ class MixedGameDataset:
                 if not sig_path.is_file():
                     continue
                 rows = pq.read_table(sig_path).to_pylist()
-                res = filter_idle_ticks(rows, keep_idle_ratio=keep_idle_ratio, rng=filter_rng)
+                res = filter_idle_ticks(rows, keep_idle_ratio=keep_idle_ratio, rng=filter_rng,action_format=action_format)
                 totals['episodes'] += 1
                 totals['total_valid'] += res.total_valid
                 totals['active'] += res.active_count
@@ -191,16 +195,7 @@ class MixedGameDataset:
                 totals['idle_kept'] += res.idle_kept
                 for idx in res.kept_indices:
                     r = rows[idx]
-                    data = json.loads(r['action_json'])
-                    step = ActionStep(
-                        step_id=str(data.get('step_id', idx)),
-                        offset_ms=int(data.get('offset_ms', 0)),
-                        dx=int(data.get('dx', NEUTRAL_MOTION_BIN)),
-                        dy=int(data.get('dy', NEUTRAL_MOTION_BIN)),
-                        wheel_y=int(data.get('wheel_y', 0)),
-                        commands=tuple(int(c) for c in data.get('commands', (0,) * 63)),
-                        text=data.get('text'),
-                    )
+                    step = _read_action(r['action_json'],action_format,idx)
                     refs.append(TickReference(
                         game=game, root=root, profile=profile, episode_id=eid,
                         tick_index=int(r['tick_index']), decision_ns=int(r['decision_ns']),

@@ -23,24 +23,29 @@ class WindowCaptureSource:
 
 
 class HNetPolicyBackend:
-    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8):
+    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8,action_format='action-v1',action_profile='ui_client_px',motion=None):
         import torch
         from ..adapters.hnets import HNetBCPolicy
         config=dict(vision_config or {});config.setdefault('t_patch',4)
+        if motion is not None:
+            from hnets.action_v2 import MotionSpec
+            motion=MotionSpec(**dict(motion,axis_range=tuple(motion.get('axis_range',(256.,256.)))))
         self.torch=torch;self.device=device;self.last_talk=None;self.generate_talk=generate_talk;self._talk_sample=None
-        self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=device,horizon=horizon,vision_cfg=config,vision_backend='hit',architecture=architecture,max_center_tokens=max_center_tokens,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes).eval()
+        self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=device,horizon=horizon,vision_cfg=config,vision_backend='hit',architecture=architecture,max_center_tokens=max_center_tokens,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,action_profile=action_profile,motion=motion).eval()
         if self.policy.frame_stack!=4:raise ValueError('async backend requires temporal4 policy')
         if policy_checkpoint is not None:
             state=torch.load(policy_checkpoint,map_location='cpu',weights_only=False)
-            expected={k for k in self.policy.state_dict() if not k.startswith('lm.')}
-            if set(state)!=expected:raise ValueError('policy checkpoint key mismatch')
-            self.policy.load_state_dict(state,strict=False)
+            self.policy.load_policy_checkpoint(state)
     def prewarm(self,sample):
         with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):self.policy.prewarm(sample)
     def predict_chunk(self,sample,*,commit_prefix):
         with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):chunk=self.policy.predict_chunk(sample,commit_prefix=commit_prefix,generate_talk=False)
         self.last_talk=None
         self._talk_sample={k:sample[k] for k in ('goal_text','talk_prompt_ids') if k in sample} if self.generate_talk else None
+        if self.policy.action_format=='action-v2':
+            from hnets.action_codec import encode_chunk as encode_hnet_chunk
+            from ..core.codec import decode_chunk
+            return decode_chunk(encode_hnet_chunk(chunk))
         steps=tuple(ActionStep(s.step_id,s.offset_ms,s.dx,s.dy,tuple(s.commands),s.wheel_y,s.text,s.kind) for s in chunk.steps)
         return ActionChunk(chunk.chunk_id,steps,chunk.commit_prefix,profile=sample['state'].profile)
     def after_plan_publish(self):

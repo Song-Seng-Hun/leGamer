@@ -85,21 +85,25 @@ class JointDialogueTrainer:
         from .vpt import _atomic_checkpoint
         if not self.last_finite or any(not torch.isfinite(p).all() for p in self.policy.parameters() if p.requires_grad):raise ValueError('refusing nonfinite checkpoint')
         learned={k:v for k,v in self.policy.learned_state_dict().items() if not k.startswith('speak_gate.')}
-        return _atomic_checkpoint(dict(format='legamer-joint-dialogue-v1',learned=learned,speak_gate={k:v.detach().cpu() for k,v in self.speak_gate.state_dict().items()},lora=extract_lora_state_dict(self.policy),rank=self.rank,alpha=self.alpha,targets=self.targets),path)
+        fmt='legamer-joint-dialogue-v2' if self.policy.action_format=='action-v2' else 'legamer-joint-dialogue-v1'
+        return _atomic_checkpoint(dict(format=fmt,learned=self.policy.checkpoint_payload(learned),speak_gate={k:v.detach().cpu() for k,v in self.speak_gate.state_dict().items()},lora=extract_lora_state_dict(self.policy),rank=self.rank,alpha=self.alpha,targets=self.targets),path)
 
 
 def load_joint_checkpoint(policy,path):
     import torch
     from .dialogue_lora import attach_dialogue_lora,load_lora_state_dict,SpeakGateHead
     payload=torch.load(path,map_location='cpu',weights_only=True)
-    if payload.get('format')!='legamer-joint-dialogue-v1':raise ValueError('joint dialogue checkpoint required')
-    if any(k.startswith('lm.') for k in payload['learned']):raise ValueError('base LM keys forbidden')
+    fmt='legamer-joint-dialogue-v2' if policy.action_format=='action-v2' else 'legamer-joint-dialogue-v1'
+    if payload.get('format')!=fmt:raise ValueError('joint dialogue checkpoint action format mismatch')
+    learned=policy.unpack_policy_checkpoint(payload['learned'])
+    if any(k.startswith('lm.') for k in learned):raise ValueError('base LM keys forbidden')
     expected={k:v for k,v in policy.state_dict().items() if not k.startswith(('lm.','speak_gate.'))}
-    if set(expected)!=set(payload['learned']) or any(expected[k].shape!=v.shape or not torch.isfinite(v).all() for k,v in payload['learned'].items()):raise ValueError('policy checkpoint mismatch/nonfinite values')
+    if set(expected)!=set(learned) or any(expected[k].shape!=v.shape or not torch.isfinite(v).all() for k,v in learned.items()):raise ValueError('policy checkpoint mismatch/nonfinite values')
     attach_dialogue_lora(policy,rank=payload['rank'],alpha=payload['alpha'],target_names=payload['targets'])
     if not hasattr(policy,'speak_gate'):policy.speak_gate=SpeakGateHead(policy.action.cfg.d_center).to(next(policy.parameters()).device)
-    policy.load_state_dict(payload['learned'],strict=False);policy.speak_gate.load_state_dict(payload['speak_gate'],strict=True);load_lora_state_dict(policy,payload['lora'])
-    policy.reset_memory('discontinuity');return payload['format']
+    policy.load_state_dict(learned,strict=False);policy.speak_gate.load_state_dict(payload['speak_gate'],strict=True);load_lora_state_dict(policy,payload['lora'])
+    if policy.action_format=='action-v2':policy.training_capabilities=tuple(payload['learned']['metadata']['training_capabilities'])
+    policy.invalidate_policy_runtime();return payload['format']
 
 
 def run_synthetic_demo(out_dir,*,steps=4):

@@ -23,8 +23,7 @@ def main():
         from legamer.adapters.hnets import HNetBCPolicy
         policy=HNetBCPolicy.from_checkpoint(args.lm_checkpoint,device=args.device,num_mem_tokens=args.num_mem_tokens)
         state=torch.load(args.bc_checkpoint,map_location='cpu',weights_only=True)
-        if not isinstance(state,dict) or any(k.startswith('lm.') for k in state) or set(state)!=set(policy.learned_state_dict()):raise ValueError('BC learned-weight contract mismatch; full LM checkpoints are not BC anchors')
-        policy.load_state_dict(state,strict=False)
+        policy.load_policy_checkpoint(state)
         result=finetune_bc_policy_rl(policy,args.data_root,out_dir=args.out_dir,**kwargs)
     print(json.dumps(result))
 

@@ -29,9 +29,7 @@ def main():
     torch.manual_seed(args.seed);policy=HNetBCPolicy.from_checkpoint(args.checkpoint,device=args.device)
     if args.policy_checkpoint is not None:
         weights=torch.load(args.policy_checkpoint,map_location='cpu',weights_only=True)
-        expected=policy.learned_state_dict()
-        if set(weights)!=set(expected) or any(weights[k].shape!=expected[k].shape or not torch.isfinite(weights[k]).all() for k in expected):raise ValueError('learned BC policy keys/shapes/values mismatch')
-        policy.load_state_dict(weights,strict=False)
+        policy.load_policy_checkpoint(weights)
     if args.joint_checkpoint is not None:load_joint_checkpoint(policy,args.joint_checkpoint)
     trainer=JointDialogueTrainer(policy,args.data_root,dialogue_jsonl=args.dialogue_jsonl,dialogue_ratio=args.dialogue_ratio,lora_rank=args.lora_rank,text_weight=args.text_weight,max_bytes=args.max_bytes,seed=args.seed,lr=args.lr)
     args.out_dir.mkdir(parents=True,exist_ok=True)

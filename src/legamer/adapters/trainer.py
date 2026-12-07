@@ -83,6 +83,7 @@ class MixedGameTrainer:
         frame_stack=None,
         architecture=None,
         tick_stride_range=(1,1),
+        training_capabilities=None,
     ):
         if stage not in CURRICULUM_STAGES:
             raise ValueError(f'stage must be one of {CURRICULUM_STAGES}')
@@ -90,6 +91,11 @@ class MixedGameTrainer:
         actual_architecture=getattr(policy,'architecture','legacy')
         if architecture is not None and architecture!=actual_architecture:raise ValueError('trainer/policy architecture mismatch')
         self.architecture=actual_architecture
+        self.action_format=getattr(policy,'action_format','action-v1')
+        if self.action_format=='action-v2' and (not isinstance(training_capabilities,tuple) or len(training_capabilities)!=112 or any(type(v) is not bool for v in training_capabilities)):
+            raise ValueError('v2 trainer requires112 explicit training-deployment capability booleans')
+        self.training_capabilities=training_capabilities
+        if self.action_format=='action-v2':self.policy.training_capabilities=training_capabilities
         self.policy.lm.requires_grad_(False).eval()
         self.stage = stage
         self.drop_prob = drop_prob
@@ -108,6 +114,7 @@ class MixedGameTrainer:
             weighting=weighting,
             seed=seed,
             allowed_profiles=allowed_profiles,
+            action_format=self.action_format,
         )
         self.datasets = {}
         self.lookup = {}
@@ -122,8 +129,11 @@ class MixedGameTrainer:
                 ffmpeg=ffmpeg,
                 frame_stack=frame_stack,tick_stride_range=tick_stride_range,seed=seed,
                 frame_size=getattr(policy,'frame_size',None) or (256,256),
+                action_format=self.action_format,
             )
             self.datasets[game] = ds
+            if self.action_format=='action-v2' and (vars(ds.motion)!=vars(policy.motion) or tuple(ds.motion.axis_range)!=(256.,256.)):
+                raise ValueError('dataset/policy MotionSpec mismatch or unsupported fixed head range')
             if self.use_voice_goals:
                 from ..dataset.voice_goals import read_episode_goals
                 self.voice_goals[game]={eid:read_episode_goals(ds.root,eid) for eid in ds.episodes}
@@ -159,6 +169,7 @@ class MixedGameTrainer:
         ds = self.datasets[ref.game]
         idx = self.lookup[ref.game][(ref.episode_id, ref.tick_index)]
         sample = dict(ds[idx])
+        if self.action_format=='action-v2':sample['training_capabilities']=self.training_capabilities
         if self.use_quality_weights:
             weights=self.quality_weights[ref.game][ref.episode_id];tick=ref.tick_index
             sample['quality_weight']=float(weights[tick])
@@ -225,5 +236,5 @@ class MixedGameTrainer:
         import torch
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(self.policy.learned_state_dict(), dest)
+        torch.save(self.policy.checkpoint_payload(), dest)
         return dest
