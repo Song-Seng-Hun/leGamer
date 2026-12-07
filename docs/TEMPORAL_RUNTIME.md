@@ -146,3 +146,31 @@ not an unconditional speed or tail-latency guarantee. Observed median prewarm
 cost increased from 2.379s to 2.547s; keep cold/prewarm costs separate.
 The existing auto path retains this equivalent warmed full-window replay for
 the measured median benefit. `realtime_accel="off"` selects native execution.
+
+
+### Explicit child CUDA environment
+
+Production timing with `CUDA_LAUNCH_BLOCKING=0` requires the GPU model child to
+inherit0 before HNetPolicyBackend imports Torch. The existing global setting may
+remain1 for debugging; a child-only diagnostic does not change that setting or
+an already running deployment. For an explicit launch from the leGamer Python
+environment, supply the environment to the child rather than editing registry
+or shell startup settings:
+
+```python
+import os, subprocess, sys
+subprocess.run(
+    [sys.executable, "-m", "legamer.runtime.async_pipeline", "--config", "host.json"],
+    env={**os.environ, "CUDA_LAUNCH_BLOCKING": "0"},
+    check=True,
+)
+```
+
+The launched host and all its spawned workers inherit that environment, including
+the model, capture and actuator processes. Child-only is relative to the invoking
+shell; it does not mean model-only. Capture and actuator workers retain their
+existing torch-free boundaries and all safety/ownership gates. This
+is a launch example, not a task that executed OS input. No deployment or global
+settings were changed. Report timing conditions explicitly, including fresh-frame
+workload and cold/prewarm costs; an env0 pass does not make the original failed
+debug-mode panel pass. The unneeded CPU-only pinned-state candidate was removed.
