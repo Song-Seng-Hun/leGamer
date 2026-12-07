@@ -306,6 +306,7 @@ class HNetBCPolicy(nn.Module):
         return self
 
     def _state(self,state):
+        if getattr(state,'action_format','action-v1')!='action-v1':raise ValueError('H-nets v1 policy cannot consume action-v2; Step B head required')
         if state.profile!=self.input_profile: raise ValueError('sample/policy action profile mismatch')
         values=dict(vars(state)); values['profile']=self.action.cfg.profiles[0]
         return HActionState(**values)

@@ -8,6 +8,8 @@ import hashlib,json,os,math
 import numpy as np
 from ..core.schema import EpisodeMeta,FrameRecord,RawInputEvent,ns
 from ..core.codec import ActionStep,CHANNELS
+from ..core.action_registry import CHANNELS_V2
+from ..core.action_v2 import MotionSpec
 from ..dataset.recorder import EpisodeRecorder
 from ..dataset.video import ffmpeg_path,video_settings,MIN_PSNR_DB
 
@@ -21,12 +23,16 @@ class ObservedInput:
     kind:str
     channel:str=''
     value:object=None
+    action_format:str='action-v1'
     def __post_init__(self):
         ns(self.occurred_ns);ns(self.available_ns)
         if self.available_ns<self.occurred_ns:raise ValueError('input available before observation')
         if self.kind not in ('move','down','up','wheel','input_state','boundary','unsupported'):raise ValueError('unsupported observed input')
-        if self.kind in ('down','up') and self.channel not in CHANNELS:raise ValueError('unknown input channel')
+        if self.action_format not in ('action-v1','action-v2'):raise ValueError('unknown observation action format')
+        channels=CHANNELS_V2 if self.action_format=='action-v2' else CHANNELS
+        if self.kind in ('down','up') and self.channel not in channels:raise ValueError('unknown input channel')
         if self.kind=='move' and (not isinstance(self.value,(tuple,list)) or len(self.value)!=2 or not all(math.isfinite(x) for x in self.value)):raise ValueError('invalid observed motion')
+        if self.action_format=='action-v2' and self.kind=='move' and any(type(v) not in (int,float) for v in self.value):raise ValueError('invalid v2 raw motion')
         if self.kind=='wheel' and not math.isfinite(self.value):raise ValueError('invalid wheel')
 
 
@@ -77,7 +83,7 @@ class WindowSegment(EpisodeRecorder):
     def _signals(self):
         if self.owner.input_enabled:
             from ..core.window_labels import compile_window_labels
-            return compile_window_labels(self.raw,self.frames,start_ns=self.meta.start_ns,input_enabled=True)
+            return compile_window_labels(self.raw,self.frames,start_ns=self.meta.start_ns,input_enabled=True,action_format=self.owner.action_format,motion=self.owner.motion)
         # Screen-only or optional raw observations are not executed expert labels.
         # Never silently turn absence/discontinuity into supervised KEEP targets.
         count=(self.frames[-1]['available_ns']-self.meta.start_ns)//50_000_000+1
@@ -112,11 +118,15 @@ class WindowSegment(EpisodeRecorder):
 class CaptureSession:
     segment_class=WindowSegment   # capture.monitor swaps in MonitorSegment for whole-monitor sessions
     def __init__(self,root,hwnd,*,backend,clock,observer=None,goal_text='',segment_max_frames=120,
-                 segment_max_seconds=10.,video_profile='h264_yuv420p',crf=20,ffmpeg=None,split='train'):
+                 segment_max_seconds=10.,video_profile='h264_yuv420p',crf=20,ffmpeg=None,split='train',action_format='action-v1',motion=None):
         if type(hwnd) is not int or hwnd<=0:raise ValueError('explicit positive HWND required')
         if type(segment_max_frames) is not int or segment_max_frames<1 or not math.isfinite(segment_max_seconds) or segment_max_seconds<=0:raise ValueError('invalid segment budget')
         if split not in ('train','eval'):raise ValueError('invalid capture split')
+        if action_format not in ('action-v1','action-v2'):raise ValueError('unknown capture action format')
+        self.action_format=action_format;self.motion=motion or MotionSpec()
+        if action_format=='action-v2' and self.motion.motion_profile!='UI_PIXEL':raise ValueError('native raw-count capture unsupported; cursor differences are UI pixels')
         self.split=split;self.observer=observer or NoInputObserver();self.input_enabled=getattr(self.observer,'capture_input',False) is True
+        if action_format=='action-v2' and (not self.input_enabled or getattr(self.observer,'action_format',None)!='action-v2'):raise ValueError('v2 capture requires explicit v2 input observer')
         state=backend.status(hwnd)
         if not state.valid or not state.pid:raise ValueError('selected window does not exist')
         self.root=Path(root).resolve();self.root.mkdir(parents=True,exist_ok=True)
@@ -126,6 +136,10 @@ class CaptureSession:
         if self.input_enabled:
             from ..core.window_labels import LABELER_VERSION,CONFIG,CONFIG_ID
             self.info.update(schema_version='0.4',labeler_version=LABELER_VERSION,compiler_config=CONFIG,compiler_config_id=CONFIG_ID)
+        if action_format=='action-v2':
+            from ..core.window_labels import v2_label_config
+            config=v2_label_config(self.motion)
+            self.info.update(schema_version='0.5',action_format='action-v2',labeler_version=config['version'],compiler_config=config,compiler_config_id=hashlib.sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest())
         info=self.root/'meta'/'info.json'
         if info.exists() and json.loads(info.read_text(encoding='utf-8'))!=self.info:raise ValueError('dataset schema/config mismatch')
         self.hwnd=hwnd;self.pid=state.pid;self.backend=backend;self.clock=clock

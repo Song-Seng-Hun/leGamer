@@ -62,15 +62,15 @@ class SafeActuatorBackend:
         from ..exec.driver import Win32SendInputDriver,DryRunDriver
         values=dict(binding);values['geometry']=tuple(values['geometry'])
         self.binding=IntentBinding(**values);backend=Win32Backend();clock=MonotonicClock()
-        driver=Win32SendInputDriver(hwnd=self.binding.hwnd,pid=self.binding.pid,geometry=self.binding.geometry,backend=backend,armed=True) if allow_os_input is True else DryRunDriver()
+        driver=Win32SendInputDriver(hwnd=self.binding.hwnd,pid=self.binding.pid,geometry=self.binding.geometry,backend=backend,armed=True,action_format=self.binding.action_format) if allow_os_input is True else DryRunDriver(action_format=self.binding.action_format)
         self.controller=SafeExecutionController(self.binding,backend=backend,clock=clock,driver=driver,allow_os_input=allow_os_input)
     def state(self):
         c=self.controller;w,h,_,_=c.binding.geometry
-        return c.core.snapshot(cursor_uv=(c.cursor[0]/(w-1),c.cursor[1]/(h-1)),width=w,height=h)
+        return c.core.snapshot(cursor_uv=(c.cursor[0]/(w-1),c.cursor[1]/(h-1)),width=w,height=h,cursor_position_valid=c.binding.profile!='game_raw_counts')
     def execute_step(self,step,plan,*,start_ms):
         # Model supplies action intent only. Binding/lease remain host-owned.
         s=replace(step,offset_ms=0)
-        chunk=ActionChunk(f'{plan.chunk_id}:{step.step_id}:{start_ms}',(s,),1,source=self.binding.source,target=self.binding.target,obs_id=self.binding.obs_id,profile=plan.profile,start_ms=start_ms,available_at_ms=min(start_ms,time.monotonic_ns()//1_000_000),lease_until_ms=self.binding.lease_until_ms)
+        chunk=replace(plan,chunk_id=f'{plan.chunk_id}:{step.step_id}:{start_ms}',steps=(s,),commit_prefix=1,source=self.binding.source,target=self.binding.target,obs_id=self.binding.obs_id,start_ms=start_ms,available_at_ms=min(start_ms,time.monotonic_ns()//1_000_000),lease_until_ms=self.binding.lease_until_ms)
         return self.controller.submit(chunk)
     def tick(self):return self.controller.tick()
     def stop(self,reason):self.controller.stop(reason)

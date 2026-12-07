@@ -132,7 +132,8 @@ def _read_state(slot):
     if item is None:return ActionState()
     values=json.loads(item[1])['state']
     for name in ('held','owned','pending_tap','supported','cursor_uv','last_executed'):values[name]=tuple(values[name])
-    return ActionState(**values)
+    from ..core.action_v2 import state_from_dict
+    return state_from_dict(values)
 
 
 def _running(stop):

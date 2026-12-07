@@ -6,6 +6,8 @@ from ..core.codec import VirtualExecutor,ActionState,ActionChunk,ActionConflict,
 from ..core.schema import ExecutionReceipt
 from .driver import TAG
 from .ledger import ReceiptLedger
+from ..core.action_v2 import ActionStateV2,ActionChunkV2,MotionSpec,create_executor,quantize_motion
+from ..core.action_registry import CHANNELS_V2,MOUSE_V2
 
 @dataclass(frozen=True)
 class IntentBinding:
@@ -17,27 +19,46 @@ class IntentBinding:
     profile:str=PROFILE
     source:str='screen'
     target:str='ui'
+    action_format:str='action-v1'
+    coordinate_transform_id:str='client-physical:identity-v1'
+    axis_range:tuple=(256.,256.)
 
 
 class SafeExecutionController:
     def __init__(self,binding,*,backend,clock,driver,allow_os_input=False,state=None,allowed=None,
                  ledger=None,effect_callback=None,max_lateness_ms=30,autostart=False):
         if type(max_lateness_ms) is not int or max_lateness_ms<0:raise ValueError('invalid lateness budget')
-        if binding.profile!=PROFILE:raise ValueError('only ui_client_px is supported')
+        if binding.action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
+        self.is_v2=binding.action_format=='action-v2';self.channels=CHANNELS_V2 if self.is_v2 else CHANNELS
+        self.carry=(0.,0.);self.motion=None
+        if self.is_v2:
+            game=binding.profile=='game_raw_counts'
+            self.motion=MotionSpec('GAME_RAW_COUNTS' if game else 'UI_PIXEL','raw_count' if game else 'physical_px',tuple(binding.axis_range),binding.coordinate_transform_id)
+            if self.motion.profile!=binding.profile:raise ValueError('binding motion profile mismatch')
+            if game and (driver.kind=='win32' or not callable(getattr(driver,'move_relative',None))):raise ValueError('native GAME_RAW_COUNTS execution unsupported; explicit relative backend required')
+        elif binding.profile!=PROFILE:raise ValueError('only ui_client_px is supported')
+        if getattr(driver,'action_format','action-v1')!=binding.action_format:raise ValueError('driver/controller action format mismatch')
         if binding.hwnd<=0 or binding.pid<=0 or not binding.obs_id or type(binding.lease_until_ms) is not int:raise ValueError('invalid host binding')
         if driver.kind=='win32' and allow_os_input is not True:raise PermissionError('controller requires allow_os_input=True')
         if binding.lease_until_ms<=clock.now_ns()//1_000_000:raise ValueError('host lease already expired')
         if driver.owned:raise ValueError('driver already owns inputs')
         if driver.kind=='win32' and (driver.hwnd,driver.pid,driver.geometry)!=(binding.hwnd,binding.pid,binding.geometry):raise ValueError('driver/host target mismatch')
         self.binding=binding;self.backend=backend;self.clock=clock;self.driver=driver
-        state=state or ActionState();host_allowed=tuple(allowed if allowed is not None else [True]*63)
-        if len(host_allowed)!=63 or any(type(x) is not bool for x in host_allowed) or len(driver.supported)!=63:raise ValueError('63-channel allowed mask required')
-        mask=tuple(a and b for a,b in zip(host_allowed,driver.supported))
+        state=state or (ActionStateV2(profile=binding.profile) if self.is_v2 else ActionState())
+        if type(state) is not (ActionStateV2 if self.is_v2 else ActionState) or len(state.held)!=len(self.channels):raise ValueError(f'{len(self.channels)}-channel controller/state format mismatch')
+        if state.profile!=binding.profile:raise ValueError('controller/state profile mismatch')
+        host_allowed=tuple(allowed if allowed is not None else [True]*len(self.channels))
+        if len(host_allowed)!=len(self.channels) or any(type(x) is not bool for x in host_allowed) or len(driver.supported)!=len(self.channels):raise ValueError(f'{len(self.channels)}-channel allowed mask required')
+        mask=tuple(a and b and (not self.is_v2 or name!='Esc') for name,a,b in zip(self.channels,host_allowed,driver.supported))
         if any(state.owned):raise ValueError('cannot restore OS-owned holds without a live driver ledger')
-        self.foreign={CHANNELS[i] for i,h in enumerate(state.held) if h};driver.foreign.update(self.foreign)
-        self.core=VirtualExecutor(state=state,source=binding.source,target=binding.target,obs_id=binding.obs_id,
-            profile=binding.profile,lease_until_ms=binding.lease_until_ms,allowed=mask)
+        self.foreign={self.channels[i] for i,h in enumerate(state.held) if h};driver.foreign.update(self.foreign)
+        if len(state.held)!=len(self.channels):raise ValueError('controller/state action format mismatch')
+        options=dict(state=state,source=binding.source,target=binding.target,obs_id=binding.obs_id,lease_until_ms=binding.lease_until_ms,allowed=mask)
+        self.core=create_executor(motion=self.motion,**options) if self.is_v2 else VirtualExecutor(profile=binding.profile,**options)
         self.cursor=(state.cursor_uv[0]*(binding.geometry[0]-1),state.cursor_uv[1]*(binding.geometry[1]-1))
+        if self.is_v2:
+            if binding.profile=='ui_client_px' and not state.cursor_position_valid:raise ValueError('v2 UI execution requires an observed cursor')
+            self.cursor=tuple(round(v) for v in self.cursor)  # Recover observed integer pixels from normalized metadata.
         self.ledger=ledger or ReceiptLedger();self.session_id=uuid4().hex;self.active_id=None;self.reason=None;self.channel_owners={};self.stopped=threading.Event()
         self.max_lateness_ms=max_lateness_ms;self.lock=threading.RLock();self.stop_event=threading.Event();self.closed=False
         self.stop_reason='stopped';driver.cancel_event=self.stop_event;self.effects=effect_callback
@@ -69,6 +90,8 @@ class SafeExecutionController:
         if current.geometry!=self.binding.geometry:return 'geometry_changed'
         if self.ledger.errors:return 'receipt_error'
         if chunk is not None:
+            if self.is_v2 and (chunk.motion!=self.motion or chunk.profile!=self.binding.profile):return 'motion_contract_mismatch'
+            if self.is_v2 and any(c and not a for st in chunk.steps[:chunk.commit_prefix] for c,a in zip(st.commands,self.core.allowed)):return 'disallowed_channel'
             if chunk.obs_id!=self.core.obs_id:return 'stale_obs'
             if (chunk.profile,chunk.source,chunk.target)!=(self.binding.profile,self.binding.source,self.binding.target):return 'stale_binding'
             if chunk.lease_until_ms>min(self.binding.lease_until_ms,self.core.lease_until_ms):return 'lease_extension'
@@ -77,6 +100,7 @@ class SafeExecutionController:
             if any(chunk.start_ms+s.offset_ms>=chunk.lease_until_ms for s in chunk.steps[:chunk.commit_prefix]):return 'lease_expired'
         return None
     def _cancel(self,reason):
+        self.carry=(0.,0.)
         first=self.reason is None
         if first:self.reason=reason
         self.stop_event.set();self.core.hard_cancel(reason)
@@ -115,7 +139,7 @@ class SafeExecutionController:
             expected=getattr(self.driver,'expected_positions',[self.cursor])
             if any(math.dist(cursor,p)<=1. for p in expected):return False
         if channel is not None:
-            if channel not in CHANNELS:raise ValueError('unknown foreign channel')
+            if channel not in self.channels:raise ValueError('unknown foreign channel')
             self.foreign.add(channel);self.driver.foreign.add(channel)
         self.request_stop('takeover')
         return True
@@ -125,6 +149,7 @@ class SafeExecutionController:
         if sample['escape']:return 'stopped'
         new=sample['held']-self.driver.owned-self.foreign
         if new:self.foreign.update(new);self.driver.foreign.update(new);return 'takeover'
+        if self.binding.profile=='game_raw_counts':return None
         position=sample['cursor'];expected=getattr(self.driver,'expected_positions',[self.cursor])
         if position is None or not any(math.dist(position,p)<=1. for p in expected):return 'takeover'
         if expected and math.dist(position,expected[-1])<=1.:self.driver.expected_positions=[expected[-1]]
@@ -136,7 +161,7 @@ class SafeExecutionController:
             if obs_id!=self.core.obs_id:
                 self.core.obs_id=obs_id;self._cancel('stale_obs')
     def submit(self,chunk):
-        if not isinstance(chunk,ActionChunk):
+        if type(chunk) is not (ActionChunkV2 if self.is_v2 else ActionChunk):
             with self.lock:self._cancel('invalid_proposal')
             return False
         with self.lock:
@@ -149,11 +174,13 @@ class SafeExecutionController:
                 try:
                     forecast=copy.deepcopy(self.core);forecast.submit(chunk);begin=len(forecast.history)
                     forecast.advance(chunk.start_ms+chunk.steps[chunk.commit_prefix-1].offset_ms)
-                    x,y=self.cursor;w,h,_,_=self.binding.geometry
+                    x,y=self.cursor;w,h,_,_=self.binding.geometry;forecast_carry=self.carry
                     for e in forecast.history[begin:]:
                         if e.kind=='text':raise ActionConflict('unsupported_text')
                         if e.kind=='move':
-                            x+=e.value[0];y+=e.value[1]
+                            delta,forecast_carry=quantize_motion(e.value,forecast_carry) if self.is_v2 else (e.value,forecast_carry)
+                            if self.binding.profile=='game_raw_counts':continue
+                            x+=delta[0];y+=delta[1]
                             if not 0<=x<w or not 0<=y<h:raise ActionConflict('out_of_bounds')
                 except ActionConflict as error:reason='disallowed_channel' if 'unsupported channel' in str(error) else str(error)
             if reason is not None:
@@ -193,7 +220,7 @@ class SafeExecutionController:
                 due=min(policy,cleanup)
                 if due>now:break
                 if policy<now-self.max_lateness_ms:self._cancel('late_chunk');return False
-                before=len(self.core.history)
+                before=len(self.core.history);next_carry=self.carry;attempted_motion=None;driver_attempted=False;motion_attempted=False
                 try:
                     self.core.advance(int(due))
                     if policy==due and len(self.core.history)==before:
@@ -202,14 +229,31 @@ class SafeExecutionController:
                         reason=self._gate()
                         if reason:raise ActionConflict(reason)
                         if event.kind=='move':
-                            x=self.cursor[0]+event.value[0];y=self.cursor[1]+event.value[1]
-                            w,h,_,_=self.binding.geometry
-                            if not 0<=x<w or not 0<=y<h:raise ActionConflict('out_of_bounds')
-                            call=self.driver.move_client(x,y);self.cursor=(call['x'],call['y'])
+                            requested=event.value
+                            if self.is_v2:
+                                quantized,next_carry=quantize_motion(requested,self.carry)
+                            else:quantized=requested
+                            reason=self._gate()
+                            if reason:raise ActionConflict(reason)
+                            attempted_motion=dict(requested=requested,quantized=quantized,submitted=None,observed=None,submission_attempted=False)
+                            if self.binding.profile=='game_raw_counts':
+                                if any(quantized):driver_attempted=True;motion_attempted=True
+                                call=self.driver.move_relative(*quantized) if any(quantized) else dict(kind='move_relative',dx=0,dy=0,driver=self.driver.kind)
+                                if any(quantized) and tuple(call.get('submitted',()))!=quantized:raise ActionConflict('uncertain_relative_submission')
+                            else:
+                                x=self.cursor[0]+quantized[0];y=self.cursor[1]+quantized[1];w,h,_,_=self.binding.geometry
+                                if not 0<=x<w or not 0<=y<h:raise ActionConflict('out_of_bounds')
+                                if any(quantized):driver_attempted=True;motion_attempted=True
+                                call=self.driver.move_client(x,y) if any(quantized) else dict(kind='move',x=x,y=y,driver=self.driver.kind)
+                                if self.is_v2 and (call['x'],call['y'])!=(x,y):raise ActionConflict('clipped_motion')
+                                self.cursor=(call['x'],call['y'])
+                            if self.is_v2:
+                                attempted_motion['submitted']=quantized;attempted_motion['submission_attempted']=motion_attempted;call=dict(call,motion=attempted_motion)
                         elif event.kind in ('down','up'):
-                            fn=getattr(self.driver,('button_' if event.channel in ('LMB','RMB','MMB') else 'key_')+event.kind)
-                            call=fn(event.channel)
-                        elif event.kind=='wheel':call=self.driver.wheel(event.value)
+                            fn=getattr(self.driver,('button_' if event.channel in MOUSE_V2 else 'key_')+event.kind)
+                            driver_attempted=True;call=fn(event.channel)
+                        elif event.kind=='wheel':
+                            driver_attempted=True;call=self.driver.wheel(event.value)
                         else:raise ActionConflict('unsupported_text')
                         proposal=self.channel_owners.get(event.channel,self.active_id) if event.kind=='up' else self.active_id
                         if event.kind=='down':self.channel_owners[event.channel]=proposal
@@ -217,7 +261,12 @@ class SafeExecutionController:
                         ids=(event.step_id,) if event.step_id else ()
                         self._record('executed',proposal,accepted=True,calls=(call,),steps=ids)
                         self._emit_effect(proposal,ids)
+                    if self.is_v2:
+                        reason=self._gate()
+                        if reason:raise ActionConflict(reason)
+                        self.carry=next_carry
                 except (OSError,ActionConflict) as e:
+                    if self.is_v2 and attempted_motion is not None:self._record('effect',self.active_id,accepted=True,reason='uncertain_or_partial_submission' if driver_attempted else 'canceled_before_submission',effect=dict(motion=attempted_motion,driver_submission_attempted=driver_attempted))
                     self._cancel(str(e));return False
             self.core.now_ms=now;return True
     def close(self):

@@ -93,6 +93,7 @@ def filter_idle_ticks(signal_rows, *, keep_idle_ratio=0.05, rng=None):
     for idx, row in enumerate(signal_rows):
         if not row.get('loss_mask', False):
             continue
+        if row.get('action_format','action-v1')!='action-v1':raise ValueError('v1 idle filter cannot reinterpret action-v2 labels')
         raw_action = row.get('action_json')
         if not raw_action:
             continue
@@ -171,6 +172,7 @@ class MixedGameDataset:
             root = Path(path).resolve()
             info_path = root / 'meta' / 'info.json'
             info = json.loads(info_path.read_text(encoding='utf-8')) if info_path.is_file() else {}
+            if info.get('action_format','action-v1')!='action-v1':raise ValueError('mixed v1 policy dataset cannot consume action-v2 until Step B')
             profile = str(info.get('profile', 'ui_client_px'))
             if self.allowed_profiles is not None and profile not in self.allowed_profiles:
                 continue

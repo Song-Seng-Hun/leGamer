@@ -49,14 +49,18 @@ class InputDriver(Protocol):
 
 class RecordingFakeDriver:
     kind='fake';dry_run=False
-    def __init__(self,*,supported=None,fail_once=None):
-        self.supported=tuple(supported if supported is not None else [True]*63)
-        if len(self.supported)!=63 or any(type(x) is not bool for x in self.supported):raise ValueError('63 boolean supported channels required')
+    def __init__(self,*,supported=None,fail_once=None,action_format='action-v1'):
+        if action_format not in ('action-v1','action-v2'):raise ValueError('unknown driver action format')
+        from ..core.action_registry import CHANNELS_V2,MOUSE_V2
+        self.action_format=action_format;self.channels=CHANNELS if action_format=='action-v1' else CHANNELS_V2
+        self.mouse_channels=('LMB','RMB','MMB') if action_format=='action-v1' else MOUSE_V2
+        self.supported=tuple(supported if supported is not None else [True]*len(self.channels))
+        if len(self.supported)!=len(self.channels) or any(type(x) is not bool for x in self.supported):raise ValueError(f'{len(self.channels)} boolean supported channels required')
         self.owned=set();self.foreign=set();self.calls=[];self.cancel_event=None;self.fail_once=fail_once
         self.cursor=(0.,0.)
     def _guard(self,channel=None,*,cleanup=False):
         if self.cancel_event is not None and self.cancel_event.is_set() and not cleanup:raise ActionConflict('stopped')
-        if channel is not None and (channel not in CHANNELS or not self.supported[CHANNELS.index(channel)]):raise ActionConflict('disallowed_channel')
+        if channel is not None and (channel not in self.channels or not self.supported[self.channels.index(channel)]):raise ActionConflict('disallowed_channel')
     def _call(self,kind,channel='',*,cleanup=False,**values):
         self._guard(channel or None,cleanup=cleanup)
         if self.fail_once==kind:self.fail_once=None;raise OSError('injected driver failure')
@@ -77,7 +81,7 @@ class RecordingFakeDriver:
     def physical_snapshot(self):return None
     def release_channels(self,channels,*,foreign=()):
         calls=[];errors=[];transferred=[];self.foreign.update(foreign)
-        order=sorted(set(channels)&self.owned,key=lambda c:(CHANNELS.index(c) in MODIFIERS,CHANNELS.index(c)))
+        order=sorted(set(channels)&self.owned,key=lambda c:(self.channels.index(c) in MODIFIERS,self.channels.index(c)))
         for channel in order:
             if channel in self.foreign:self.owned.remove(channel);transferred.append(channel);continue
             try:calls.append(self._up(channel,cleanup=True))
@@ -92,9 +96,9 @@ class DryRunDriver(RecordingFakeDriver):
 
 class Win32SendInputDriver(RecordingFakeDriver):
     kind='win32';dry_run=False
-    def __init__(self,*,hwnd,pid,geometry,backend,armed=False,api=None,supported=None):
+    def __init__(self,*,hwnd,pid,geometry,backend,armed=False,api=None,supported=None,action_format='action-v1'):
         if armed is not True or type(hwnd) is not int or hwnd<=0 or type(pid) is not int or pid<=0:raise PermissionError('explicit armed=True, HWND and PID required')
-        super().__init__(supported=supported)
+        super().__init__(supported=supported,action_format=action_format)
         self.hwnd,self.pid,self.geometry,self.backend=hwnd,pid,tuple(geometry),backend
         self.armed=True;self.expected_positions=[]
         if api is None:
@@ -107,7 +111,7 @@ class Win32SendInputDriver(RecordingFakeDriver):
             api.MapVirtualKeyW.argtypes=[U32,U32];api.MapVirtualKeyW.restype=U32
         self.api=api
         # Escape is a host STOP key, never a policy channel in this runtime.
-        self.supported=tuple(x and c!='Esc' and (c in ('LMB','RMB','MMB') or c in SCAN_CODES) for c,x in zip(CHANNELS,self.supported))
+        self.supported=tuple(x and c!='Esc' and (c in ('LMB','RMB','MMB') or c in SCAN_CODES) for c,x in zip(self.channels,self.supported))
         self._guard()
         state=backend.status(hwnd)
         if state.cursor_x is None or state.cursor_y is None:raise ActionConflict('cursor_unavailable')
@@ -168,6 +172,16 @@ class Win32SendInputDriver(RecordingFakeDriver):
         return int(self.api.MapVirtualKeyW(scan,3)) if scan is not None else 0
     def physical_snapshot(self):
         state=self.backend.status(self.hwnd)
-        held={c for c in CHANNELS if (vk:=self._vk(c)) and self.api.GetAsyncKeyState(vk)&0x8000}
+        held={c for c in self.channels if (vk:=self._vk(c)) and self.api.GetAsyncKeyState(vk)&0x8000}
         cursor=None if state.cursor_x is None or state.cursor_y is None else (state.cursor_x-state.origin_x,state.cursor_y-state.origin_y)
         return dict(held=held,cursor=cursor,escape=bool(self.api.GetAsyncKeyState(0x1b)&0x8000))
+
+
+class RecordingRelativeDriver(RecordingFakeDriver):
+    """CPU relative-count contract only. Native FPS injection is unsupported."""
+    kind='fake_relative'
+    def __init__(self,**kwargs):
+        super().__init__(action_format='action-v2',**kwargs)
+    def move_relative(self,dx,dy):
+        if any(type(v) is not int for v in (dx,dy)):raise ValueError('integer relative counts required')
+        return self._call('move_relative',dx=dx,dy=dy,submitted=(dx,dy),observed=None)

@@ -15,8 +15,10 @@ class BufferedInputObserver:
     state. Tests inject it; native code reads physical state outside hook callbacks.
     """
     capture_input=True
-    def __init__(self,hwnd,backend,clock,*,state_reader=None,control_source='demo',queue_limit=8192):
+    def __init__(self,hwnd,backend,clock,*,state_reader=None,control_source='demo',queue_limit=8192,action_format='action-v1'):
         if control_source not in SOURCES or type(queue_limit) is not int or queue_limit<1:raise ValueError('invalid observer config')
+        if action_format not in ('action-v1','action-v2'):raise ValueError('unknown observer action format')
+        self.action_format=action_format
         self.hwnd=hwnd;self.backend=backend;self.clock=clock;self.pid=backend.status(hwnd).pid
         self.state_reader=state_reader;self.control_source=control_source;self.queue_limit=queue_limit
         self.lock=threading.RLock();self.queue=deque();self.accepting=False;self.geometry=None;self.epoch=0
@@ -32,7 +34,7 @@ class BufferedInputObserver:
         if len(self.queue)>=self.queue_limit:
             self.error='input queue overflow; observation completeness lost';self.accepting=False
             raise RuntimeError(self.error)
-        now=self._now();self.queue.append(ObservedInput(self.hwnd,self.pid,now,now,kind,channel,value))
+        now=self._now();self.queue.append(ObservedInput(self.hwnd,self.pid,now,now,kind,channel,value,self.action_format))
     def _invalidate(self,reason):
         if self.accepting:self._append('boundary',value=dict(control_source=self.control_source,reason=reason))
         self.accepting=False;self.last_cursor=None
@@ -63,7 +65,9 @@ class BufferedInputObserver:
                 physical=self.state_reader() if self.state_reader else None
                 if physical is not None:
                     held,supported=physical
-                    value=input_snapshot(dict(held=list(held),supported=list(supported),control_source=self.control_source,epoch=self.epoch))
+                    value=dict(held=list(held),supported=list(supported),control_source=self.control_source,epoch=self.epoch)
+                    if self.action_format=='action-v2':value['action_format']='action-v2'
+                    value=input_snapshot(value,action_format=self.action_format)
                     self._append('input_state',value=value)
                 self.accepting=True
             after=self.backend.status(self.hwnd)
@@ -87,9 +91,9 @@ class Win32InputObserver(BufferedInputObserver):
     QPC timestamps measure callback observation time, not a reconstructed hardware
     timestamp. Hook stalls/desktop transitions cannot be certified by this API.
     """
-    def __init__(self,hwnd,backend,clock,*,enabled=False,api=None,control_source='demo',monitor_mode=False):
+    def __init__(self,hwnd,backend,clock,*,enabled=False,api=None,control_source='demo',monitor_mode=False,action_format='action-v1'):
         if enabled is not True:raise PermissionError('input capture requires explicit opt-in')
-        super().__init__(hwnd,backend,clock,state_reader=self._read_state,control_source=control_source)
+        super().__init__(hwnd,backend,clock,state_reader=self._read_state,control_source=control_source,action_format=action_format)
         self.monitor_mode=bool(monitor_mode)
         self.api=api;self.thread=None;self.thread_id=None;self.ready=threading.Event();self.closing=threading.Event();self.callbacks=[]
         self.scan_names={scan:name for name,scan in SCAN_CODES.items()}
@@ -109,6 +113,7 @@ class Win32InputObserver(BufferedInputObserver):
             vk={'LMB':1,'RMB':2,'MMB':4}.get(name)
             if vk is None:vk=self.api.MapVirtualKeyW(SCAN_CODES[name],3)
             supported.append(bool(vk));held.append(bool(vk and self.api.GetAsyncKeyState(vk)&0x8000))
+        if self.action_format=='action-v2':held.extend([False]*49);supported.extend([False]*49)
         return held,supported
     def handle_keyboard(self,message,event):
         if self.monitor_mode and not self.backend.status(self.hwnd).cursor_metadata()['cursor_in_client']:

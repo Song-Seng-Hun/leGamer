@@ -8,7 +8,7 @@ from collections import deque
 from dataclasses import asdict,replace
 import math,time
 import numpy as np
-from ..core.codec import ActionStep,ActionChunk,VirtualExecutor,ActionConflict,MOTION,PROFILE
+from ..core.codec import ActionStep,ActionChunk,VirtualExecutor,ActionConflict,MOTION,PROFILE,encode_chunk,decode_chunk
 from ..core.schema import FrameRecord
 from ..dataset.window import ObservationAssembler
 
@@ -36,10 +36,13 @@ class ChunkExecutionController:
         self.invalidate()
     def replace_chunk(self,proposal,obs_sample,*,current_frame=None,count_call=True):
         """Install the latest asynchronous plan; discard its predecessor suffix."""
+        proposal=decode_chunk(encode_chunk(proposal))  # Explicit cross-repository carrier boundary, preserving its version.
         k=proposal.commit_prefix
         if type(k) is not int or not 1<=k<=min(self.commit_prefix,len(proposal.steps)):raise ValueError('invalid predicted commit prefix')
         if proposal.profile!=getattr(obs_sample.get('state'),'profile',PROFILE):raise ValueError('predicted action profile differs from observation')
-        steps=tuple(ActionStep(s.step_id,s.offset_ms,s.dx,s.dy,tuple(s.commands),s.wheel_y,s.text,s.kind) for s in proposal.steps[:k])
+        expected=getattr(obs_sample.get('state'),'action_format','action-v1')
+        if getattr(proposal,'action_format','action-v1')!=expected:raise ValueError('chunk/state action format mismatch')
+        steps=tuple(replace(s,commands=tuple(s.commands)) for s in proposal.steps[:k])
         if any(s.offset_ms!=i*50 for i,s in enumerate(steps)):raise ValueError('chunk runner requires offsets0,50,... milliseconds')
         self.pending.clear();self.pending.extend(steps);self.start_goal=obs_sample.get('goal_text','')
         self.start_frame=np.array(current_frame,copy=True) if self.scene_change_threshold is not None else None

@@ -7,6 +7,9 @@ import numpy as np
 import pyarrow.parquet as pq
 from ..core.codec import ActionState,ActionStep,CHANNELS
 from ..core.schema import FrameRecord,ns
+from ..core.action_v2 import ActionStateV2,ActionStepV2,MotionSpec,decode_label
+from ..core.action_registry import CHANNEL_TABLE_HASH
+from ..core.window_labels import v2_label_config
 from .replay import ReplayEnv,list_episodes,DISTILL_SOURCES
 from ..core.frame_stack import select_frame_stack,FRAME_PERIOD_NS,resize_frame
 
@@ -86,8 +89,17 @@ class LeGamerWindowDataset:
     Episode-local decode is sequential on a cache miss, then reused under an LRU
     byte bound. This Step2 does not claim indexed random seek for very long media.
     """
-    def __init__(self,root,*,split,horizon=4,cache_bytes=128*1024*1024,ffmpeg=None,frame_stack=1,tick_stride_range=(1,1),seed=0,frame_size=(256,256)):
+    def __init__(self,root,*,split,horizon=4,cache_bytes=128*1024*1024,ffmpeg=None,frame_stack=1,tick_stride_range=(1,1),seed=0,frame_size=(256,256),action_format='action-v1'):
         if split not in ('train','eval') or horizon not in (4,8): raise ValueError('invalid split/horizon')
+        if action_format not in ('action-v1','action-v2'):raise ValueError('unknown dataset action format')
+        self.action_format=action_format;self.is_v2=action_format=='action-v2'
+        info=json.loads((Path(root)/'meta/info.json').read_text(encoding='utf8'))
+        if info.get('action_format','action-v1')!=action_format:raise ValueError('dataset action format mismatch; v1 policy requires v1 data until Step B')
+        self.motion=None;self.label_config_id=None
+        if self.is_v2:
+            values=dict(info['compiler_config']['motion']);values['axis_range']=tuple(values['axis_range']);self.motion=MotionSpec(**values)
+            config=v2_label_config(self.motion);self.label_config_id=__import__('hashlib').sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+            if info.get('schema_version')!='0.5' or info.get('compiler_config_id')!=self.label_config_id:raise ValueError('unknown v2 dataset compiler')
         self.root=Path(root); self.split=split; self.horizon=horizon
         self.assembler=ObservationAssembler(frame_stack=frame_stack,frame_size=frame_size if frame_stack==4 else None); self.cache=DecodedFrameCache(cache_bytes)
         if len(tick_stride_range)!=2 or any(type(x) is not int or x<1 for x in tick_stride_range) or tick_stride_range[1]<tick_stride_range[0]:raise ValueError('ordered positive tick stride range required')
@@ -104,7 +116,12 @@ class LeGamerWindowDataset:
             if replay.source_kind=='window_capture':
                 from ..core.window_labels import LABELER_VERSION,CONFIG_ID
                 for row in signals:
-                    if row['labeler_version']==LABELER_VERSION:
+                    if self.is_v2:
+                        if row['labeler_version']!='window-labeled-v2' or row.get('action_format')!='action-v2' or row.get('channel_table_hash')!=CHANNEL_TABLE_HASH or row.get('compiler_config_id')!=self.label_config_id:raise ValueError('v2 window label contract mismatch')
+                        if len(row.get('supported',()))!=112 or any(type(x) is not bool for x in row['supported']):raise ValueError('v2 supported mask mismatch')
+                        if len(row.get('held_before',()))!=112 or any(type(x) is not bool for x in row['held_before']):raise ValueError('v2 held state mismatch')
+                        if row['loss_mask'] and not row.get('input_state_known'):raise ValueError('v2 label without observed state')
+                    elif row['labeler_version']==LABELER_VERSION:
                         if row.get('compiler_config_id')!=CONFIG_ID:raise ValueError('unknown window label compiler')
                         if len(row.get('supported',()))!=63 or any(type(x) is not bool for x in row['supported']):raise ValueError('invalid supported mask')
                         if row['loss_mask'] and not row.get('input_state_known'):raise ValueError('label without causal held state')
@@ -169,14 +186,15 @@ class LeGamerWindowDataset:
         held=tuple(row['held_before'])
         window=episode['replay'].source_kind=='window_capture'
         replay_video=episode['replay'].source_kind in ('video_import','teacher_adapter','lumine2_import')+DISTILL_SOURCES
-        known=window and row.get('labeler_version')=='window-labeled-v1' and row.get('input_state_known') is True
-        state=ActionState(profile=episode['replay'].meta.profile,cursor_uv=cursor,cursor_position_valid=cursor_valid,cursor_visible=bool(latest and latest.get('cursor_visible',True)),
-                          width=latest.get('client_width',256) if latest else 256,height=latest.get('client_height',256) if latest else 256,held=held,owned=held,
-                          supported=tuple(row['supported']) if replay_video else tuple(row['supported']) if known else (False,)*63 if window else (True,)+(False,)*62,
+        known=window and row.get('labeler_version')==('window-labeled-v2' if self.is_v2 else 'window-labeled-v1') and row.get('input_state_known') is True
+        state_type=ActionStateV2 if self.is_v2 else ActionState
+        state=state_type(profile=episode['replay'].meta.profile,cursor_uv=cursor,cursor_position_valid=cursor_valid,cursor_visible=bool(latest and latest.get('cursor_visible',True)),
+                          width=latest.get('client_width',256) if latest else 256,height=latest.get('client_height',256) if latest else 256,held=held,owned=(False,)*112 if self.is_v2 else held,
+                          supported=(False,)*112 if self.is_v2 else tuple(row['supported']) if replay_video else tuple(row['supported']) if known else (False,)*(112 if self.is_v2 else 63) if window else (True,)+(False,)*62,
                           kind='SOURCE_MISSING' if window and not known else 'STATE',last_executed=(0.,0.,0.),dt=self.tick_dt[eid,tick]/1e9)
         sample=self.assembler.assemble(eid,decision,frames,lambda fid:self.frame_image(eid,fid),
             goal_text=episode['replay'].frames[0]['goal_text'],state=state)
-        steps=[]; mask=[]
+        steps=[]; mask=[];channel_masks=[];actuator_caps=[]
         for future in range(self.horizon):
             j=tick+future; valid=j<len(episode['signals']) and episode['signals'][j]['decision_ns']<=episode['terminal_ns']
             label=episode['signals'][j] if j<len(episode['signals']) else None
@@ -185,9 +203,17 @@ class LeGamerWindowDataset:
                 valid=bool(valid and row.get('input_state_known') and label.get('input_epoch')==row.get('input_epoch'))
             if window:valid=bool(valid and known and label.get('input_epoch')==row.get('input_epoch') and label.get('control_source')==row.get('control_source'))
             if valid:
-                obj=json.loads(label['action_json']); obj['commands']=tuple(obj['commands']); step=ActionStep(**obj)
-            else: step=ActionStep(f'pad-{future}',future*50,kind='PAD')
+                if self.is_v2:
+                    step,carrier=decode_label(label['action_json'])
+                    if carrier.motion!=self.motion or carrier.observed_label_mask!=tuple(label['supported']):raise ValueError('v2 label metadata mismatch')
+                else:
+                    obj=json.loads(label['action_json']); obj['commands']=tuple(obj['commands']); step=ActionStep(**obj)
+            else: step=(ActionStepV2 if self.is_v2 else ActionStep)(f'pad-{future}',future*50,kind='PAD')
+            if self.is_v2:
+                channel_masks.append(carrier.observed_label_mask if valid else (False,)*112)
+                actuator_caps.append(carrier.actuator_capabilities if valid else None)
             steps.append(step); mask.append(valid)
+        if self.is_v2:sample.update(action_format='action-v2',motion=self.motion,channel_table_hash=CHANNEL_TABLE_HASH,channel_label_mask=tuple(channel_masks),actuator_capabilities=tuple(actuator_caps),observation_supported=tuple(row['supported']),ownership_observed=False)
         sample.update(control_source=row.get('control_source','demo'),input_epoch=row.get('input_epoch',0),target_steps=tuple(steps),action_loss_mask=np.array(mask,dtype=bool),split=self.split)
         return sample
 
