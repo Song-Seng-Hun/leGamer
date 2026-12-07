@@ -123,3 +123,26 @@ The example selects new unified_haru learned weights explicitly. Temporal policy
 checkpoints saved before Haru unification require policy kwargs
 `"architecture":"legacy"` with their matching vision configuration. Loading
 never falls back between architectures after a key/shape mismatch.
+
+
+### Full-window H-nets center replay
+
+`HNetBCPolicy(realtime_accel="auto")` uses H-nets' shared full-window center
+graph once the rolling256-token window reaches a stable shape, for both action
+formats and UI/FPS profiles. Existing `realtime_accel="off"` selects native
+execution; CPU, training and grad-enabled calls remain native. The temporal4
+Conv3D still consumes all four frames, and every tick projects all valid Vision
+slots plus its action-state token. This changes graph dispatch rather than model
+weights or the action carrier. Capture is lazy and must be prewarmed; episode,
+window and input-epoch changes retain the policy/session reset contract. See
+H-nets `docs/stream_accel.md` for bounded cache and fatal-capture semantics.
+
+Measured tradeoffs (RTX2060, temporal4/256x256, trained v1/v2 heads, shared
+desktop): each of the eight arm medians decreased; the mean of those medians
+was 46.04ms before and 39.25ms after. Two p95 arms increased. Seven of eight
+arms met p95<=50ms; one FPS v2 arm measured 50.564ms, so the 20 Hz goal
+in every arm was not achieved. These are observations from 20 samples per arm,
+not an unconditional speed or tail-latency guarantee. Observed median prewarm
+cost increased from 2.379s to 2.547s; keep cold/prewarm costs separate.
+The existing auto path retains this equivalent warmed full-window replay for
+the measured median benefit. `realtime_accel="off"` selects native execution.

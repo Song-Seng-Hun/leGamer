@@ -102,7 +102,9 @@ def test_real_spawn_publishes_action_before_blocked_talk(tmp_path,stop_during_ta
         state=_assert_clean(runtime,result,audit)
         talks=[e for e in result['events'] if e['kind']=='talk'];steps=[e for e in result['events'] if e['kind']=='step']
         if stop_during_talk:assert not talks and result['inferences']==1
-        else:assert talks and steps and steps[0]['at_ns']<talks[0]['at_ns']
+        else:
+            # The held/finish barrier proves causality; coarse Windows clocks may tie.
+            assert talks and steps and steps[0]['at_ns']<=talks[0]['at_ns']
         assert not any(e['kind']=='deadman' for e in result['events'])
         assert any(r['kind']=='down' and r['channel']=='LMB' for r in state['calls'])
     finally:finish.set();runtime.stop()
