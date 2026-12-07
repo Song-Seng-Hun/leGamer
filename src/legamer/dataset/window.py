@@ -95,11 +95,17 @@ class LeGamerWindowDataset:
         self.action_format=action_format;self.is_v2=action_format=='action-v2'
         info=json.loads((Path(root)/'meta/info.json').read_text(encoding='utf8'))
         if info.get('action_format','action-v1')!=action_format:raise ValueError('dataset action format mismatch; v1 policy requires v1 data until Step B')
+        from ..core.deployment import DeploymentContract
+        self.deployment_contract=DeploymentContract.from_dict(info['deployment_contract']) if info.get('deployment_contract') is not None else None
+        if self.deployment_contract is not None and (not self.is_v2 or tuple(frame_size)!=self.deployment_contract.frame_size or frame_stack!=4):raise ValueError('dataset deployment spatial/format mismatch')
         self.motion=None;self.label_config_id=None
         if self.is_v2:
             values=dict(info['compiler_config']['motion']);values['axis_range']=tuple(values['axis_range']);self.motion=MotionSpec(**values)
             config=v2_label_config(self.motion);self.label_config_id=__import__('hashlib').sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest()
             if info.get('schema_version')!='0.5' or info.get('compiler_config_id')!=self.label_config_id:raise ValueError('unknown v2 dataset compiler')
+        if self.deployment_contract is not None:
+            c=self.deployment_contract
+            if self.motion!=c.motion or info.get('profile')!=c.action_profile or info.get('video_profile')!=c.recording_encoding or info.get('crf')!=c.recording_crf:raise ValueError('dataset deployment motion/profile/transport mismatch')
         self.root=Path(root); self.split=split; self.horizon=horizon
         self.assembler=ObservationAssembler(frame_stack=frame_stack,frame_size=frame_size if frame_stack==4 else None); self.cache=DecodedFrameCache(cache_bytes)
         if len(tick_stride_range)!=2 or any(type(x) is not int or x<1 for x in tick_stride_range) or tick_stride_range[1]<tick_stride_range[0]:raise ValueError('ordered positive tick stride range required')
@@ -110,6 +116,11 @@ class LeGamerWindowDataset:
             marker=pq.read_table(self.root/'meta'/'episodes'/f'{eid}.parquet').to_pylist()[0]
             if json.loads(marker['meta_json'])['split']!=split: continue
             replay=ReplayEnv(self.root,eid,ffmpeg=ffmpeg)
+            if self.deployment_contract is not None:
+                capture=json.loads(marker['capture_json'])
+                self.deployment_contract.match(capture.get('deployment_contract'))
+                target=capture.get('capture_target','window_client')
+                if target!=self.deployment_contract.capture_target:raise ValueError('dataset capture target mismatch')
             signals=pq.read_table(self.root/'signals'/f'{eid}.parquet').to_pylist()
             if any(r['episode_id']!=eid or r['tick_index']!=i or r['decision_ns']!=replay.meta.start_ns+i*50_000_000 for i,r in enumerate(signals)):
                 raise ValueError('invalid signal episode/tick order')
@@ -194,6 +205,10 @@ class LeGamerWindowDataset:
                           kind='SOURCE_MISSING' if window and not known else 'STATE',last_executed=(0.,0.,0.),dt=self.tick_dt[eid,tick]/1e9)
         sample=self.assembler.assemble(eid,decision,frames,lambda fid:self.frame_image(eid,fid),
             goal_text=episode['replay'].frames[0]['goal_text'],state=state)
+        if self.deployment_contract is not None:
+            from ..core.deployment import format_goal
+            sample['goal_text'],sample['goal_source']=format_goal(sample['goal_text'])
+            sample['deployment_contract']=self.deployment_contract.to_dict()
         steps=[]; mask=[];channel_masks=[];actuator_caps=[]
         for future in range(self.horizon):
             j=tick+future; valid=j<len(episode['signals']) and episode['signals'][j]['decision_ns']<=episode['terminal_ns']

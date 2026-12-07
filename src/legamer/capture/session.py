@@ -106,6 +106,7 @@ class WindowSegment(EpisodeRecorder):
             input_capture_enabled=not isinstance(self.owner.observer,NoInputObserver),
             supervised_input_enabled=self.owner.input_enabled,
             labeler_version=self.owner.info['labeler_version'],compiler_config_id=self.owner.info.get('compiler_config_id'),
+            deployment_contract=self.owner.deployment_contract.to_dict() if self.owner.deployment_contract else None,goal_source=self.owner.goal_source,
             tracks={k:'disabled' for k in self.meta.optional_streams})))
 
     def close(self):
@@ -118,11 +119,18 @@ class WindowSegment(EpisodeRecorder):
 class CaptureSession:
     segment_class=WindowSegment   # capture.monitor swaps in MonitorSegment for whole-monitor sessions
     def __init__(self,root,hwnd,*,backend,clock,observer=None,goal_text='',segment_max_frames=120,
-                 segment_max_seconds=10.,video_profile='h264_yuv420p',crf=20,ffmpeg=None,split='train',action_format='action-v1',motion=None):
+                 segment_max_seconds=10.,video_profile='h264_yuv420p',crf=20,ffmpeg=None,split='train',action_format='action-v1',motion=None,deployment_contract=None,goal_source=None):
         if type(hwnd) is not int or hwnd<=0:raise ValueError('explicit positive HWND required')
         if type(segment_max_frames) is not int or segment_max_frames<1 or not math.isfinite(segment_max_seconds) or segment_max_seconds<=0:raise ValueError('invalid segment budget')
         if split not in ('train','eval'):raise ValueError('invalid capture split')
         if action_format not in ('action-v1','action-v2'):raise ValueError('unknown capture action format')
+        from ..core.deployment import DeploymentContract,format_goal
+        self.deployment_contract=DeploymentContract.from_dict(deployment_contract) if deployment_contract is not None else None
+        if self.deployment_contract is not None:
+            if action_format!=self.deployment_contract.action_format or (motion or MotionSpec())!=self.deployment_contract.motion:raise ValueError('capture deployment format/motion mismatch')
+            if video_profile!=self.deployment_contract.recording_encoding or getattr(backend,'max_long_side',None) is not None:raise ValueError('capture spatial/declared recording codec mismatch')
+            goal_text,goal_source=format_goal(goal_text,goal_source)
+        self.goal_source=goal_source
         self.action_format=action_format;self.motion=motion or MotionSpec()
         if action_format=='action-v2' and self.motion.motion_profile!='UI_PIXEL':raise ValueError('native raw-count capture unsupported; cursor differences are UI pixels')
         self.split=split;self.observer=observer or NoInputObserver();self.input_enabled=getattr(self.observer,'capture_input',False) is True
@@ -131,6 +139,7 @@ class CaptureSession:
         if not state.valid or not state.pid:raise ValueError('selected window does not exist')
         self.root=Path(root).resolve();self.root.mkdir(parents=True,exist_ok=True)
         self.video=video_settings(video_profile,crf);self.ffmpeg=ffmpeg_path(ffmpeg)
+        if self.deployment_contract is not None and self.video['crf']!=self.deployment_contract.recording_crf:raise ValueError('capture declared CRF mismatch')
         self.info=dict(format='legamer-step3',schema_version='0.3',dataset_id='window-capture',profile='ui_client_px',
             fps=20,video_codec='h264',labeler_version='window-unlabeled-v1',quality_psnr_min=MIN_PSNR_DB,**self.video)
         if self.input_enabled:
@@ -140,6 +149,7 @@ class CaptureSession:
             from ..core.window_labels import v2_label_config
             config=v2_label_config(self.motion)
             self.info.update(schema_version='0.5',action_format='action-v2',labeler_version=config['version'],compiler_config=config,compiler_config_id=hashlib.sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest())
+        if self.deployment_contract is not None:self.info['deployment_contract']=self.deployment_contract.to_dict()
         info=self.root/'meta'/'info.json'
         if info.exists() and json.loads(info.read_text(encoding='utf-8'))!=self.info:raise ValueError('dataset schema/config mismatch')
         self.hwnd=hwnd;self.pid=state.pid;self.backend=backend;self.clock=clock
@@ -195,6 +205,7 @@ class CaptureSession:
         events=tuple(self.observer.poll(before,self.clock))
         try:image=self.backend.capture_client(before)
         except OSError as error:return self._drop(getattr(error,'drop_reason','capture_failed'))   # e.g. capture_failed_black
+        if self.deployment_contract is not None and tuple(image.shape[1:])!=self.deployment_contract.frame_size:raise ValueError('capture spatial recipe frame-size mismatch')
         after=self.backend.status(self.hwnd);reason=after.rejection(self.pid)
         if reason:return self._drop('post_capture_'+reason)
         if after.geometry!=before.geometry:return self._drop('geometry_changed_during_capture')

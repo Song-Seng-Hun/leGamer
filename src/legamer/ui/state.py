@@ -89,7 +89,9 @@ class SubtitleState:
 class SessionController:
     """Sync methods belong to one I/O worker. GUI may set the Emergency Event."""
     """Default target is the leftmost monitor's full screen (`target_kind='monitor'`); select_target switches to one window."""
-    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep,feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=False,observer_factory=None):
+    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep,feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=False,observer_factory=None,action_format='action-v1'):
+        if action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
+        self.action_format=action_format
         self.output_dir=output_dir;self.backend=backend;self.monitor_backend=monitor_backend;self.clock_factory=clock_factory;self.session_factory=session_factory
         self.executor=executor;self.auto_game_dir=auto_game_dir;self.auto_game_delay_s=float(auto_game_delay_s);self.sleep_fn=sleep_fn
         self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
@@ -152,9 +154,13 @@ class SessionController:
         clock=(self.clock_factory or QPCClock)()
         try:
             options={}
+            if self.action_format=='action-v2':
+                from ..core.deployment import DeploymentContract
+                if not self.capture_input:raise ValueError('v2 requires supervised input capture')
+                options.update(action_format='action-v2',deployment_contract=DeploymentContract.for_capture('monitor' if self.target_kind=='monitor' else 'window_client').to_dict(),goal_source='user')
             if self.capture_input:
                 from ..capture.input_observer import Win32InputObserver
-                self.observer=(self.observer_factory or Win32InputObserver)(handle,backend,clock,enabled=True,monitor_mode=self.target_kind=='monitor')
+                self.observer=(self.observer_factory or Win32InputObserver)(handle,backend,clock,enabled=True,monitor_mode=self.target_kind=='monitor',**({'action_format':'action-v2'} if self.action_format=='action-v2' else {}))
                 if getattr(self.observer,'capture_input',False) is not True:raise ValueError('observer must support supervised input capture')
                 if hasattr(self.observer,'start'):self.observer.start()
                 options['observer']=self.observer

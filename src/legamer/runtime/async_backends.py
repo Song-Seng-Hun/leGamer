@@ -9,36 +9,56 @@ class MonotonicClock:
 
 
 class WindowCaptureSource:
-    def __init__(self,hwnd,pid):
+    def __init__(self,hwnd,pid,*,deployment_contract=None):
         from ..capture.backend import Win32Backend
-        self.backend=Win32Backend();self.hwnd=hwnd;self.pid=pid;self.geometry=None
+        from ..core.deployment import DeploymentContract
+        self.deployment_contract=DeploymentContract.from_dict(deployment_contract) if deployment_contract is not None else None
+        if self.deployment_contract is not None:self.deployment_contract.require_native()
+        self.backend=Win32Backend(max_long_side=None);self.hwnd=hwnd;self.pid=pid;self.geometry=None
     def capture(self):
         state=self.backend.status(self.hwnd);reason=state.rejection(self.pid)
         if reason:raise RuntimeError(reason)
         if self.geometry is None:self.geometry=state.geometry
         if state.geometry!=self.geometry:raise RuntimeError('geometry_changed')
         capture=time.monotonic_ns();image=self.backend.capture_client(state)
+        if self.deployment_contract is not None and tuple(image.shape[1:])!=self.deployment_contract.frame_size:raise ValueError('live capture spatial recipe mismatch')
         return image,capture,time.monotonic_ns()
     def close(self):pass
 
 
 class HNetPolicyBackend:
-    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8,action_format='action-v1',action_profile='ui_client_px',motion=None):
+    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8,action_format='action-v1',action_profile='ui_client_px',motion=None,deployment_contract=None):
+        import os,warnings,logging
+        if str(device).startswith('cuda'):
+            value=os.environ.get('CUDA_LAUNCH_BLOCKING')
+            logging.getLogger(__name__).info('Realtime CUDA_LAUNCH_BLOCKING=%r before Torch startup',value)
+            if value=='1':warnings.warn('CUDA_LAUNCH_BLOCKING=1 diagnostic mode can violate realtime latency; caller debug choice retained',RuntimeWarning,stacklevel=2)
         import torch
         from ..adapters.hnets import HNetBCPolicy
         config=dict(vision_config or {});config.setdefault('t_patch',4)
         if motion is not None:
             from hnets.action_v2 import MotionSpec
             motion=MotionSpec(**dict(motion,axis_range=tuple(motion.get('axis_range',(256.,256.)))))
+        self.action_format=action_format;self.action_profile=action_profile
         self.torch=torch;self.device=device;self.last_talk=None;self.generate_talk=generate_talk;self._talk_sample=None
-        self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=device,horizon=horizon,vision_cfg=config,vision_backend='hit',architecture=architecture,max_center_tokens=max_center_tokens,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,action_profile=action_profile,motion=motion).eval()
+        self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=device,horizon=horizon,vision_cfg=config,vision_backend='hit',architecture=architecture,max_center_tokens=max_center_tokens,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,action_profile=action_profile,motion=motion,deployment_contract=deployment_contract).eval()
         if self.policy.frame_stack!=4:raise ValueError('async backend requires temporal4 policy')
         if policy_checkpoint is not None:
-            state=torch.load(policy_checkpoint,map_location='cpu',weights_only=False)
+            state=torch.load(policy_checkpoint,map_location='cpu',weights_only=True)
             self.policy.load_policy_checkpoint(state)
+        self.validated_artifact=bool(self.policy.artifact_verified)
+        self.deployment_contract=self.policy.deployment_contract
+    def _sample(self,sample):
+        if self.deployment_contract is not None:
+            from ..core.deployment import format_goal
+            self.deployment_contract.match(sample.get('deployment_contract'))
+            sample=dict(sample,goal_text=format_goal(sample.get('goal_text',''),sample.get('goal_source'))[0])
+        return sample
     def prewarm(self,sample):
+        sample=self._sample(sample)
         with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):self.policy.prewarm(sample)
     def predict_chunk(self,sample,*,commit_prefix):
+        sample=self._sample(sample)
         with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):chunk=self.policy.predict_chunk(sample,commit_prefix=commit_prefix,generate_talk=False)
         self.last_talk=None
         self._talk_sample={k:sample[k] for k in ('goal_text','talk_prompt_ids') if k in sample} if self.generate_talk else None
@@ -61,17 +81,37 @@ class HNetPolicyBackend:
 
 class SafeActuatorBackend:
     """Host-bound existing controller; OS arming remains an explicit constructor gate."""
-    def __init__(self,binding,*,allow_os_input=False):
+    def __init__(self,binding,*,allow_os_input=False,deployment_contract=None,learned_artifact_ready=False):
+        if type(allow_os_input) is not bool:raise ValueError('OS authority must be bool')
+        if allow_os_input and learned_artifact_ready is not True:raise ValueError('native actuator requires validated learned artifact readiness')
         from ..capture.backend import Win32Backend
         from ..exec.controller import SafeExecutionController,IntentBinding
         from ..exec.driver import Win32SendInputDriver,DryRunDriver
         values=dict(binding);values['geometry']=tuple(values['geometry'])
-        self.binding=IntentBinding(**values);backend=Win32Backend();clock=MonotonicClock()
+        from ..core.deployment import DeploymentContract
+        from ..core.action_v2 import ActionStateV2
+        from ..core.codec import ActionState
+        self.deployment_contract=DeploymentContract.from_dict(deployment_contract) if deployment_contract is not None else None
+        self.binding=IntentBinding(**values)
+        if self.deployment_contract is not None:
+            c=self.deployment_contract
+            if self.binding.action_format!=c.action_format or self.binding.profile!=c.action_profile or tuple(self.binding.axis_range)!=c.motion.axis_range or self.binding.coordinate_transform_id!=c.motion.coordinate_transform_id:raise ValueError('actuator/deployment binding mismatch')
+            if allow_os_input:c.require_native()
+        elif allow_os_input:raise ValueError('native actuator requires verified deployment contract')
+        backend=Win32Backend();clock=MonotonicClock();observed=backend.status(self.binding.hwnd);meta=observed.cursor_metadata()
+        if self.binding.profile=='ui_client_px' and not meta['cursor_valid']:raise ValueError('initial observed UI cursor unavailable')
+        if observed.geometry!=self.binding.geometry:raise ValueError('initial observed geometry/binding mismatch')
+        seed_type=ActionStateV2 if self.binding.action_format=='action-v2' else ActionState
+        seed=seed_type(profile=self.binding.profile,cursor_uv=(meta['cursor_u'],meta['cursor_v']) if meta['cursor_valid'] else (0.,0.),cursor_visible=meta['cursor_visible'],cursor_position_valid=meta['cursor_valid'],width=observed.width,height=observed.height)
         driver=Win32SendInputDriver(hwnd=self.binding.hwnd,pid=self.binding.pid,geometry=self.binding.geometry,backend=backend,armed=True,action_format=self.binding.action_format) if allow_os_input is True else DryRunDriver(action_format=self.binding.action_format)
-        self.controller=SafeExecutionController(self.binding,backend=backend,clock=clock,driver=driver,allow_os_input=allow_os_input)
+        self.controller=SafeExecutionController(self.binding,backend=backend,clock=clock,driver=driver,allow_os_input=allow_os_input,state=seed,allowed=self.deployment_contract.capability_limits if self.deployment_contract else None)
     def state(self):
         c=self.controller;w,h,_,_=c.binding.geometry
-        return c.core.snapshot(cursor_uv=(c.cursor[0]/(w-1),c.cursor[1]/(h-1)),width=w,height=h,cursor_position_valid=c.binding.profile!='game_raw_counts')
+        observed=c.backend.status(c.binding.hwnd)
+        if observed.rejection(c.binding.pid) or observed.geometry!=c.binding.geometry:raise ValueError('observed target/geometry changed')
+        meta=observed.cursor_metadata()
+        # Refresh observations; held/pending/owned remain the executor ledger.
+        return c.core.snapshot(cursor_uv=(meta['cursor_u'],meta['cursor_v']) if meta['cursor_valid'] else (0.,0.),width=w,height=h,cursor_position_valid=meta['cursor_valid'],cursor_visible=meta['cursor_visible'])
     def execute_step(self,step,plan,*,start_ms):
         # Model supplies action intent only. Binding/lease remain host-owned.
         s=replace(step,offset_ms=0)

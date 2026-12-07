@@ -35,11 +35,12 @@ class ActuatorBackend(Protocol):
 class BackendSpec:
     factory:object
     kwargs:dict=field(default_factory=dict)
-    def create(self):
+    def create(self,**internal):
         factory=self.factory
         if isinstance(factory,str):
             module,name=factory.split(':',1);factory=getattr(importlib.import_module(module),name)
-        return factory(**self.kwargs)
+        if set(internal)&set(self.kwargs):raise ValueError('internal runtime approval cannot come from configuration')
+        return factory(**self.kwargs,**internal)
 
 
 @dataclass(frozen=True)
@@ -54,10 +55,17 @@ class AsyncConfig:
     goal_text:str=''
     target_version:str='runtime'
     episode_id:str='runtime'
+    deployment_contract:dict|None=None
+    goal_source:str|None=None
     def __post_init__(self):
         if any(type(x) is not int or x<1 for x in (self.width,self.height,self.horizon,self.deadman_ms)) or self.frame_stack!=4 or self.period_ns!=FRAME_PERIOD_NS or self.horizon>8:
             raise ValueError('4-frame20Hz contract and positive dimensions/horizon/deadman required')
         if not 0<self.join_timeout_s<=30:raise ValueError('bounded positive join timeout required')
+        if self.deployment_contract is not None:
+            from ..core.deployment import DeploymentContract
+            c=DeploymentContract.from_dict(self.deployment_contract)
+            object.__setattr__(self,'deployment_contract',c.to_dict())
+            if (self.height,self.width)!=c.frame_size:raise ValueError('runtime spatial recipe mismatch')
 
 
 class SharedSignal:
@@ -129,11 +137,11 @@ def _unpack_frame(payload,config):
 
 def _read_state(slot):
     item=slot.read()
-    if item is None:return ActionState()
-    values=json.loads(item[1])['state']
-    for name in ('held','owned','pending_tap','supported','cursor_uv','last_executed'):values[name]=tuple(values[name])
-    from ..core.action_v2 import state_from_dict
-    return state_from_dict(values)
+    if item is None:return None
+    from ..core.deployment import ActuatorSnapshot
+    snapshot=ActuatorSnapshot.from_dict(json.loads(item[1]))
+    if snapshot.sampled_ns>time.monotonic_ns():raise ValueError('future actuator state')
+    return snapshot
 
 
 def _running(stop):
@@ -153,7 +161,7 @@ def _capture_loop(backend,config,slots,stop,ready,events,counters):
         if item is None:stop.set();break
         image,capture_ns,available_ns=item
         clip=ring.push(image,capture_ns=int(capture_ns),available_ns=int(available_ns),frame_seq=seq,frame_id=f'{config.episode_id}:{seq}',target_version=config.target_version)
-        frames.write(_pack_frame(clip,frame_seq=seq,capture_ts_ns=int(capture_ns),dt_ms=config.period_ns/1e6))
+        frames.write(_pack_frame(clip,frame_seq=seq,capture_ts_ns=int(capture_ns),dt_ms=config.period_ns/1e6,deployment_contract=config.deployment_contract))
         counters[0]+=1;seq+=1;deadline+=config.period_ns
         if deadline<time.monotonic_ns()-config.period_ns:deadline=time.monotonic_ns()+config.period_ns
 
@@ -164,8 +172,21 @@ def _model_loop(backend,config,slots,stop,ready,events,counters):
     while first is None and _running(stop):
         first=frames.read();stop.wait(.002 if first is None else 0)
     if first is None:return
+    snapshot=None
+    while snapshot is None and _running(stop):
+        snapshot=_read_state(states)
+        if snapshot is None:stop.wait(.003)
+    if snapshot is None:return
+    if not snapshot.valid:raise ValueError('initial actuator state invalid')
+    expected_format=getattr(backend,'action_format',None)
+    if expected_format is not None and getattr(snapshot.state,'action_format','action-v1')!=expected_format:raise ValueError('initial actuator typed format mismatch')
+    if config.deployment_contract is not None:
+        from ..core.deployment import DeploymentContract
+        c=DeploymentContract.from_dict(config.deployment_contract)
+        if getattr(snapshot.state,'action_format','action-v1')!=c.action_format or snapshot.state.profile!=c.action_profile:raise ValueError('initial actuator state format/profile mismatch')
+        if any(a and not b for a,b in zip(snapshot.state.supported,c.capability_limits)):raise ValueError('actuator state exceeds deployment capabilities')
     template=_unpack_frame(first[1],config)
-    template.update(state=_read_state(states),goal_text=config.goal_text,episode_id=config.episode_id)
+    template.update(state=snapshot.state,state_sampled_ns=snapshot.sampled_ns,state_valid=snapshot.valid,goal_text=config.goal_text,goal_source=config.goal_source,episode_id=config.episode_id)
     backend.prewarm(template)
     if not _running(stop):return
     _emit(events,'model','prewarmed');ready.set()
@@ -175,12 +196,17 @@ def _model_loop(backend,config,slots,stop,ready,events,counters):
         seq,payload=item;sample=_unpack_frame(payload,config)
         started=time.monotonic_ns();decision=sample['decision_ns']
         dt=.05 if previous is None else max(0.,(decision-previous)/1e9)
-        sample.update(state=replace(_read_state(states),dt=dt),dt_ms=dt*1000,goal_text=config.goal_text,episode_id=config.episode_id,model_started_ns=started)
+        snapshot=_read_state(states)
+        if snapshot is None:
+            stop.wait(.003);continue  # Transient SHM contention retries; existing STOP/deadman bounds it.
+        if not snapshot.valid:raise ValueError('actuator state invalid')
+        if config.deployment_contract is not None and (getattr(snapshot.state,'action_format','action-v1')!=c.action_format or snapshot.state.profile!=c.action_profile or any(a and not b for a,b in zip(snapshot.state.supported,c.capability_limits))):raise ValueError('actuator state deployment mismatch')
+        sample.update(state=replace(snapshot.state,dt=dt),state_sampled_ns=snapshot.sampled_ns,state_valid=snapshot.valid,dt_ms=dt*1000,goal_text=config.goal_text,goal_source=config.goal_source,episode_id=config.episode_id,model_started_ns=started)
         proposal=backend.predict_chunk(sample,commit_prefix=config.horizon)
         if not _running(stop):break
         if not isinstance(proposal,ActionChunk):raise ValueError('policy must return ActionChunk')
         produced=time.monotonic_ns()
-        plans.write(json.dumps(dict(chunk=encode_chunk(proposal),produced_ns=produced,observation_capture_ns=sample['frame_capture_ns'][-1],frame_seq=sample['frame_seq'],target_version=config.target_version),allow_nan=False).encode())
+        plans.write(json.dumps(dict(chunk=encode_chunk(proposal),produced_ns=produced,state_sampled_ns=sample['state_sampled_ns'],state_valid=sample['state_valid'],deployment_contract=config.deployment_contract,observation_capture_ns=sample['frame_capture_ns'][-1],frame_seq=sample['frame_seq'],target_version=config.target_version),allow_nan=False).encode())
         counters[1]+=1;seen=seq;previous=decision
         _emit(events,'model','plan',frame_seq=sample['frame_seq'],produced_ns=produced)
         after_publish=getattr(backend,'after_plan_publish',None)
@@ -193,6 +219,9 @@ def _model_loop(backend,config,slots,stop,ready,events,counters):
 def _actuator_loop(backend,config,slots,stop,ready,events,counters):
     _,plans,states=slots
     runner=ChunkExecutionController(lambda *a,**k:None,commit_prefix=config.horizon)
+    from ..core.deployment import ActuatorSnapshot
+    initial=backend.state()
+    states.write(json.dumps(ActuatorSnapshot(initial,time.monotonic_ns(),initial.cursor_position_valid or initial.profile=='game_raw_counts').to_dict(),allow_nan=False).encode())
     seen=0;current=None;last_plan=None;deadline=time.monotonic_ns()
     while _running(stop):
         now=time.monotonic_ns()
@@ -200,6 +229,7 @@ def _actuator_loop(backend,config,slots,stop,ready,events,counters):
         if item is not None:
             seq,payload=item;data=json.loads(payload);proposal=decode_chunk(data['chunk'])
             now=time.monotonic_ns()  # A plan can be published during the SHM read.
+            if data.get('deployment_contract')!=config.deployment_contract or data.get('state_valid') is not True or type(data.get('state_sampled_ns')) is not int or not 0<=data['state_sampled_ns']<=data['produced_ns']:raise ValueError('plan deployment/state timestamp mismatch')
             if data['target_version']!=config.target_version or not 0<=data['observation_capture_ns']<=data['produced_ns']<=now:raise ValueError('stale/future plan binding')
             if now-data['observation_capture_ns']>=config.deadman_ms*1_000_000:
                 _emit(events,'actuator','stale_observation',capture_age_ms=(now-data['observation_capture_ns'])/1e6,produced_age_ms=(now-data['produced_ns'])/1e6)
@@ -221,14 +251,24 @@ def _actuator_loop(backend,config,slots,stop,ready,events,counters):
             deadline+=config.period_ns
             if deadline<now-config.period_ns:deadline=now+config.period_ns
         if backend.tick() is False:raise RuntimeError('actuator safety gate stopped')
-        states.write(json.dumps(dict(state=asdict(backend.state()),sampled_ns=time.monotonic_ns()),allow_nan=False).encode())
+        snapshot=backend.state()
+        states.write(json.dumps(ActuatorSnapshot(snapshot,time.monotonic_ns(),snapshot.cursor_position_valid or snapshot.profile=='game_raw_counts').to_dict(),allow_nan=False).encode())
         stop.wait(.003)
 
 
-def _child(role,spec,config,slots,stop,ready,cleanup_ack,events,counters):
+def _child(role,spec,config,slots,stop,ready,cleanup_ack,events,counters,policy_ready=None,armed=False):
     backend=None
     try:
-        backend=spec.create();_emit(events,role,'started')
+        if role=='actuator' and policy_ready is not None:
+            while not policy_ready.is_set() and _running(stop):stop.wait(.003)
+            if not _running(stop):return
+        backend=spec.create(**({'learned_artifact_ready':True} if role=='actuator' and armed else {}));_emit(events,role,'started')
+        if role=='model' and policy_ready is not None:
+            if armed:
+                if getattr(backend,'validated_artifact',False) is not True:raise ValueError('armed runtime requires validated learned artifact')
+                from ..core.deployment import DeploymentContract
+                DeploymentContract.from_dict(config.deployment_contract).match(getattr(backend,'deployment_contract',None))
+            policy_ready.set()
         {'capture':_capture_loop,'model':_model_loop,'actuator':_actuator_loop}[role](backend,config,slots,stop,ready,events,counters)
     except Exception as error:
         _emit(events,role,'error',error=type(error).__name__,message=str(error));stop.set()
@@ -250,7 +290,34 @@ class AsyncPipeline:
     """Real three-process entrypoint; caller explicitly supplies backend factories."""
     def __init__(self,capture,policy,actuator,*,config=None):
         self.config=config or AsyncConfig();self.context=mp.get_context('spawn')
+        from pathlib import Path
+        from ..core.deployment import DeploymentContract
+        if type(actuator.kwargs.get('allow_os_input',False)) is not bool or 'learned_artifact_ready' in actuator.kwargs:raise ValueError('invalid actuator authority configuration')
+        self.armed=actuator.kwargs.get('allow_os_input') is True
+        contract=DeploymentContract.from_dict(self.config.deployment_contract) if self.config.deployment_contract is not None else None
+        if self.armed:
+            if contract is None:raise ValueError('armed runtime requires deployment contract')
+            contract.require_native()
+            artifact=policy.kwargs.get('policy_checkpoint')
+            if not artifact or not Path(artifact).is_file():raise ValueError('armed runtime requires learned policy_checkpoint')
+        if contract is not None:
+            if policy.kwargs.get('action_format','action-v1')!=contract.action_format or policy.kwargs.get('action_profile','ui_client_px')!=contract.action_profile:raise ValueError('policy/deployment format/profile mismatch')
+            from ..core.action_v2 import MotionSpec
+            m=policy.kwargs.get('motion')
+            if m is not None:
+                m=dict(m);m['axis_range']=tuple(m.get('axis_range',(256.,256.)))
+                if MotionSpec(**m)!=contract.motion:raise ValueError('policy/deployment MotionSpec mismatch')
+            if 'binding' in actuator.kwargs:
+                b=actuator.kwargs['binding']
+                if b.get('action_format','action-v1')!=contract.action_format or b.get('profile','ui_client_px')!=contract.action_profile or tuple(b.get('axis_range',(256.,256.)))!=contract.motion.axis_range or b.get('coordinate_transform_id','client-physical:identity-v1')!=contract.motion.coordinate_transform_id:raise ValueError('actuator/deployment binding mismatch')
+            updated=[]
+            for spec in (capture,policy,actuator):
+                kw=dict(spec.kwargs)
+                if kw.get('deployment_contract') is not None:contract.match(kw['deployment_contract'])
+                kw['deployment_contract']=contract.to_dict();updated.append(BackendSpec(spec.factory,kw))
+            capture,policy,actuator=updated
         self.specs=dict(capture=capture,model=policy,actuator=actuator)
+        self.policy_ready=SharedSignal(self.context)
         self.stop_event=SharedSignal(self.context);self.ready=SharedSignal(self.context);self.cleanup_ack=SharedSignal(self.context);self.events=self.context.Queue(maxsize=256)
         self.counters=self.context.Array('Q',4,lock=False);self.history=deque(maxlen=256)
         self.slots=[];self.processes={};self.closed=False
@@ -264,7 +331,7 @@ class AsyncPipeline:
         if self.closed or self.processes:raise RuntimeError('pipeline already started or closed')
         try:
             for role in ('actuator','capture','model'):
-                process=self.context.Process(target=_child,args=(role,self.specs[role],self.config,self.slots,self.stop_event,self.ready,self.cleanup_ack,self.events,self.counters),name='legamer-'+role)
+                process=self.context.Process(target=_child,args=(role,self.specs[role],self.config,self.slots,self.stop_event,self.ready,self.cleanup_ack,self.events,self.counters,self.policy_ready,self.armed),name='legamer-'+role)
                 process.start();self.processes[role]=process
         except BaseException:self.stop();raise
         return self

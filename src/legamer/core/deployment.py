@@ -1,0 +1,76 @@
+"""Versioned v2 deployment recipe. No Torch, native APIs or authority inference."""
+from dataclasses import dataclass,field,fields,asdict
+import json
+from .action_v2 import MotionSpec,state_from_dict
+from .action_registry import CHANNELS_V2,CHANNEL_TABLE_ID,CHANNEL_TABLE_HASH
+from .codec import SCAN_CODES
+from .schema import ns
+
+NATIVE_UI_CAPABILITIES=tuple(c!='Esc' and (c in ('LMB','RMB','MMB') or c in SCAN_CODES) for c in CHANNELS_V2)
+
+@dataclass(frozen=True)
+class DeploymentContract:
+    version:str='legamer-deployment-v1'
+    action_format:str='action-v2'
+    action_profile:str='ui_client_px'
+    motion:MotionSpec=field(default_factory=MotionSpec)
+    channel_table_id:str=CHANNEL_TABLE_ID
+    channel_table_hash:str=CHANNEL_TABLE_HASH
+    capability_limits:tuple=NATIVE_UI_CAPABILITIES
+    capture_target:str='window_client'
+    view_transform:str='window-client-full-v1'
+    frame_size:tuple=(256,256)
+    spatial_recipe:str='full-target-bilinear-square-v1'
+    recording_encoding:str='h264_yuv420p'
+    recording_crf:int=20
+    live_encoding:str='rgb_uint8'
+    goal_recipe:str='source-tags-v1'
+    def __post_init__(self):
+        if self.version!='legamer-deployment-v1' or self.action_format!='action-v2' or not isinstance(self.motion,MotionSpec) or self.motion.profile!=self.action_profile:raise ValueError('deployment format/profile/MotionSpec mismatch')
+        if (self.channel_table_id,self.channel_table_hash)!=(CHANNEL_TABLE_ID,CHANNEL_TABLE_HASH):raise ValueError('deployment registry mismatch')
+        if not isinstance(self.capability_limits,tuple) or len(self.capability_limits)!=112 or any(type(x) is not bool for x in self.capability_limits):raise ValueError('deployment capability limits require112 booleans')
+        views={'window_client':'window-client-full-v1','monitor':'monitor-full-v1'}
+        if self.capture_target not in views or self.view_transform!=views[self.capture_target]:raise ValueError('capture target/view transform mismatch')
+        if not isinstance(self.frame_size,tuple) or len(self.frame_size)!=2 or any(type(x) is not int or not 16<=x<=4096 for x in self.frame_size):raise ValueError('invalid deployment frame size')
+        if self.spatial_recipe!='full-target-bilinear-square-v1' or self.recording_encoding not in ('h264_yuv420p','lossless_rgb') or type(self.recording_crf) is not int or not 0<=self.recording_crf<=51 or self.live_encoding!='rgb_uint8' or self.goal_recipe!='source-tags-v1':raise ValueError('unsupported deployment preprocessing/conditioning recipe')
+    @classmethod
+    def for_capture(cls,target='window_client',**kwargs):return cls(capture_target=target,view_transform={'window_client':'window-client-full-v1','monitor':'monitor-full-v1'}[target],**kwargs)
+    def to_dict(self):return json.loads(json.dumps(asdict(self)))
+    @classmethod
+    def from_dict(cls,value):
+        if not isinstance(value,dict) or set(value)!={f.name for f in fields(cls)}:raise ValueError('complete verified deployment recipe required; legacy recipe is unverified')
+        d=dict(value);m=dict(d['motion']);m['axis_range']=tuple(m['axis_range']);d['motion']=MotionSpec(**m)
+        d['capability_limits']=tuple(d['capability_limits']);d['frame_size']=tuple(d['frame_size']);return cls(**d)
+    def require_native(self):
+        if self.capture_target!='window_client' or self.action_profile!='ui_client_px' or self.motion!=MotionSpec() or self.frame_size!=(256,256):raise ValueError('native deployment requires matching UI window-client256 recipe; native FPS unsupported')
+        if any(a and not b for a,b in zip(self.capability_limits,NATIVE_UI_CAPABILITIES)):raise ValueError('native extended key/Xbutton capability unsupported')
+    def match(self,value):
+        other=value if isinstance(value,DeploymentContract) else self.from_dict(value)
+        if other!=self:raise ValueError('deployment contract mismatch (format/profile/motion/FOV/spatial/capabilities/conditioning)')
+        return other
+
+def format_goal(text,source=None):
+    from ..runtime.instruction_slot import SOURCE_TAG
+    if not isinstance(text,str):raise ValueError('goal text required')
+    text=text.strip()
+    for known,tag in SOURCE_TAG.items():
+        if text.startswith(tag):
+            if source is not None and source!=known:raise ValueError('goal source/tag mismatch')
+            return text,known
+    source='user' if source is None else source
+    if source not in SOURCE_TAG:raise ValueError('unknown goal source')
+    return (f'{SOURCE_TAG[source]} {text}' if text else ''),source
+
+@dataclass(frozen=True)
+class ActuatorSnapshot:
+    state:object
+    sampled_ns:int
+    valid:bool=True
+    def __post_init__(self):
+        ns(self.sampled_ns)
+        if type(self.valid) is not bool:raise ValueError('state validity must be explicit bool')
+    def to_dict(self):return dict(state=asdict(self.state),sampled_ns=self.sampled_ns,state_valid=self.valid)
+    @classmethod
+    def from_dict(cls,value):
+        if set(value)!={'state','sampled_ns','state_valid'}:raise ValueError('timestamped typed actuator snapshot required')
+        return cls(state_from_dict(value['state']),value['sampled_ns'],value['state_valid'])

@@ -209,7 +209,7 @@ def test_production_actuator_accepts_json_geometry_without_os_input(monkeypatch)
     from legamer.capture.backend import WindowState
     from legamer.runtime.async_backends import SafeActuatorBackend
     class Backend:
-        def status(self,hwnd):return WindowState(123,42,width=256,height=256)
+        def status(self,hwnd):return WindowState(123,42,width=256,height=256,cursor_x=100,cursor_y=100,cursor_visible=True)
     monkeypatch.setattr('legamer.capture.backend.Win32Backend',Backend)
     backend=SafeActuatorBackend(dict(hwnd=123,pid=42,geometry=[256,256,0,0],obs_id='host',lease_until_ms=time.monotonic_ns()//1_000_000+10_000))
     try:

@@ -51,8 +51,9 @@ kwargs. No default desktop target or armed input driver is selected. Structure:
 ```
 
 Supply a future lease using time.monotonic_ns()//1_000_000. Default DryRunDriver
-rejects action execution. A real input run requires explicit allow_os_input=true
-host approval. SafeActuatorBackend supports ui_client_px; raw-count profile
+rejects action execution. Armed input additionally requires the verified v2
+deployment recipe and learned policy artifact described below; allow_os_input=true
+alone is insufficient. Legacy v1 configurations are unarmed smoke only. SafeActuatorBackend supports ui_client_px; raw-count profile
 boundaries remain. WindowCaptureSource uses existing Win32 capture and checks
 PID/focus/visibility/geometry. Changes stop the runtime; a fresh host epoch,
 binding and pipeline are needed to resume.
@@ -174,3 +175,5 @@ is a launch example, not a task that executed OS input. No deployment or global
 settings were changed. Report timing conditions explicitly, including fresh-frame
 workload and cold/prewarm costs; an env0 pass does not make the original failed
 debug-mode panel pass. The unneeded CPU-only pinned-state candidate was removed.
+
+Verified v2 artifact/startup and recording configuration: see [DEPLOYMENT_CONTRACT.md](DEPLOYMENT_CONTRACT.md). The unarmed v1 sample above remains a compatibility smoke configuration.

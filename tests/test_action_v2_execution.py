@@ -139,7 +139,7 @@ def test_real_capture_dataset_chunk_ipc_actuator_preserves_continuous(tmp_path):
     c,b,t,d,m=setup()
     try:
         slot.write(encode_chunk(plan).encode());decoded=decode_chunk(slot.read()[1]);assert decoded==plan
-        states.write(json.dumps(dict(state=asdict(ActionStateV2(supported=TRUE112)))).encode());assert type(_read_state(states)) is ActionStateV2
+        states.write(json.dumps(dict(state=asdict(ActionStateV2(supported=TRUE112)),sampled_ns=0,state_valid=True)).encode());snapshot=_read_state(states);assert type(snapshot.state) is ActionStateV2 and snapshot.sampled_ns==0
         runner=ChunkExecutionController(lambda *a,**k:decoded,commit_prefix=1);step,_=runner.next_step(dict(state=sample['state'],goal_text='test'))
         assert type(step) is ActionStepV2 and step.dx==5. and step.dy==.3
         actual=object.__new__(SafeActuatorBackend);actual.controller=c;actual.binding=c.binding

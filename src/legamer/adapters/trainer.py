@@ -27,7 +27,8 @@ def apply_condition_dropout(goal_text, *, stage='instruct', drop_prob=0.25, sour
     if drop_prob > 0.0 and float(generator.random()) < drop_prob:
         return ''
     if text.startswith(('[USER]', '[SYS2]', '[SELF]')):
-        return text
+        if stage!='thinking':return text
+        text=text.split(']',1)[1].lstrip()  # Thinking curriculum explicitly changes speaker to SELF.
     tag = SOURCE_TAG['self'] if stage == 'thinking' else SOURCE_TAG.get(source, SOURCE_TAG['sys2'])
     return f'{tag} {text}'
 
@@ -132,6 +133,11 @@ class MixedGameTrainer:
                 action_format=self.action_format,
             )
             self.datasets[game] = ds
+            recipe=ds.deployment_contract
+            if self.action_format=='action-v2' and recipe is not None:
+                if policy.deployment_contract is None:policy.bind_deployment_contract(recipe)
+                else:policy.deployment_contract.match(recipe)
+            elif policy.deployment_contract is not None:raise ValueError('unverified dataset cannot train verified deployment artifact')
             if self.action_format=='action-v2' and (vars(ds.motion)!=vars(policy.motion) or tuple(ds.motion.axis_range)!=(256.,256.)):
                 raise ValueError('dataset/policy MotionSpec mismatch or unsupported fixed head range')
             if self.use_voice_goals:
@@ -140,6 +146,8 @@ class MixedGameTrainer:
             self.lookup[game] = {pair: idx for idx, pair in enumerate(ds.index)}
             self.mixed.games[game]=[ref for ref in self.mixed.games[game] if (ref.episode_id,ref.tick_index) in self.lookup[game]]
 
+        if policy.deployment_contract is not None and any(ds.deployment_contract is None for ds in self.datasets.values()):raise ValueError('unverified dataset cannot train verified deployment artifact')
+        if policy.deployment_contract is not None:policy.checkpoint_metadata(self.training_capabilities)
         if self.use_quality_weights:
             from ..dataset.feedback import read_episode_feedback,compute_tick_weights
             for game,ds in self.datasets.items():
@@ -184,8 +192,11 @@ class MixedGameTrainer:
             sample.get('goal_text', ''),
             stage=self.stage,
             drop_prob=self.drop_prob,
-            rng=self.rng,
+            rng=self.rng,source=sample.get('goal_source','sys2'),
         )
+        if sample.get('deployment_contract') is not None and sample['goal_text']:
+            from ..core.deployment import format_goal
+            sample['goal_text'],sample['goal_source']=format_goal(sample['goal_text'])
         return ref.game, sample
 
     def train_step(self):
@@ -215,6 +226,7 @@ class MixedGameTrainer:
             skipped = 0
 
         assert not self.policy.lm.training and not any(p.requires_grad for p in self.policy.lm.parameters())
+        if not skipped:self.policy.successful_updates+=1
         self.policy.detach_memory()
         return dict(
             game=game,
