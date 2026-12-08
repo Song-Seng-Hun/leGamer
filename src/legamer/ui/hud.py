@@ -53,6 +53,12 @@ def wrap_lines(metrics,text,width,limit=2):
     if len(lines)>limit:lines=lines[-limit:];lines[0]='…'+lines[0]
     return lines
 
+def subtitle_stroke(p,path,fill,*,shadow=110,edge=225,width=4.5):
+    """Cinema-subtitle text: soft drop shadow, dark round outline, then the fill. No card."""
+    p.setPen(Qt.NoPen);p.setBrush(QColor(0,0,0,shadow));p.drawPath(path.translated(0,2.5))
+    p.setPen(QPen(QColor(6,8,12,edge),width,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin));p.setBrush(Qt.NoBrush);p.drawPath(path)
+    p.setPen(Qt.NoPen);p.setBrush(fill);p.drawPath(path)
+
 class SubtitleOverlay(ProtectedOverlay):
     """Cinema subtitle: outlined white text, no card. Paints nothing when there is no live text."""
     def __init__(self,subtitle=None,protection=None):
@@ -68,6 +74,4 @@ class SubtitleOverlay(ProtectedOverlay):
         partial=self.subtitle.status=='partial';step=metrics.height()+4;baseline=self.height()-14-metrics.descent()
         for index,line in enumerate(reversed(lines)):
             path=QPainterPath();x=(self.width()-metrics.horizontalAdvance(line))/2;path.addText(x,baseline-index*step,self.font,line)
-            p.setPen(Qt.NoPen);p.setBrush(QColor(0,0,0,70 if partial else 110));p.drawPath(path.translated(0,2.5))
-            p.setPen(QPen(QColor(6,8,12,150 if partial else 225),4.5,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin));p.setBrush(Qt.NoBrush);p.drawPath(path)
-            p.setPen(Qt.NoPen);p.setBrush(QColor(255,255,255,185) if partial else QColor('#ffffff'));p.drawPath(path)
+            subtitle_stroke(p,path,QColor(255,255,255,185) if partial else QColor('#ffffff'),shadow=70 if partial else 110,edge=150 if partial else 225)

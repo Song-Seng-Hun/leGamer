@@ -1,7 +1,7 @@
 """Qt-free state and single-I/O-owner recording bridge."""
 from dataclasses import dataclass,field
 from enum import Enum
-import math,threading,time
+import math,threading,time,unicodedata
 from pathlib import Path
 from ..dataset.feedback import FeedbackEvent,RecordingFeedback
 from ..core.schema import TextEvent,asof_text
@@ -14,6 +14,14 @@ class TrayStatus(str,Enum):
 def overlays_wanted(state):
     """Game overlays show only during a live recording (incl. a focus pause), never at idle, emergency stop or error."""
     return bool(state.get('active')) and not state.get('emergency') and state.get('status') in (TrayStatus.RECORDING.value,TrayStatus.PAUSED_FOCUS.value)
+
+TAG_MAX=24
+
+def display_tag(text):
+    """Untrusted mod text -> one short line: control/format chars dropped, whitespace collapsed, <=TAG_MAX chars."""
+    text=''.join(' ' if c.isspace() else c for c in str(text or '') if c.isspace() or unicodedata.category(c) not in ('Cc','Cf'))
+    text=' '.join(text.split())
+    return text if len(text)<=TAG_MAX else text[:TAG_MAX-1]+'…'
 
 def fading(since_ns,now_ns,window_ns):
     """1.0 at `since_ns`, linear to 0 after `window_ns`."""
@@ -97,6 +105,7 @@ class SessionController:
         self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
         self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0;self.notice=''
         self.feedback=RecordingFeedback();self.feedback_bridge=feedback_bridge;self.feedback_segments=[];self.feedback_root=None
+        self.score_hud=None   # latest mod_bridge reading for the score overlay; None until a packet arrives this session
         self.capture_input=bool(capture_input);self.observer_factory=observer_factory;self.observer=None
         self.game_name_override=None;self.exe_aliases={};self.active_game_name=None;self.active_exe_key=None
         self.record_audio=bool(record_audio);self.audio_source_factory=audio_source_factory;self.audio_sidecar=None;self.mic_error=''
@@ -176,7 +185,7 @@ class SessionController:
             self.session=factory(capture_root,handle,backend=backend,clock=clock,**options)
             self.active_game_name=Path(capture_root).name
             self._feedback_start(capture_root)
-            self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING
+            self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.score_hud=None;self.status=TrayStatus.RECORDING
             self._audio_start(clock)
             self._game_audio_start(clock)
         except BaseException as error:
@@ -229,7 +238,14 @@ class SessionController:
         eid=segment.episode_id if segment is not None else None
         now=self.session.clock.now_ns() if self.session is not None else None
         for event in self.feedback_bridge.drain(episode_id=eid,default_ns=now):
-            if eid is not None and event.episode_id==eid:self.feedback.add(event)
+            if eid is not None and event.episode_id==eid:
+                self.feedback.add(event)
+                if event.source=='mod_bridge':self._score_seen(event)
+    def _score_seen(self,event):
+        """Score sticks until a packet carries a new one; reward, tag and outcome follow the latest packet."""
+        prior=self.score_hud or {}
+        self.score_hud=dict(score=event.score if event.score is not None else prior.get('score'),reward=event.reward,event_tag=display_tag(event.event_tag),
+            outcome=event.outcome,last_event_ns=event.occurred_ns,event_count=prior.get('event_count',0)+1)
     def request_emergency(self):
         self.emergency.set()
         if self.executor is not None:self.executor.request_stop('stopped')
@@ -270,7 +286,7 @@ class SessionController:
         finally:
             if session is not None:
                 self.last_drop_count=session.drop_count;self.last_segments=getattr(session,'committed_count',session.segment_index)
-            self.session=None
+            self.session=None;self.score_hud=None
             for owned_backend in (self.backend,self.monitor_backend):
                 if hasattr(owned_backend,'close'):owned_backend.close()
     def cancel(self):
@@ -295,5 +311,5 @@ class SessionController:
     def snapshot(self):
         return dict(game_name_override=self.game_name_override,active_game_name=self.active_game_name if self.session is not None else None,active_exe_key=self.active_exe_key,auto_game_dir=self.auto_game_dir,status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
             capture=(self.session.hwnd,self.session.pid) if self.session is not None else None,error=self.error,drop_count=self.last_drop_count,
-            segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set(),notice=self.notice,audio_recording=self.audio_sidecar is not None,record_audio_next=self.record_audio,mic_meter=self.audio_sidecar.meter() if self.audio_sidecar is not None else (dict(device='마이크 연결 오류',error=self.mic_error,rms_db=-120.,too_quiet=True) if self.mic_error else None),mic_error=self.mic_error,game_audio_recording=self.game_audio is not None,
+            segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set(),notice=self.notice,score_hud=dict(self.score_hud) if self.score_hud else None,audio_recording=self.audio_sidecar is not None,record_audio_next=self.record_audio,mic_meter=self.audio_sidecar.meter() if self.audio_sidecar is not None else (dict(device='마이크 연결 오류',error=self.mic_error,rms_db=-120.,too_quiet=True) if self.mic_error else None),mic_error=self.mic_error,game_audio_recording=self.game_audio is not None,
             capture_backend=getattr(self.backend if self.target_kind=='window' else self.monitor_backend,'backend_name','gdi'),capture_fallback=getattr(self.backend if self.target_kind=='window' else self.monitor_backend,'fallback_reason',''),black_frame_active=getattr(getattr(self.backend if self.target_kind=='window' else self.monitor_backend,'detector',None),'active',False),input_recording=bool(self.session is not None and getattr(self.session,'input_enabled',False) and self.observer is not None and not getattr(self.observer,'closed',False) and not getattr(self.observer,'error',None)))

@@ -96,7 +96,8 @@ class TrayApp(QObject):
         self.inputs=InputHudState();self.subtitle=SubtitleState()
         self.subtitle_hud=SubtitleOverlay(self.subtitle);self.input_hud=InputOverlay(self.inputs);self.overlays=(self.subtitle_hud,self.input_hud)
         from .mic_hud import MicOverlay
-        self.mic_hud=MicOverlay();self.overlays=(*self.overlays,self.mic_hud)
+        from .score_hud import ScoreOverlay
+        self.mic_hud=MicOverlay();self.score_hud=ScoreOverlay();self.overlays=(*self.overlays,self.mic_hud,self.score_hud)
         for overlay in self.overlays:overlay.protection_failed.connect(self.protection_error)
         self.border=CaptureBorder();self.border.protection_failed.connect(self.border_protection_error);self.border_error='';self.hover=HoverHold()
         self.state=dict(status='idle',target=None,target_pid=None,target_kind='monitor',capture=None,active=False,error='',drop_count=0,segment_count=0)
@@ -296,12 +297,13 @@ class TrayApp(QObject):
         self.tray.setToolTip(tip)
         if overlays_wanted(self.state):
             for overlay in self.overlays:
-                wanted=(overlay is not self.input_hud or state.get('input_recording',self.demo and self.capture_input)) and (overlay is not self.mic_hud or state.get('audio_recording',False) or bool(state.get('mic_error')))
+                wanted=(overlay is not self.input_hud or state.get('input_recording',self.demo and self.capture_input)) and (overlay is not self.mic_hud or state.get('audio_recording',False) or bool(state.get('mic_error'))) and (overlay is not self.score_hud or bool(state.get('score_hud')))
                 if overlay is self.mic_hud:self.mic_hud.reading=state.get('mic_meter') or {};self.mic_hud.update()
+                if overlay is self.score_hud:self.score_hud.reading=state.get('score_hud')
                 if not wanted:overlay.hide()
                 elif not overlay.isVisible() and not self.hud_failed:overlay.show_protected()
         else:
-            self.inputs.clear();self.subtitle.clear()
+            self.inputs.clear();self.subtitle.clear();self.score_hud.reading=None
             for overlay in self.overlays:overlay.hide()
         self.refresh_settings()
     def protection_error(self,message):
