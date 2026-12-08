@@ -183,6 +183,7 @@ class MixedGameTrainer:
         idx = self.lookup[ref.game][(ref.episode_id, ref.tick_index)]
         sample = dict(ds[idx])
         if self.action_format=='action-v2':sample['training_capabilities']=self.training_capabilities
+        if any(any(m) for m in sample.get('pen_label_mask',())) and not getattr(self.policy,'pen_enabled',False):raise ValueError('pen labels require a pen-enabled adapter')
         if self.use_quality_weights:
             weights=self.quality_weights[ref.game][ref.episode_id];tick=ref.tick_index
             sample['quality_weight']=float(weights[tick])

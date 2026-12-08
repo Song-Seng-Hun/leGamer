@@ -31,7 +31,8 @@ class WindowCaptureSource:
 
 
 class HNetPolicyBackend:
-    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8,action_format='action-v1',action_profile='ui_client_px',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2):
+    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8,action_format='action-v1',action_profile='ui_client_px',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2,pen_enabled=False):
+        if type(pen_enabled) is not bool or pen_enabled and architecture!='unified_platon':raise ValueError('pen_enabled requires unified_platon architecture')
         import os,warnings,logging
         if str(device).startswith('cuda'):
             value=os.environ.get('CUDA_LAUNCH_BLOCKING')
@@ -46,7 +47,7 @@ class HNetPolicyBackend:
             motion=MotionSpec(**dict(motion,axis_range=tuple(motion.get('axis_range',(256.,256.)))))
         self.action_format=action_format;self.action_profile=action_profile
         self.torch=torch;self.device=device;self.last_talk=None;self.generate_talk=generate_talk;self._talk_sample=None
-        self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=device,horizon=horizon,vision_cfg=config,vision_backend='hit',architecture=architecture,max_center_tokens=max_center_tokens,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,action_profile=action_profile,motion=motion,deployment_contract=deployment_contract,with_audio=with_audio,central_every_n_ticks=central_every_n_ticks).eval()
+        self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=device,horizon=horizon,vision_cfg=config,vision_backend='hit',architecture=architecture,max_center_tokens=max_center_tokens,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,action_profile=action_profile,motion=motion,deployment_contract=deployment_contract,with_audio=with_audio,central_every_n_ticks=central_every_n_ticks,pen_enabled=pen_enabled).eval()
         if self.policy.frame_stack!=4:raise ValueError('async backend requires temporal4 policy')
         if policy_checkpoint is not None:
             state=torch.load(policy_checkpoint,map_location='cpu',weights_only=True)
@@ -67,6 +68,7 @@ class HNetPolicyBackend:
         with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):chunk=self.policy.predict_chunk(sample,commit_prefix=commit_prefix,generate_talk=False)
         self.last_talk=None
         self._talk_sample={k:sample[k] for k in ('goal_text','talk_prompt_ids') if k in sample} if self.generate_talk else None
+        if getattr(chunk,'schema',None)=='kbm-pen-v1':return chunk
         if self.policy.action_format=='action-v2':
             from hnets.action_codec import encode_chunk as encode_hnet_chunk
             from ..core.codec import decode_chunk
@@ -130,6 +132,9 @@ class SafeActuatorBackend:
     def submit_plan(self,plan,*,anchor_ms,start_index):
         """Enqueue the whole future suffix once; controller owns50ms execution."""
         if type(start_index) is not int or not 0<=start_index<plan.commit_prefix or type(anchor_ms) is not int:raise ValueError('phase-bound suffix required')
+        if getattr(plan,'schema',None)=='kbm-pen-v1':
+            if any(plan.pen_capabilities):raise PermissionError('native PT_PEN driver is unavailable')
+            plan=plan.kbm_chunk()
         origin=plan.steps[start_index].offset_ms;binding=self.controller.binding
         steps=tuple(replace(s,offset_ms=s.offset_ms-origin) for s in plan.steps[start_index:plan.commit_prefix])
         start_ms=anchor_ms+origin

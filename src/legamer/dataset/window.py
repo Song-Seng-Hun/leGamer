@@ -236,6 +236,13 @@ class LeGamerWindowDataset:
                 actuator_caps.append(carrier.actuator_capabilities if valid else None)
             steps.append(step); mask.append(valid)
         if self.is_v2:sample.update(action_format='action-v2',motion=self.motion,channel_table_hash=CHANNEL_TABLE_HASH,channel_label_mask=tuple(channel_masks),actuator_capabilities=tuple(actuator_caps),observation_supported=tuple(row['supported']),ownership_observed=False)
+        if self.is_v2 and 'pen_state_json' in row:
+            from ..core.action_devices import PenValues,bits,NO_PEN
+            if type(row.get('pen_state_available_ns')) is not int or not 0<=row['pen_state_available_ns']<=decision:raise ValueError('noncausal pen observation')
+            sample['pen_state']=PenValues.from_dict(json.loads(row['pen_state_json'])).to_dict()
+            sample['pen_observation_mask']=bits(tuple(row['pen_observation_mask']),8)
+            sample['pen_target_steps']=tuple(PenValues.from_dict(json.loads(episode['signals'][tick+i]['pen_target_json'])).to_dict() if ok else PenValues().to_dict() for i,ok in enumerate(mask))
+            sample['pen_label_mask']=tuple(bits(tuple(episode['signals'][tick+i]['pen_label_mask']),8) if ok else NO_PEN for i,ok in enumerate(mask))
         sample['committed_step']=committed
         sample['observation_capture_ns']=sample['frame_capture_ns'][-1] if 'frame_capture_ns' in sample else decision
         sample.update(control_source=row.get('control_source','demo'),input_epoch=row.get('input_epoch',0),target_steps=tuple(steps),action_loss_mask=np.array(mask,dtype=bool),split=self.split)

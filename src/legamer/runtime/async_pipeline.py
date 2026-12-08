@@ -305,6 +305,7 @@ def _child(role,spec,config,slots,stop,ready,cleanup_ack,events,counters,policy_
             if not _running(stop):return
         backend=spec.create(**({'learned_artifact_ready':True} if role=='actuator' and armed else {}));_emit(events,role,'started')
         if role=='model' and policy_ready is not None:
+            if getattr(getattr(backend,'policy',None),'pen_enabled',False):raise PermissionError('async pen execution is unavailable; use offline policy API')
             if armed:
                 if getattr(backend,'validated_artifact',False) is not True:raise ValueError('armed runtime requires validated learned artifact')
                 from ..core.deployment import DeploymentContract

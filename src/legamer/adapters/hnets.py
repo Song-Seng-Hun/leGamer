@@ -311,13 +311,14 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2,pen_enabled=False):
+        if type(pen_enabled) is not bool or pen_enabled and architecture!='unified_platon':raise ValueError('pen_enabled requires unified_platon architecture')
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,architecture=architecture,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel,action_profile=action_profile,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,motion=motion,deployment_contract=deployment_contract,**({'with_audio':with_audio,'central_every_n_ticks':central_every_n_ticks} if architecture=='unified_platon' else {})).to(device)  # No half conversion: lattice weights must stay FP32.
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,architecture=architecture,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel,action_profile=action_profile,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,motion=motion,deployment_contract=deployment_contract,**({'with_audio':with_audio,'central_every_n_ticks':central_every_n_ticks,'pen_enabled':pen_enabled} if architecture=='unified_platon' else {})).to(device)  # No half conversion: lattice weights must stay FP32.
         model.reset_memory();model.source_step=checkpoint['step']
         return model
 
@@ -1190,7 +1191,7 @@ from ..core.action_v2 import MotionSpec,ActionStateV2,ActionStepV2,ActionChunkV2
 from ..core.deployment import DeploymentContract,format_goal
 
 class UnifiedPlatonPolicy(HNetBCPolicy):
-    def __init__(self,lm,*,horizon=4,vision_cfg=None,architecture='unified_platon',with_audio=False,central_every_n_ticks=2,
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,architecture='unified_platon',with_audio=False,central_every_n_ticks=2,pen_enabled=False,
                  action_format='action-v2',action_profile='ui_client_px',motion=None,deployment_contract=None,
                  realtime_accel='auto',generate_talk=False,max_talk_bytes=8,max_center_tokens=256,vision_backend=None,
                  num_mem_tokens=0,mem_placement='pre_center',mem_write_mode='broadcast'):
@@ -1199,7 +1200,7 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         nn.Module.__init__(self)
         if architecture!='unified_platon' or action_format!='action-v2' or type(horizon) is not int or not 1<=horizon<=4 or num_mem_tokens or vision_backend not in (None,'hit'):raise ValueError('unified_platon requires action-v2 wire, horizon1..4, direct HiT, no extra MEM')
         if realtime_accel not in ('auto','off'):raise ValueError('invalid acceleration mode')
-        self.architecture=architecture;self.action_format=action_format;self.model_variant='action-v3'
+        self.architecture=architecture;self.action_format=action_format;self.model_variant='action-v3';self.pen_enabled=pen_enabled
         self.input_profile=action_profile;self.motion=HMotion(**vars(motion)) if motion else HMotion()
         if self.motion.profile!=action_profile or self.motion.axis_range!=(256.,256.):raise ValueError('action-v3 requires matching explicit +/-256 MotionSpec')
         self.realtime_accel=realtime_accel;self.horizon=horizon;self.frame_stack=4
@@ -1208,7 +1209,7 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         dims=(lm.cfg.stages[0].dim,lm.cfg.stages[1].dim,lm.cfg.center.dim)
         ac=ActionHNetV3Config(d_lv1=dims[0],d_lv2=dims[1],d_lv3=dims[2],head_dim=lm.cfg.stages[0].head_dim)
         self.core=UnifiedPlatonModel(lm.requires_grad_(False).eval(),vision_cfg=vision_cfg,action_cfg=ac,with_audio=with_audio,
-            central_every_n_ticks=central_every_n_ticks,action_chunk_horizon=4,max_center_tokens=max_center_tokens,use_cuda_graph=False)
+            central_every_n_ticks=central_every_n_ticks,action_chunk_horizon=4,max_center_tokens=max_center_tokens,use_cuda_graph=False,pen_enabled=pen_enabled)
         self.frame_size=self.vision.cfg.img_hw;self.deployment_contract=None
         self.state_recipe='confirmed-prior-step-v1'
         self.successful_updates=0;self.artifact_verified=False;self.training_capabilities=None;self._in_chunk=False
@@ -1267,7 +1268,13 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         self.session._auto_cuda_graph=enabled
         self.core.use_cuda_graph=None if enabled else False
         if self.core.with_audio and set(sample.get('audio_inputs',{}))!={'mel','acoustic','audio_valid','audio_noise'}:raise ValueError('with_audio requires synchronized typed audio_inputs')
-        out=self.core.step(images,torch.tensor([[token]],device=dev),state,past,self._state_bundle,text_valid=has_text,
+        action_state=state
+        if self.pen_enabled:
+            from hnets.action_pen import PenActionState
+            from hnets.action_devices import PenValues,NO_PEN
+            action_state=PenActionState(state,PenValues.from_dict(sample['pen_state']) if sample.get('pen_state') else PenValues(),tuple(sample.get('pen_observation_mask',NO_PEN)))
+        elif any(sample.get('pen_observation_mask',())):raise ValueError('active pen input requires pen_enabled policy')
+        out=self.core.step(images,torch.tensor([[token]],device=dev),action_state,past,self._state_bundle,text_valid=has_text,
             action_valid=True,emit_text=self.generate_talk and self.max_talk_bytes>0,**sample.get('audio_inputs',{}))
         self._state_bundle=out['state'];self._last_out=out;self._last_shared_hidden=out['memory']
         ids=out['text_ids'].detach().cpu().flatten().tolist()
@@ -1294,10 +1301,18 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
             local=executor.snapshot(cursor_uv=uv,cursor_visible=local.cursor_visible,cursor_position_valid=local.cursor_position_valid,width=local.width,height=local.height,cursor_kind='predicted',last_executed=(step.dx,step.dy,step.wheel_y))
             local=replace(local,pending_tap=tuple(a or b for a,b in zip(local.pending_tap,pending)),supported=sample_supported)
             state=HState(**vars(local))
-            prediction=self.action(out['readout_memory'],[state],[HStep(**vars(step))],hand,use_cuda_graph=self.core.use_cuda_graph)
+            forecast_state=state
+            if self.pen_enabled:
+                from hnets.action_pen import PenActionState
+                from hnets.action_devices import PenValues
+                v=prediction['pen_values'][0].detach().cpu().tolist()
+                pen=PenValues(*v[:4],*(bool(x) for x in v[4:]))
+                forecast_state=PenActionState(state,pen,self.action.pen_capabilities)
+            prediction=self.action(out['readout_memory'],[forecast_state],[HStep(**vars(step))],hand,use_cuda_graph=self.core.use_cuda_graph)
             hand=prediction['state']
         return rows,states,tuple(steps)
     def loss(self,sample):
+        if not self.pen_enabled and any(any(m) for m in sample.get('pen_label_mask',())):raise ValueError('pen labels require pen_enabled policy')
         self.features(sample);targets=sample['target_steps'];rows,_,_=self._forecast(HState(**vars(sample['state'])),min(self.horizon,len(targets)))
         caps=sample.get('training_capabilities')
         if not isinstance(caps,tuple) or len(caps)!=112 or any(type(v) is not bool for v in caps):raise ValueError('explicit training capabilities required')
@@ -1315,6 +1330,11 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
             mask=torch.tensor(sample['channel_label_mask'][i],device=dev)&torch.tensor(caps,device=dev)
             ce=F.cross_entropy(row['raw_channel_logits'].reshape(-1,4),labels.flatten(),reduction='none')
             loss=loss+(ce*mask).sum()/mask.sum().clamp_min(1)+F.cross_entropy(row['wheel_logits'][:,0],torch.tensor([target.wheel_y+1],device=dev))
+            if self.pen_enabled and 'pen_target_steps' in sample:
+                from hnets.action_pen import pen_loss
+                from hnets.action_devices import PenValues
+                values=PenValues.from_dict(sample['pen_target_steps'][i]).normalized((True,)*8)
+                loss=loss+pen_loss(row,torch.tensor([values],device=dev,dtype=row['pen_logits'].dtype),torch.tensor([sample['pen_label_mask'][i]],device=dev,dtype=torch.bool))
             losses.append(loss)
         loss=torch.stack(losses).mean() if losses else self._last_out['action']['raw_channel_logits'].sum()*0
         return dict(loss=loss,action_loss=loss,central_hidden=self._last_out['memory'])
@@ -1322,8 +1342,13 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
     def predict_chunk(self,sample,*,commit_prefix=None,generate_talk=None,**kwargs):
         count=self.horizon if commit_prefix is None else commit_prefix
         if type(count) is not int or not 1<=count<=self.horizon:raise ValueError('invalid prefix')
-        self.features(sample);_,_,steps=self._forecast(HState(**vars(sample['state'])),count)
-        return ActionChunkV2('platon-'+str(sample['decision_ns']),steps,count,profile=self.input_profile,motion=MotionSpec(**vars(self.motion)),capabilities=sample['state'].supported)
+        self.features(sample);rows,_,steps=self._forecast(HState(**vars(sample['state'])),count)
+        chunk=ActionChunkV2('platon-'+str(sample['decision_ns']),steps,count,profile=self.input_profile,motion=MotionSpec(**vars(self.motion)),capabilities=sample['state'].supported)
+        if not self.pen_enabled:return chunk
+        from ..device_actions import PenActionChunk
+        from ..core.action_devices import PenValues
+        values=[r['pen_values'][0].detach().cpu().tolist() for r in rows]
+        return PenActionChunk(**dict(vars(chunk),schema='kbm-pen-v1',pen_steps=tuple(PenValues(*v[:4],*(bool(x) for x in v[4:])) for v in values),pen_capabilities=self.action.pen_capabilities))
     @torch.no_grad()
     def prewarm(self,sample,*,steps=2):
         if self.training:raise ValueError('eval prewarm required')
@@ -1347,6 +1372,9 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         recipe=dict(version='platon-runtime-v1',geometry=self.frame_size,spatial='aspect-letterbox-448x768-v1',goal='source-tags-v1',instruction='ttl-version-v1',state='confirmed-prior-step-v1',phase='observation-future-suffix-v1',submission_lead_ns=35_000_000)
         value.update(model_variant='action-v3',horizon=self.horizon,central_every_n_ticks=self.core.central_every_n_ticks,with_audio=self.core.with_audio,recipe=recipe,
                      recipe_hash=hashlib.sha256(json.dumps(recipe,sort_keys=True,separators=(',',':')).encode()).hexdigest())
+        if self.pen_enabled:
+            from ..core.action_devices import SPECS
+            value['device_adapter']=dict(schema_id=SPECS['desktop'].schema_id,schema_hash=SPECS['desktop'].schema_hash,pen_enabled=True,pen_capabilities=list(self.action.pen_capabilities))
         return json.loads(json.dumps(value))
     def load_policy_checkpoint(self,payload):
         if payload.get('metadata',{}).get('state_recipe')!='confirmed-prior-step-v1':raise ValueError('Platon confirmed-state recipe required')

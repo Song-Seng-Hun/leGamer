@@ -159,3 +159,11 @@ with_audio=False for screen datasets; enable the API's with_audio=True only
 with synchronized typed audio features. --hud enables the protected inference
 presentation on a local desktop with capture-exclusion support. See
 [ALIGN3_TRAIN_INFER.md](ALIGN3_TRAIN_INFER.md) for stop policy and migration limits.
+
+## Action device adapters
+
+pen_enabled=False keeps the existing112ch mouse model and graph path. Enable
+only for separately trained typed pen8 data; native PT_PEN execution is refused.
+System1 device switching is host-disarmed by default; use the explicit host gate
+and whitelist for a single-owner pair session. Gamepad/VR are non-live contracts.
+See [ACTION_DEVICES.md](ACTION_DEVICES.md) for schemas, masks and limitations.

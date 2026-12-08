@@ -181,11 +181,17 @@ class ActionChunk:
 
 
 def encode_chunk(chunk: ActionChunk) -> str:
+    if getattr(chunk,'schema',None)=='kbm-pen-v1':
+        from ..device_actions import encode_pen_chunk
+        return encode_pen_chunk(chunk)
     return json.dumps(asdict(chunk),ensure_ascii=False,allow_nan=False,separators=(',',':'))
 
 
 def decode_chunk(payload: str) -> ActionChunk:
     obj=json.loads(payload)
+    if isinstance(obj,dict) and obj.get('format')=='kbm-pen-v1':
+        from ..device_actions import decode_pen_chunk
+        return decode_pen_chunk(payload)
     if isinstance(obj,dict) and obj.get('action_format')=='action-v2':
         from .action_v2 import decode_v2_chunk
         return decode_v2_chunk(payload)
