@@ -25,13 +25,13 @@ def halves(name):
     return rate,samples,pitch(samples[:half],rate),pitch(samples[half:],rate)
 
 
-def test_start_rises_stop_falls_and_both_are_short_soft_pcm():
+def test_start_rises_stop_falls_and_both_are_short_clear_pcm():
     rate,start,s1,s2=halves('start');_,stop,t1,t2=halves('stop')
-    assert 140<=len(start)/rate*1000<=160 and 160<=len(stop)/rate*1000<=180
+    assert 270<=len(start)/rate*1000<=290 and 290<=len(stop)/rate*1000<=310
     assert s2>s1*1.4 and t2<t1/1.25                       # rising fifth vs falling fourth
     assert abs(s1-587)<25 and abs(s2-880)<25 and abs(t1-784)<25 and abs(t2-587)<25
     for samples in (start,stop):
-        assert 0<max(map(abs,samples))<=.2*32767             # soft, never clipped
+        assert .5*32767<=max(map(abs,samples))<=.65*32767     # clearly audible, never clipped
         assert abs(samples[0])<200 and abs(samples[-1])<200  # faded edges: no click
     assert sound_cues.cue_wav('start')!=sound_cues.cue_wav('stop')
 
