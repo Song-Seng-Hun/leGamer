@@ -103,3 +103,6 @@ Verification scope: fixtures cover the state/packet/geometry/atomic writer/UI
 contracts; installed wheel import/API checks do not prove game capture or
 audible process/mic isolation. Live game/fullscreen/native injection require
 separate user-selected smoke validation and are not inferred from CPU tests.
+
+After recording, use the [local microphone STT batch](STT_BATCH.md) to create
+atomic transcripts and optional goal timelines from committed raw mic WAVs.

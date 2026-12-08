@@ -1,0 +1,113 @@
+# Local microphone STT batch
+
+Run after recording has finalized. Inputs are committed episode metadata and
+`audio/<episode>.wav` only: mono16kHz PCM16. `game_audio/` is never enumerated or
+mixed. One WAV at a time, one VAD and one STT model per batch, then resources
+are released. VAD runs on CPU; STT `--device` selects auto/cuda/cpu.
+
+```powershell
+pip install -e ".[stt]"
+python -m legamer.tools.stt_batch --dataset-root E:\recordings\game --dry-run
+python -m legamer.tools.stt_batch --dataset-root E:\recordings\game --episode e1 --device cpu
+python -m legamer.tools.stt_batch --dataset-root E:\recordings\game --write-goals
+```
+
+Import and dry-run load no audio/ML models, download nothing and allocate no
+GPU. This CLI has no remote STT/API endpoint. It requires pre-provisioned local
+weights; missing weights/dependencies produce an error, with no silent backend
+fallback. The old `scripts/align_voice_goals.py` remains the separate importer
+for already-timed JSON or explicitly selected LAN transcripts; it is not called
+by this local pipeline.
+
+## Models and caches
+
+Default cache is `E:\AI-Assets\stt_models`; override with `--cache-dir`.
+The batch temporarily routes HF/Torch/ModelScope/XDG caches under this directory
+and restores environment variables on exit. Do not run concurrent batches or
+other environment-mutating model loaders in the same Python process. Silero's
+packaged JIT weight is a dependency asset, not a downloaded runtime cache.
+
+Default backend/model: `faster-whisper` / `large-v3-turbo`, language `ko`.
+Provision a complete CTranslate2 model snapshot separately into an E: folder,
+then use `--model E:\AI-Assets\stt_models\my-whisper`. Required files include
+model.bin,config.json,tokenizer.json. A cached model alias resolves only inside
+`<cache-dir>/faster-whisper`, with `local_files_only=True`; a missing tokenizer
+fails before Whisper's tokenizer fallback can fetch files. This tool itself
+never provisions/downloads model weights.
+
+SenseVoice is optional:
+
+```powershell
+pip install -e ".[stt-sensevoice]"
+python -m legamer.tools.stt_batch --dataset-root E:\recordings\game --stt-backend sensevoice --model E:\AI-Assets\stt_models\sensevoice\iic--SenseVoiceSmall --device cpu
+```
+
+Default SenseVoice model identifier is `iic/SenseVoiceSmall`, resolved to the
+folder shown above. A complete local snapshot must include config.yaml,model.pt,
+tokens.json and its other referenced assets. FunASR uses its installed built-in
+implementation (`trust_remote_code=False`), no remote code, update checks,
+secondary VAD or punctuation model. Optional model code/assets require their
+own licenses; this change bundles none. Real model/version interoperability and
+speech accuracy require a separately provisioned smoke test; CPU tests use fakes.
+
+`--language auto` or a lowercase2/3-letter code selects language. SenseVoice's
+supported languages are model-specific (zh,yue,en,ja,ko); selecting a valid ISO
+code does not make a backend support that language.
+
+## Speech and timestamps
+
+Default Silero settings: threshold0.38,min_speech180ms,min_silence700ms,pad275ms.
+CLI bounds: threshold in(0,1), integer speech/silence1..30000ms,pad0..5000ms.
+`--vad-backend energy` is an explicit lightweight fallback. Its20ms-frame RMS
+score maps[-60,0]dBFS to[0,1];0.38 means about-37.2dBFS, not a learned speech
+probability. Noise and quiet speech need operator validation. Sub-frame boundaries
+are quantized to20ms. VAD spans clamp to audio bounds and overlapping pads merge.
+Only those samples reach STT. Long spans split into sequential windows of at most
+30s. No transcription is attempted on zero-valued/empty WAVs or an empty VAD result.
+
+`audio/<episode>.stt.json` is a temp+fsync+replace atomic sidecar:
+schema_version,episode_id,audio_relpath,audio_sha256,duration_ms,sample_rate,
+vad_backend,vad_config,stt_backend,model_name,language,status,speech_spans,segments.
+Speech spans use integer milliseconds; segments use full-WAV-relative seconds
+after adding the actual sample offset. Out-of-clip model timestamps clamp to the
+clip; nonfinite/invalid outputs reject. SenseVoice reports the whole input window
+as a coarse span and retains its language/emotion/event tokens in tags, not word
+timings. Whisper confidence is exp(avg_logprob), an uncalibrated score; SenseVoice
+confidence is null. Silent output has status=silent with both lists empty.
+
+## Existing files and goals
+
+Default `--skip-existing` reuses a valid matching manifest without loading models.
+It uses the manifest's original recipe even if requested flags changed. Changed
+audio hashes/corrupt manifests fail: use explicit `--overwrite` to transcribe
+again. Dry-run lists selected paths without validating audio contents or writing.
+Repeated `--episode` selects episodes; omission selects committed episodes with
+mic WAVs. Invalid commit markers or non16k PCM16 fail closed, without resampling.
+
+`--write-goals --hold-ms 15000 --merge-gap-ms 1500` calls the existing
+`voice_goals.align_transcript_to_goals` and `write_episode_goals`; the existing
+Parquet schema/writer is reused. A pre-existing goal file is skipped unless
+`--overwrite` requests replacing generated voice_whisper timelines. Any existing
+manual_timeline,voice_live,lumine2_teacher or mixed-source timeline is preserved
+even with --overwrite (reported as skipped_protected). This flag retranscribes
+STT manifests; it never authorizes replacing other goal sources.
+Do not run simultaneous writers to these sidecars/goals. Manifest and goal files
+are independently atomic, not a two-file transaction: a failed goal write leaves
+the valid manifest available for retry without a second transcription.
+
+The committed metadata's meta_json.start_ns is required. If the recorded mic
+clock `audio/<episode>.json` exists, its actual audio_start_ns overrides the video
+origin after validating format/video_start_ns. This preserves a late mic start.
+If the clock sidecar is absent, goal generation refuses before loading models.
+Only `--assume-video-clock` explicitly selects episode start as a fallback. This
+does not repair an existing invalid/mismatched clock sidecar. Transcript-only
+generation remains available without a clock sidecar.
+The existing aligner emits offline goals at utterance start, holds/clips them at
+the next utterance, and limits goal text to512characters; it does not establish
+streaming ASR availability. Oversized utterances reject rather than truncate.
+SenseVoice goals retain the existing `voice_whisper` source enum; backend identity
+is in the STT manifest. Goal confidence remains the existing aligner's null value.
+
+API references: [faster-whisper](https://github.com/SYSTRAN/faster-whisper/blob/master/faster_whisper/transcribe.py),
+[Silero](https://github.com/snakers4/silero-vad),
+[SenseVoice](https://github.com/QwenAudio/SenseVoice).
