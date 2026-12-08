@@ -19,24 +19,25 @@ def menu_texts(menu):
 
 def test_tray_menu_items_and_enable_rules(app):
     from legamer.ui.tray_menu import TrayMenu
-    calls=[];names=('toggle','record','cancel','stop','folder','power','pick','monitor')
+    calls=[];names=('toggle','record','settings','folder','power','pick','monitor')
     menu=TrayMenu({n:(lambda n=n:calls.append(n)) for n in names})
     def visible():return [a.text() for a in menu.actions() if not a.isSeparator() and a.isVisible()]
     try:
-        assert visible()==['● 대기','녹화\tPause',
-            '대상: 왼쪽 모니터 전체','저장 폴더 · 자동 (exe)','기록할 항목','옆 버튼으로 녹화','녹화 키 정하기 · Pause','긴급 정지\tCtrl+Shift+F12','출력 폴더 열기','종료']
+        assert visible()==['● 대기','녹화\tPause','대상: 왼쪽 모니터 전체','설정…','출력 폴더 열기','종료']
         assert [a.isSeparator() for a in menu.actions()].count(True)==2 and not menu.status.isEnabled()
-        def enabled():return {n:menu.items[n].isEnabled() for n in ('toggle','stop','pick')}
-        assert enabled()==dict(toggle=True,stop=False,pick=True)
-        assert 'cancel' not in menu.items
+        def enabled():return {n:menu.items[n].isEnabled() for n in ('toggle','pick')}
+        assert enabled()==dict(toggle=True,pick=True)
+        assert 'cancel' not in menu.items and 'stop' not in menu.items
         menu.set_state(dict(active=True,status='recording',segment_count=2))
-        assert enabled()==dict(toggle=True,stop=True,pick=False) and menu.status.text()=='● 녹화 중 · 세그먼트 2'
+        assert enabled()==dict(toggle=True,pick=False) and menu.status.text()=='● 녹화 중 · 세그먼트 2'
+        assert all('긴급 정지' not in a.text() for a in menu.actions())   # no 긴급 정지 item: Ctrl+Shift+F12 and the toggle cover it
         assert 'cancel' not in menu.items and all('저장하지 않고' not in a.text() for a in menu.actions())
         assert menu.items['toggle'].text()=='정지\tPause' and not menu.items['record'].isVisible()
         menu.aboutToShow.emit();assert 'pick' not in calls   # no window refresh while recording
         menu.set_state(dict(active=True,status='paused_focus',emergency=True))
         assert menu.items['record'].isVisible() and menu.items['toggle'].text()=='정지\tPause'   # 재개 shows only after an emergency stop
-        menu.items['toggle'].trigger();menu.items['power'].trigger();assert calls==['toggle','power']
+        menu.set_state(dict(active=False,status='executing'));assert menu.items['toggle'].text()=='긴급 정지\tPause'   # kill switch while the AI runs
+        menu.items['toggle'].trigger();menu.items['settings'].trigger();menu.items['power'].trigger();assert calls==['toggle','settings','power']
         menu.set_state(dict(active=False,status='idle'));menu.aboutToShow.emit();assert calls[-1]=='pick'
         chosen=[];menu.selected.connect(chosen.append)
         menu.set_state(dict(active=False,status='idle',target_kind='window',target=8))
@@ -117,37 +118,39 @@ def test_wheel_flash_decays():
     with pytest.raises(ValueError):state.wheel('left',0)
 
 
-def test_tray_mode_actions_exclusive_and_persist_prefs(app,tmp_path):
+def test_settings_mode_choices_exclusive_and_persist_prefs(app,tmp_path,monkeypatch):
     from legamer.ui.app import TrayApp
-    from legamer.ui.prefs import RecordingPrefs,MicMode,NOT_CONNECTED
+    from legamer.ui.prefs import RecordingPrefs,MicMode
+    monkeypatch.setenv('LEGAMER_FFMPEG',str(tmp_path/'no-ffmpeg.exe'))
     # Normal mode needs a Windows desktop; exercise only the prefs path on a demo shell with a prefs file.
     shell=TrayApp(tmp_path/'out',demo=True);shell.prefs=RecordingPrefs();shell.prefs_path=tmp_path/'prefs.json'
-    menu=shell.menu
-    def mic(value):return next(a for a in menu.mode_groups['mic'].actions() if a.data()==value)
+    shell.open_settings();mic=shell.settings.choices['mic'].buttons
     try:
-        assert [m.title().split(' · ')[0] for m in menu.mode_menus.values()]==['시스템 소리','마이크','웹캠','옆 버튼으로 녹화']
-        assert menu_texts(menu.modes)[-1]==NOT_CONNECTED and not menu.modes.actions()[-1].isEnabled()
-        mic('audio_and_text').trigger()
+        assert list(shell.settings.choices)==['system_audio','mic','webcam','side_button_record']
+        assert [b.text() for b in mic.values()]==['끔','텍스트용 WAV','음성+텍스트'] and mic['off'].isChecked()
+        mic['audio_and_text'].click()
         assert RecordingPrefs.load(tmp_path/'prefs.json').mic==MicMode.AUDIO_AND_TEXT
-        mic('text_only').trigger()
+        mic['text_only'].click()
         assert RecordingPrefs.load(tmp_path/'prefs.json').mic==MicMode.TEXT_ONLY
-        assert [a.data() for a in menu.mode_groups['mic'].actions() if a.isChecked()]==['text_only']
-        assert menu.mode_menus['mic'].title()=='마이크 · 텍스트용 WAV' and not (tmp_path/'out').exists()
+        assert [v for v,b in mic.items() if b.isChecked()]==['text_only']
+        assert '후처리 STT' in shell.settings.help['mic'].text() and not (tmp_path/'out').exists()
     finally:shell.demo_timer.stop();shell.cleanup()
 
 
-def test_failed_mode_save_keeps_choice_and_shows_in_tooltip(app,tmp_path):
+def test_failed_mode_save_keeps_choice_and_shows_in_tooltip(app,tmp_path,monkeypatch):
     from legamer.ui.app import TrayApp
     from legamer.ui.prefs import RecordingPrefs,MicMode
+    monkeypatch.setenv('LEGAMER_FFMPEG',str(tmp_path/'no-ffmpeg.exe'))
     shell=TrayApp(tmp_path/'out',demo=True);shell.demo_timer.stop();shell.prefs=RecordingPrefs()
     shell.prefs_path=tmp_path/'blocked';shell.prefs_path.mkdir()   # a folder where the file should go: the save fails
-    def mic(value):return next(a for a in shell.menu.mode_groups['mic'].actions() if a.data()==value)
+    shell.open_settings();mic=shell.settings.choices['mic'].buttons;status=shell.settings.status['prefs']
     try:
-        mic('text_only').trigger()
-        assert shell.prefs.mic==MicMode.TEXT_ONLY and shell.menu.mode_menus['mic'].title()=='마이크 · 텍스트용 WAV'
-        assert '기록 설정 저장 실패' in shell.tray.toolTip()
-        shell.prefs_path=tmp_path/'prefs.json';mic('audio_and_text').trigger()
+        mic['text_only'].click()
+        assert shell.prefs.mic==MicMode.TEXT_ONLY and mic['text_only'].isChecked()
+        assert '기록 설정 저장 실패' in shell.tray.toolTip() and '기록 설정 저장 실패' in status[1].text() and not status[0].ok
+        shell.prefs_path=tmp_path/'prefs.json';mic['audio_and_text'].click()
         assert '저장 실패' not in shell.tray.toolTip() and RecordingPrefs.load(shell.prefs_path).mic==MicMode.AUDIO_AND_TEXT
+        assert status[0].ok and status[1].text()=='설정 파일에 저장됨'
     finally:shell.cleanup()
 
 
@@ -183,6 +186,21 @@ def test_tray_trigger_records_then_saves_without_menu(tray_shell,monkeypatch):
     shell.apply_state(dict(shell.state,active=True,status='paused_focus',emergency=True))
     shell.tray.activated.emit(QSystemTrayIcon.Trigger)
     assert not shell.state['active'] and calls==['record','save','save']
+
+
+def test_toggle_is_kill_switch_while_ai_executes(tray_shell,monkeypatch):
+    from PySide6.QtWidgets import QSystemTrayIcon
+    shell=tray_shell;calls=[];original=shell.action
+    def action(name,*args):calls.append(name);return original(name,*args)
+    monkeypatch.setattr(shell,'action',action)
+    shell.apply_state(dict(shell.state,active=False,status='executing'))
+    shell.hotkey_command('toggle')   # record key
+    assert calls==['stop'] and shell.state['emergency'] and shell.state['status']=='paused_focus'
+    shell.apply_state(dict(shell.state,active=True,status='executing',emergency=False))
+    shell.tray.activated.emit(QSystemTrayIcon.Trigger)   # left tray click
+    assert calls==['stop','stop']
+    shell.apply_state(dict(shell.state,active=False,status='idle',emergency=False));shell.toggle_record()
+    assert calls==['stop','stop','record']   # outside execution the toggle records again
 
 
 @pytest.mark.parametrize('reason',['DoubleClick','MiddleClick','Context'])

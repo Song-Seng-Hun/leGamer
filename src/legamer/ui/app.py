@@ -85,6 +85,8 @@ class TrayApp(QObject):
         self.application.setWindowIcon(app_icon())
         self.output_dir=output_dir;self.demo=demo;self.controller=None;self.thread=None;self.hotkeys=None;self.preview=None;self.side_button=None;self.capture=None;self.closing=False;self.hud_failed=False;self.io_shutdown_complete=False
         self.feedback_bridge=feedback_bridge;self.cli_record_audio=bool(record_audio);self.game_name_dialog=None;self.capture_input=bool(capture_input)
+        self.settings=None;self.ffmpeg_status=None;self.action_format=action_format;self.motion=motion;self.max_long_side=max_long_side
+        self.feedback_keys=tuple((name,keys,note) for name,keys,note in (('좋은 플레이 표시',good_hotkey,'피드백 +1'),('실수 표시',mistake_hotkey,'피드백 -1')) if keys)
         from ..dataset.mixed import sanitize_game_name
         self.game_name_override=sanitize_game_name(game_name) if game_name and game_name.strip() else None
         from .native import parse_feedback_hotkey
@@ -103,10 +105,9 @@ class TrayApp(QObject):
         except (OSError,ValueError) as error:self.prefs=RecordingPrefs();self.prefs_error=f'기록 설정 파일을 읽지 못해 기본값 사용: {error}'
         if self.game_name_override:
             self.prefs.remember_game_name(self.game_name_override);self.save_prefs()
-        actions={name:(lambda checked=False,n=name:self.action(n)) for name in ('record','cancel','pick','monitor','stop','folder','power')}
-        self.menu=TrayMenu({**actions,'toggle':self.toggle_record});self.menu.set_prefs(self.prefs);self.menu.set_game_names(self.prefs,self.game_name_override)
-        self.menu.game_name_requested.connect(self.ask_game_name);self.menu.game_name_chosen.connect(self.set_game_name);self.menu.exe_alias_removed.connect(self.remove_exe_alias)
-        self.menu.selected.connect(lambda hwnd:self.action('select',hwnd));self.menu.mode_chosen.connect(self.set_mode)
+        actions={name:(lambda checked=False,n=name:self.action(n)) for name in ('record','pick','monitor','folder','power')}
+        self.menu=TrayMenu({**actions,'toggle':self.toggle_record,'settings':self.open_settings})
+        self.menu.selected.connect(lambda hwnd:self.action('select',hwnd))
         # Left click toggles recording/save; right click opens the native context menu.
         self.tray=QSystemTrayIcon(tray_icon('idle'),self);self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(lambda why:self.toggle_record() if why==QSystemTrayIcon.Trigger else None)
@@ -129,7 +130,7 @@ class TrayApp(QObject):
             self.hotkey_window=QWidget()  # hidden, plain WM_HOTKEY target
             self.hotkeys=GlobalHotkeys(int(self.hotkey_window.winId()),record_vk=self.prefs.record_key,good_hotkey=good_hotkey,mistake_hotkey=mistake_hotkey);self.hotkeys.register()
             self.hotkey_filter=HotkeyFilter(self.hotkeys,self.hotkey_command);self.application.installNativeEventFilter(self.hotkey_filter)
-        self.menu.record_key_requested.connect(self.ask_record_key);self.menu.set_record_key(self.prefs.record_key,self.record_key_failed())
+        self.menu.set_record_key(self.prefs.record_key,self.record_key_failed())
         self.apply_state(self.state);self.application.aboutToQuit.connect(self.cleanup)
     def set_game_name(self,name,*,remember_exe=False,exe_key=None):
         from ..dataset.mixed import sanitize_game_name
@@ -143,15 +144,40 @@ class TrayApp(QObject):
         if self.controller is not None:
             self.command.emit('set_game_name',value)
             if remember_exe:self.command.emit('set_exe_aliases',dict(self.prefs.exe_aliases))
-        self.menu.set_game_names(self.prefs,value);self.apply_state(self.state)
+        self.refresh_settings();self.apply_state(self.state)
     def remove_exe_alias(self,exe_key):
         self.prefs.remove_exe_alias(exe_key);self.save_prefs()
         if self.controller is not None:self.command.emit('set_exe_aliases',dict(self.prefs.exe_aliases))
-        self.menu.set_game_names(self.prefs,self.game_name_override);self.apply_state(self.state)
+        self.refresh_settings();self.apply_state(self.state)
+    def open_settings(self):
+        """One settings window, shown without blocking; a second open brings it to the front. ffmpeg is re-checked per open."""
+        from .settings_dialog import SettingsDialog
+        if self.settings is None:
+            dialog=SettingsDialog();self.settings=dialog
+            dialog.mode_chosen.connect(self.set_mode);dialog.record_key_requested.connect(self.ask_record_key)
+            dialog.game_name_requested.connect(self.ask_game_name);dialog.game_name_chosen.connect(self.set_game_name)
+            dialog.exe_alias_removed.connect(self.remove_exe_alias);dialog.folder_requested.connect(lambda:self.action('folder'))
+        self.ffmpeg_status=self.find_ffmpeg();self.refresh_settings()
+        self.settings.show();self.settings.raise_();self.settings.activateWindow()
+    def find_ffmpeg(self):
+        """(ok, path or reason). The refusal text is shown in the window, so it is caught here at the UI edge."""
+        from ..dataset.video import ffmpeg_path
+        try:return True,ffmpeg_path()
+        except RuntimeError as error:return False,str(error)
+    def settings_info(self):
+        from .settings_dialog import SettingsInfo
+        ok,ffmpeg=self.ffmpeg_status
+        motion='' if self.motion is None else f'{self.motion.motion_profile} · ±{self.motion.axis_range[0]:g} {self.motion.motion_unit}'
+        return SettingsInfo(prefs_path=str(self.prefs_path) if self.prefs_path else None,prefs_error=self.prefs_error,output_dir=str(self.output_dir),
+            ffmpeg=ffmpeg,ffmpeg_ok=ok,ffmpeg_from_env='LEGAMER_FFMPEG' in os.environ,action_format=self.action_format,
+            capture=f'긴 변 {self.max_long_side} px' if self.max_long_side else '원본 크기',motion=motion,record_key_failed=self.record_key_failed(),
+            cli_record_audio=self.cli_record_audio,auto_game_dir=self.state.get('auto_game_dir',True),game_name_override=self.game_name_override,feedback_keys=self.feedback_keys)
+    def refresh_settings(self):
+        if self.settings is not None:self.settings.refresh(self.prefs,self.settings_info())
     def ask_game_name(self):
         if self.game_name_dialog is not None:self.game_name_dialog.activateWindow();return
         from .game_name import GameNameDialog
-        dialog=GameNameDialog(self.game_name_override,exe_key=self.state.get('active_exe_key'),parent=self.menu);self.game_name_dialog=dialog
+        dialog=GameNameDialog(self.game_name_override,exe_key=self.state.get('active_exe_key'),parent=self.settings);self.game_name_dialog=dialog
         dialog.finished.connect(self.game_name_done);dialog.show()
     def game_name_done(self,result):
         dialog=self.game_name_dialog;self.game_name_dialog=None
@@ -162,7 +188,7 @@ class TrayApp(QObject):
         self.prefs.choose(name,value);self.save_prefs()
         if name=='mic' and self.controller is not None:self.command.emit('record_audio',self.cli_record_audio or self.prefs.mic!=MicMode.OFF)
         if name=='system_audio' and self.controller is not None:self.command.emit('record_game_audio',self.prefs.system_audio==SystemAudioMode.ON)
-        self.menu.set_prefs(self.prefs);self.apply_state(self.state)
+        self.refresh_settings();self.apply_state(self.state)
     def save_prefs(self):
         """A failed save keeps the in-memory choice and shows in the tooltip; the next good save clears it."""
         if not self.prefs_path:return
@@ -182,10 +208,13 @@ class TrayApp(QObject):
         self.prefs.set_record_key(vk)
         if self.hotkeys:self.hotkeys.set_record_key(vk)
         self.save_prefs()
-        self.menu.set_record_key(vk,self.record_key_failed());self.apply_state(self.state)
+        self.menu.set_record_key(vk,self.record_key_failed());self.refresh_settings();self.apply_state(self.state)
     def toggle_record(self):
-        """Left tray click, menu, side button and record key: record without a session, save while recording/paused."""
-        if not self.closing:self.action('save' if self.state.get('active') else 'record')
+        """Left tray click, menu, side button and record key: record without a session, save while recording/paused,
+        and act as the kill switch (emergency stop) while the AI is executing."""
+        if self.closing:return
+        if self.state.get('status')=='executing':self.action('stop')
+        else:self.action('save' if self.state.get('active') else 'record')
     def hotkey_command(self,name):
         if name=='toggle':self.toggle_record()
         else:self.action(name)
@@ -301,6 +330,7 @@ class TrayApp(QObject):
     def finish_quit(self):self.io_shutdown_complete=True;self.thread.quit();self.application.quit()
     def cleanup(self):
         if self.game_name_dialog is not None:self.game_name_dialog.reject()
+        if self.settings is not None:self.settings.close()
         self.preview_timer.stop();self.menu.hide();self.tray.hide()
         if self.feedback_bridge:self.feedback_bridge.close()
         for overlay in self.overlays:overlay.timer.stop();overlay.hide()

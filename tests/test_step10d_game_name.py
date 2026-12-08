@@ -103,22 +103,23 @@ def test_dialog_unchecked_opt_in_unicode_preview_and_no_exe(app):
         finally:d.close()
 
 
-def test_tray_recent_one_click_manual_auto_and_explicit_alias_only(tmp_path,app):
+def test_tray_recent_one_click_manual_auto_and_explicit_alias_only(tmp_path,app,monkeypatch):
     from legamer.ui.app import TrayApp,IoWorker
+    monkeypatch.setenv('LEGAMER_FFMPEG',str(tmp_path/'no-ffmpeg.exe'))
     shell=TrayApp(tmp_path/'data',demo=True);shell.demo_timer.stop();shell.preview_timer.stop();shell.prefs=RecordingPrefs();shell.prefs_path=tmp_path/'prefs.json'
     ctrl,b=controller(tmp_path/'data');shell.controller=ctrl;worker=IoWorker(ctrl);shell.command.connect(worker.command);shell.state.update(ctrl.snapshot())
+    shell.open_settings();names=shell.settings.game_names
+    def pick(text):names.activated.emit(names.findText(text))   # what a user's combo-box choice emits
     try:
         shell.set_game_name('포켓몬 에메랄드');assert ctrl.game_name_override=='포켓몬_에메랄드' and not shell.prefs.exe_aliases
         shell.set_game_name('젤다');assert shell.prefs.recent_game_names==('젤다','포켓몬_에메랄드')
-        action=next(a for a in shell.menu.game_names.actions() if a.data()=='포켓몬_에메랄드');action.trigger();assert ctrl.game_name_override=='포켓몬_에메랄드'
-        assert '(수동)' in shell.menu.game_names.title()
+        assert [names.itemText(i) for i in range(names.count())]==['자동 (exe 이름)','젤다','포켓몬_에메랄드']
+        pick('포켓몬_에메랄드');assert ctrl.game_name_override=='포켓몬_에메랄드' and names.currentText()=='포켓몬_에메랄드'
         ctrl.start();shell.state.update(ctrl.snapshot());shell.set_game_name('젤다');assert '다음 녹화부터' in shell.tray.toolTip() and ctrl.session.root.name=='포켓몬_에메랄드'
-        auto=next(a for a in shell.menu.game_names.actions() if a.text()=='자동 (exe 이름)');auto.trigger();assert ctrl.game_name_override is None and '다음 녹화부터' in shell.tray.toolTip()
+        pick('자동 (exe 이름)');assert ctrl.game_name_override is None and '다음 녹화부터' in shell.tray.toolTip()
         shell.set_game_name('별명',remember_exe=True,exe_key='retroarch');assert ctrl.exe_aliases=={'retroarch':'별명'}
-        aliases=next(a.menu() for a in shell.menu.game_names.actions() if a.menu() is not None)
-        alias_action=aliases.actions()[0]
-        alias_action.trigger()
-        assert not ctrl.exe_aliases and not shell.prefs.exe_aliases
+        row=next(w for w in shell.settings.alias_rows if w.exe=='retroarch');row.remove.click()
+        assert not ctrl.exe_aliases and not shell.prefs.exe_aliases and [w.exe for w in shell.settings.alias_rows]==[None]
         saved=json.loads(shell.prefs_path.read_text());assert 'game_name_override' not in saved
         shell.ask_game_name();assert not shell.game_name_dialog.remember_exe.isChecked();shell.game_name_dialog.reject();assert shell.game_name_dialog is None
     finally:ctrl.stop();shell.cleanup()
@@ -127,7 +128,7 @@ def test_tray_recent_one_click_manual_auto_and_explicit_alias_only(tmp_path,app)
 def test_tray_cli_initial_name_is_session_only_and_help(tmp_path,app):
     from legamer.ui.app import TrayApp
     shell=TrayApp(tmp_path,demo=True,game_name='한글 게임');shell.demo_timer.stop()
-    try:assert shell.game_name_override=='한글_게임' and not shell.prefs.exe_aliases and '(수동)' in shell.menu.game_names.title()
+    try:assert shell.game_name_override=='한글_게임' and not shell.prefs.exe_aliases and '(수동)' in shell.tray.toolTip()
     finally:shell.cleanup()
     fresh=TrayApp(tmp_path,demo=True);fresh.demo_timer.stop()
     try:assert fresh.game_name_override is None

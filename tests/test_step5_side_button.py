@@ -114,17 +114,16 @@ def test_overlays_follow_controller_snapshots(shell):
     assert apply(status='idle',active=False,emergency=False)==[False,False]
 
 
-def test_side_button_menu_is_exclusive_and_persists(shell,tmp_path):
-    menu=shell.menu;group=menu.mode_groups['side_button_record'];shell.menu.set_prefs(shell.prefs)
-    assert group.isExclusive() and [a.text() for a in group.actions()]==['위','아래','끔']
-    assert menu.mode_menus['side_button_record'].title()=='옆 버튼으로 녹화 · 위'
-    assert menu.mode_menus['side_button_record'].menuAction() in menu.actions()   # top level, not under 기록할 항목
-    next(a for a in group.actions() if a.data()=='lower').trigger()
-    assert [a.data() for a in group.actions() if a.isChecked()]==['lower']
+def test_side_button_setting_is_exclusive_and_persists(shell,tmp_path,monkeypatch):
+    monkeypatch.setenv('LEGAMER_FFMPEG',str(tmp_path/'no-ffmpeg.exe'))
+    shell.open_settings();buttons=shell.settings.choices['side_button_record'].buttons;help_=shell.settings.help['side_button_record']
+    def checked():return [v for v,b in buttons.items() if b.isChecked()]
+    assert [b.text() for b in buttons.values()]==['위','아래','끔'] and checked()==['upper'] and '위쪽' in help_.text()
+    buttons['lower'].click()
+    assert checked()==['lower'] and '아래쪽' in help_.text()
     assert RecordingPrefs.load(tmp_path/'prefs.json').side_button_record==SideButtonMode.LOWER
-    assert menu.mode_menus['side_button_record'].title()=='옆 버튼으로 녹화 · 아래'
-    next(a for a in group.actions() if a.data()=='off').trigger()
-    assert [a.data() for a in group.actions() if a.isChecked()]==['off'] and shell.prefs.side_button_record==SideButtonMode.OFF
+    buttons['off'].click()
+    assert checked()==['off'] and shell.prefs.side_button_record==SideButtonMode.OFF
 
 
 def test_demo_preview_still_shows_overlays(app,tmp_path):

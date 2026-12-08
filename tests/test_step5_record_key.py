@@ -29,9 +29,10 @@ def app():
 
 
 @pytest.fixture
-def shell(app,tmp_path):
+def shell(app,tmp_path,monkeypatch):
     """Demo shell with a fake hotkey API and the real native event filter."""
     from legamer.ui.app import TrayApp,HotkeyFilter
+    monkeypatch.setenv('LEGAMER_FFMPEG',str(tmp_path/'no-ffmpeg.exe'))   # the settings window checks ffmpeg on open
     tray=TrayApp(tmp_path/'out',demo=True);tray.demo_timer.stop();tray.prefs=RecordingPrefs();tray.prefs_path=tmp_path/'prefs.json'
     tray.action('save');tray.api=FakeHotkeyApi();tray.hotkeys=GlobalHotkeys(1,tray.api,record_vk=tray.prefs.record_key);tray.hotkeys.register()
     tray.hotkey_filter=HotkeyFilter(tray.hotkeys,tray.hotkey_command)
@@ -85,11 +86,16 @@ def test_hotkey_message_toggles_record_then_save(shell):
     assert send_hotkey(shell,99)==(False,0)   # not one of ours
 
 
+def change_key(shell):
+    """The settings window's 변경 button, as the user reaches it from the tray's 설정…"""
+    shell.menu.items['settings'].trigger();shell.settings.change_key.click()
+
+
 def test_changing_the_key_reregisters_saves_and_updates_the_menu(shell,tmp_path):
-    shell.set_record_key(0x2D)
+    shell.open_settings();shell.set_record_key(0x2D)
     assert shell.api.live[5]==(0x4000,0x2D) and [c for c in shell.api.calls if c[0]==5][-1]==(5,0x4000,0x2D)
     assert RecordingPrefs.load(tmp_path/'prefs.json').record_key==0x2D
-    assert shell.menu.record_key_item.text()=='녹화 키 정하기 · Insert'
+    assert shell.settings.record_keycap.text=='Insert' and '녹화 키 Insert 등록됨' in shell.settings.status['record_key'][1].text()
     assert shell.menu.items['toggle'].text()=='녹화\tInsert'
     shell.action('record');assert shell.menu.items['toggle'].text()=='정지\tInsert'
 
@@ -103,23 +109,24 @@ def test_failed_save_still_registers_the_key_and_shows_in_tooltip(shell,tmp_path
     assert '저장 실패' not in shell.tray.toolTip() and RecordingPrefs.load(shell.prefs_path).record_key==VK_PAUSE
 
 
-def test_taken_key_shows_in_menu_and_tooltip(shell):
-    shell.api.taken.add(0x2D);shell.set_record_key(0x2D)
-    assert shell.hotkeys.record_key_failed and '등록 실패' in shell.menu.record_key_item.text()
+def test_taken_key_shows_in_settings_and_tooltip(shell):
+    shell.open_settings();shell.api.taken.add(0x2D);shell.set_record_key(0x2D)
+    dot,text=shell.settings.status['record_key']
+    assert shell.hotkeys.record_key_failed and '등록 실패' in text.text() and not dot.ok and shell.menu.items['toggle'].text()=='녹화'
     assert '녹화 키(Insert) 등록 실패' in shell.tray.toolTip()
     shell.api.taken.clear();shell.set_record_key(VK_PAUSE)
     assert not shell.hotkeys.record_key_failed and '등록 실패' not in shell.tray.toolTip()
 
 
 def test_capture_accepts_a_usable_key(shell):
-    shell.menu.record_key_item.trigger();dialog=shell.capture
+    change_key(shell);dialog=shell.capture
     assert dialog is not None and 5 not in shell.api.live   # key released so the prompt can see it
     dialog.take(0x2D);assert shell.capture is None
-    assert shell.prefs.record_key==0x2D and shell.api.live[5]==(0x4000,0x2D)
+    assert shell.prefs.record_key==0x2D and shell.api.live[5]==(0x4000,0x2D) and shell.settings.record_keycap.text=='Insert'
 
 
 def test_capture_refuses_unusable_keys_and_esc_cancels(shell):
-    shell.menu.record_key_item.trigger();dialog=shell.capture
+    change_key(shell);dialog=shell.capture
     for vk in (0x10,0x41,0x0D,0x5B,0x78,0):
         dialog.take(vk);assert shell.capture is dialog and dialog.refusal.text()   # still waiting, with one plain line
     assert shell.prefs.record_key==VK_PAUSE
@@ -127,6 +134,6 @@ def test_capture_refuses_unusable_keys_and_esc_cancels(shell):
     assert shell.prefs.record_key==VK_PAUSE and shell.api.live[5]==(0x4000,VK_PAUSE)   # old key is back
 
 
-def test_second_menu_click_reuses_the_open_prompt(shell):
-    shell.menu.record_key_item.trigger();first=shell.capture;shell.menu.record_key_item.trigger()
+def test_second_change_click_reuses_the_open_prompt(shell):
+    change_key(shell);first=shell.capture;shell.settings.change_key.click()
     assert shell.capture is first;first.take(0x1B)
