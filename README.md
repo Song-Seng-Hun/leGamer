@@ -80,16 +80,17 @@ dataset_root/
     └── plan_action_links/*.parquet # post-hoc 1:N / N:M plan-to-execution links
 ```
 
-## Roadmap & Current Implementation Status (2026-12-04)
+## Roadmap & Current Implementation Status (2026-12-08)
 
-> **Verified scope**: Core contracts, capture/tray UI, custom HiT vision, multi-game BC/RL/dialogue trainers, 5Hz/20Hz chunk runner, Lumine 2 import/distillation, and NAS staging are implemented and pass **338 CPU tests** (5 GPU-only tests skipped in CPU runs). **Unverified scope**: live-game Windows hook/microphone hardware capture, RTX 2060 (6GB) 150M training/5Hz latency benchmarks, real NAS network throughput, and real-game policy skill gains remain to be measured.
+> **Verified scope**: Core contracts, capture/tray UI, custom HiT vision, multi-game BC/RL/dialogue trainers, 5Hz/20Hz chunk runner, `action-v2` wide motion, offline microphone STT batching, Lumine 2 import/distillation, and NAS staging are implemented; at commit `da178c7`, the CPU suite passed **526 CPU tests** (5 GPU-only tests skipped), followed by **57 targeted UI tests** passing for the settings dialog (`2559531`/`0016e25`; full suite not re-run after those two commits). **Unverified scope**: live-game Windows hook/capture-exclusion/non-1.0 DPI scaling, real-speech STT latency, RTX 2060 (6GB) 150M training/5Hz latency benchmarks, real NAS network throughput, and real-game policy skill gains remain to be measured.
 
 1. **Core Contract, Replay & Causal Windows (Steps 1–2)**: Action codec (`ui_client_px` / `game_raw_counts`), short-GOP H.264 MP4 + Parquet + raw JSONL `schema 0.4`, deterministic replay, causal `LeGamerWindowDataset`, and `HNetBCPolicy` adapter.
-2. **Windows Capture, Sandboxed Execution & Tray App (Steps 3–5, 10B, 10D)**: Monitor/window capture, opt-in sandbox executor, PyQt5 tray app with default-ON supervised keyboard/mouse capture, opt-in mic WAV sidecars, `Ctrl+Alt+F9/F10` quality marks, and ROM-safe Unicode/manual game folder naming ([docs/GAME_NAMING.md](docs/GAME_NAMING.md)).
+2. **Windows Capture, Sandboxed Execution & Tray App (Steps 3–5, 10B, 10D)**: Monitor/window capture, opt-in sandbox executor, PySide6 tray app (left-click record/stop toggle, slim right-click menu + dark/blue `SettingsDialog`, always-on protected blue capture border during recording/inference, cardless vertical blue mic meter, per-process WASAPI game audio on window targets, capability-checked FFmpeg lookup), default-ON supervised keyboard/mouse capture, opt-in mic WAV sidecars, `Ctrl+Alt+F9/F10` quality marks, and ROM-safe Unicode/manual game folder naming ([docs/GAME_NAMING.md](docs/GAME_NAMING.md)).
 3. **Custom HiT Vision, Multi-Game Blending & Mini VPT (Steps 9B–9D)**: 100% from-scratch 768px aspect-fit `hit_learned` vision bridge, `MixedGameDataset` (`equal`/`sqrt`/`proportional` weighting + ~95% idle filtering), internet video ingestion, standalone HiT vision pretraining, and shared-HiT inverse dynamics pseudo-labeling.
 4. **Specialist Teachers, Quality Feedback, Auto-Grader ReST & BC→RL (Steps 9E–9I)**: Per-game discrete teacher distillation, 3-channel quality feedback (loopback mod bridge / hotkeys / post-hoc grader), pure-NumPy ROI state detector + offline `EmbeddingGemma 2` auto-grader, 6GB-safe sequential ReST loop, and BC-initialized RL fine-tuning (`awr` / `ppo_clip`).
 5. **Joint Action+Dialogue & 5Hz/20Hz Chunk Execution (Steps 10A, 10C)**: Shared-brain action AR + natural-language dialogue AR (`lm_head` LoRA + `SpeakGateHead`) and `ChunkExecutionController` (5Hz brain chunk prediction, 20Hz virtual execution, goal/scene/conflict interrupts with guaranteed key release).
 6. **Lumine 2 Import, NAS Staging & Remote Teacher Distillation (Steps 11–12B)**: Streaming `LumineResearch/Lumine2-data` TAR importer ([docs/LUMINE2_IMPORT.md](docs/LUMINE2_IMPORT.md)), NAS cold archive → bounded local `E:` segment staging ([docs/NAS_STAGING.md](docs/NAS_STAGING.md)), and license-gated remote Lumine 2 (9B) distillation (`relabel` / `dagger` / `bootstrap`, [docs/LUMINE2_DISTILL.md](docs/LUMINE2_DISTILL.md)).
+7. **Live Timing, Wide Motion & Offline Mic STT (2026-12-08)**: `action-v2` `±768px` `multiscale13` motion heads, `live_suffix` 20Hz async timing policy, and offline microphone STT batch post-processing (`python -m legamer.tools.stt_batch`, [docs/STT_BATCH.md](docs/STT_BATCH.md)).
 
 > See [DESIGN.md](DESIGN.md) for the full technical design and [docs/BACKLOG.md](docs/BACKLOG.md) for v0.2+ backlog ideas.
 
@@ -258,57 +259,66 @@ tray can run: a second launch prints "already running" and exits with code 3
 (`--demo-hud` is exempt).
 
 The icon is a red circle while recording and a blue square while idle or paused
-(amber square on error). Left- or right-click it for a plain system menu. One entry
-toggles: it reads 녹화 when not recording and 정지 (save and stop) while recording or
-paused; 재개 appears only after an emergency stop. The capture target defaults to the
-left-most monitor's full screen (`대상: 왼쪽 모니터 전체`); the 대상 submenu switches to a
-window (focus-gated, as in Step 3) or back to the monitor, and its title shows the
-current target. While the mouse is over the tray icon or the menu is open, a 3 px blue
-border (no fill) outlines the capture area; it hides 0.5 s after both end. Hover is read
-from the icon geometry, so when the icon sits in the taskbar overflow flyout (^) only
-the open menu shows the border. The border is protected like the overlays below; if
-protection fails it is not shown and the tooltip says so. Border coordinates assume Qt
-runs unscaled (no `QT_SCALE_FACTOR` / Qt high-DPI scaling), so Qt pixels equal physical pixels.
-Ctrl+Shift+F9 records/resumes, F10 saves/stops, F11 discards
-only the current uncommitted segment, and F12 pauses immediately. These four include
-Ctrl+Shift; unavailable global shortcuts are reported in the tray tooltip.
-One keyboard key also toggles recording: Pause by default, changeable with the tray
-entry 녹화 키 정하기 · <key> (press the new key in the small prompt, Esc cancels). A press
-records when idle and saves while recording or paused. It is registered with
-RegisterHotKey without modifiers, so Windows gives it only to leGamer and no other app sees it.
-Keys that cannot work alone are refused with one line: Shift/Ctrl/Alt, letters, digits,
-Enter, Space, Tab, Esc, the Windows key and F9-F12. If another app already owns the key,
-the tray tooltip and the menu line say so. It is saved as a virtual-key code in
-`recording_prefs.json` (`record_key`).
-The mouse side button can toggle recording the same way (옆 버튼으로 녹화 ▸ 위 = X2,
-아래 = X1, 끔 = default): a press records when idle and saves while recording or paused, once
-per press with a 400 ms lockout. It is polled, not hooked, so the click also reaches the
-app in front (a browser or the Claude app goes back/forward). That is why it is off by
-default; a choice saved in an existing prefs file is kept.
-Previously committed segments survive discard. With a window target, clicking the tray
-pauses the focus-gated recorder; returning to the target starts a new segment. Closing from
-종료 saves the remaining segment before exiting.
+(amber square on error). Left-click toggles recording directly (녹화 when idle,
+정지 to save while recording or paused; also wired to trigger emergency stop once
+an executor runs in `executing` status), while right-click opens the slim system
+menu: status header, `녹화`/`정지` toggle, `재개` (after emergency stop only),
+`대상`, `설정…`, `출력 폴더 열기`, and `종료`. The capture target defaults to the
+left-most monitor's full screen (`대상: 왼쪽 모니터 전체`); the `대상` submenu switches
+to a window (focus-gated, as in Step 3) or back to the monitor, and its title shows
+the current target. A 3 px blue border (no fill, red on black-frame warnings)
+stays visible around the capture area throughout active recording (`recording`),
+during `InferenceHUD` execution, and for 0.5 s after tray hover or menu close.
+Hover is read from the icon geometry, so when the icon sits in the taskbar overflow
+flyout (`^`) hover does not apply. The border is protected like the overlays below;
+if protection fails it is hidden and the tooltip says so. Border coordinates
+assume Qt runs unscaled (no `QT_SCALE_FACTOR` / Qt high-DPI scaling), so Qt pixels
+equal physical pixels.
 
-Two overlays appear only while recording (hidden at idle, after save/discard, on
-emergency stop and on error; the demo starts recording so it still shows them), both without a background card: a
-bottom-center subtitle strip (outlined text, nothing drawn when there is no live
-text) and a bottom-right input cluster (left-hand block Esc–5 / Tab–T / Caps–G /
-Shift–V / Ctrl Alt Space, mouse L/R/wheel/X1/X2, fading motion arrow, recording
-dot). Idle keys are faint outlines and held keys glow; other keys (F-keys,
-arrows, Enter, ...) flash as small text. The cluster fades after 2 s without
-input. Size variants A/B/C: `InputOverlay(..., variant='A')` (default A, user pick 2026-12-02). The
-input cluster is a **read-only polling preview**, not recorded expert input
+Global shortcuts remain active in the background even where omitted from the menu:
+`Ctrl+Shift+F9` records/resumes, `Ctrl+Shift+F10` saves/stops, `Ctrl+Shift+F11`
+discards only the current uncommitted segment, and `Ctrl+Shift+F12` triggers
+emergency stop (`Ctrl+Alt+F9`/`F10` mark quality feedback). Unavailable global
+shortcuts are reported in the tray tooltip and the Settings dialog.
+One keyboard key also toggles recording (`Pause` by default, configurable in
+`설정… → 단축키·입력` via `KeyCaptureDialog`). A press records when idle and saves
+while recording or paused; it is registered with `RegisterHotKey` without modifiers
+so Windows delivers it only to `leGamer`. Keys that cannot work alone (Shift/Ctrl/Alt,
+letters, digits, Enter, Space, Tab, Esc, Windows key, F9–F12) are refused with a
+reason; conflicts are shown in the Settings status bar and tray tooltip, and the
+key is saved as a virtual-key code in `recording_prefs.json` (`record_key`).
+The mouse side button can toggle recording the same way (`설정… → 단축키·입력`:
+`위` = X2, `아래` = X1, `끔` = default), polled with a 400 ms lockout so clicks
+also reach the foreground app.
+Previously committed segments survive `Ctrl+Shift+F11` discard. With a window target,
+clicking the tray pauses the focus-gated recorder; returning to the target starts
+a new segment. Closing from `종료` saves the remaining segment before exiting.
+
+Three cardless overlays appear only while recording (hidden at idle, after
+save/discard, on emergency stop, and on error; `--demo-hud` starts recording so it
+shows them): a bottom-center subtitle strip (`SubtitleOverlay`, nothing drawn
+without live text), a bottom-right input cluster (`InputOverlay`, left-hand block
+`Esc–5 / Tab–T / Caps–G / Shift–V / Ctrl Alt Space`, mouse `L/R/wheel/X1/X2`,
+fading motion arrow, recording dot; fades after 2 s idle; variant A default), and
+beside it a compact cardless vertical blue mic meter (`MicOverlay`, 7 segments
+with peak-hold, dimmed amber on too-quiet, red slashed mic on error). The input
+cluster is a **read-only polling preview**, not recorded expert input
 labels. Wheel notches cannot be polled, so the wheel flash has no live source yet.
 `TrayApp.feed_subtitle(TextEvent, now_ns)` provides a live-STT display slot with
-revision/retraction handling; no ASR engine is started.
+revision/retraction handling; no ASR engine is started live.
 
-The tray menu's "기록할 항목" submenus pick system audio (off/on), mic
-(off / text only / audio+text) and webcam (off / face rig only / video+face rig).
-Preferences are saved to `%LOCALAPPDATA%\legamer\recording_prefs.json`.
-Non-off microphone modes now record WAV sidecars on the next recording start;
-STT remains a separate post-processing step. System audio and webcam remain
-unconnected preferences. Normal tray recording captures supervised physical
-keyboard/mouse input by default; `--no-input-capture` selects screen-only.
+Clicking `설정…` in the tray menu opens the non-blocking dark/blue `SettingsDialog`
+with top health indicators (capability-checked `ffmpeg`, record key registration,
+prefs save state), media recording options (`시스템 소리` off/on, `마이크`
+off/text-only/audio+text, `웹캠` off/face-rig/video+face-rig), hotkey and side-button
+controls, game-folder naming and `exe` alias cleanup, and read-only runtime/env
+diagnostics. Preferences are saved immediately to `%LOCALAPPDATA%\legamer\recording_prefs.json`,
+while repository defaults remain screen+input only (`OFF`). Non-off mic modes
+record WAV sidecars on the next recording start for offline post-processing
+([docs/STT_BATCH.md](docs/STT_BATCH.md)), and `system_audio=on` records separate
+per-process WASAPI game audio when a window target is selected; webcam remains a
+preference only. Normal tray recording captures supervised physical keyboard/mouse
+input by default; `--no-input-capture` selects screen-only.
 See [docs/TRAY_RECORDER.md](docs/TRAY_RECORDER.md) for boundaries and verification. The demo never writes recording preferences.
 Qt dependencies are optional (`ui` extra) and isolated under `ui/`. The UI uses
 **PySide6 Essentials** (QtCore/QtGui/QtWidgets), not PyQt5. Install with
