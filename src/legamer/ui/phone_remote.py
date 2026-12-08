@@ -31,6 +31,7 @@ class _Server(ThreadingHTTPServer):
 
 class _Handler(BaseHTTPRequestHandler):
     server_version='leGamer'
+    timeout=10   # socket timeout: a client that stalls mid-request is dropped instead of holding a thread
     def log_message(self,format,*args):pass   # pythonw has no stderr; requests are not worth logging
     def send(self,code,body,kind):
         body=body.encode('utf-8') if isinstance(body,str) else body
@@ -55,11 +56,14 @@ class _Handler(BaseHTTPRequestHandler):
             if self.authorized():self.send_json(200,self.server.remote.status())
         else:self.send_json(404,{'error':'not found'})
     def do_POST(self):
-        length=min(int(self.headers.get('Content-Length') or 0),4096)
-        if length:self.rfile.read(length)   # drain a small body so the reply is not cut off by a reset
+        # Gate first: a stranger never gets the server to wait on a body.
         if not self.admitted():return
         if urlsplit(self.path).path!='/api/toggle':self.send_json(404,{'error':'not found'});return
-        if self.authorized(write=True):self.server.remote.on_toggle();self.send_json(202,{'ok':True})
+        if not self.authorized(write=True):return
+        try:length=max(0,min(int(self.headers.get('Content-Length') or 0),4096))
+        except ValueError:self.send_json(400,{'error':'bad Content-Length'});return
+        if length:self.rfile.read(length)   # drain the small body the page may send so the reply is not cut off by a reset
+        self.server.remote.on_toggle();self.send_json(202,{'ok':True})
 
 class PhoneRemote:
     """start() raises OSError when the port cannot be bound; stop() is safe to call twice."""

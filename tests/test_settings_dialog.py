@@ -150,3 +150,25 @@ def test_folder_controls_follow_state_after_the_window_opened(shell):
     shell.apply_state({**shell.state,'auto_game_dir':False})
     assert not shell.settings.game_names.isEnabled() and not shell.settings.manual_name.isEnabled()
     assert '--no-auto-game-dir' in shell.settings.help['game_name'].text()
+
+def test_window_asks_to_stay_out_of_screen_recordings(app):
+    """The pairing QR and token must not land in a monitor recording: show() requests WDA_EXCLUDEFROMCAPTURE with readback."""
+    from legamer.ui.native import WDA_EXCLUDEFROMCAPTURE
+    from legamer.ui.settings_dialog import SettingsDialog
+    class FakeUser32:   # the native boundary only
+        def __init__(self,ok=True):self.ok=ok;self.affinity={};self.calls=[]
+        def SetWindowDisplayAffinity(self,hwnd,value):
+            self.calls.append(hwnd)
+            if self.ok:self.affinity[hwnd]=value
+            return self.ok
+        def GetWindowDisplayAffinity(self,hwnd,out):out._obj.value=self.affinity.get(hwnd,0);return True
+    api=FakeUser32();dialog=SettingsDialog(capture_api=api)
+    try:
+        dialog.show()
+        assert api.calls==[int(dialog.winId())] and api.affinity[int(dialog.winId())]==WDA_EXCLUDEFROMCAPTURE
+        assert dialog.capture_excluded and dialog.capture_error==''
+    finally:dialog.close()
+    refused=FakeUser32(ok=False);dialog=SettingsDialog(capture_api=refused)
+    try:
+        dialog.show();assert refused.calls and not dialog.capture_excluded and dialog.capture_error=='capture exclusion failed'
+    finally:dialog.close()

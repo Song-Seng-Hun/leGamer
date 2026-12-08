@@ -67,11 +67,17 @@ class OverlayProtection:
         required=WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_LAYERED|WS_EX_TOPMOST
         if api.get_style(hwnd,-20)&required!=required:
             return ProtectionResult(False,'click-through style readback failed')
-        if not api.SetWindowDisplayAffinity(hwnd,WDA_EXCLUDEFROMCAPTURE):return ProtectionResult(False,'capture exclusion failed')
-        value=W.DWORD()
-        if not api.GetWindowDisplayAffinity(hwnd,C.byref(value)) or value.value!=WDA_EXCLUDEFROMCAPTURE:
-            return ProtectionResult(False,'capture exclusion readback failed')
-        return ProtectionResult(True)
+        return exclude_from_capture(hwnd,api)
+
+def exclude_from_capture(hwnd,api=None):
+    """WDA_EXCLUDEFROMCAPTURE with readback. Overlays get it via OverlayProtection; ordinary windows that show secrets
+    (settings: phone pairing QR and token) get only this part, so they stay clickable."""
+    api=api if api is not None else NativeUiApi()
+    if not api.SetWindowDisplayAffinity(hwnd,WDA_EXCLUDEFROMCAPTURE):return ProtectionResult(False,'capture exclusion failed')
+    value=W.DWORD()
+    if not api.GetWindowDisplayAffinity(hwnd,C.byref(value)) or value.value!=WDA_EXCLUDEFROMCAPTURE:
+        return ProtectionResult(False,'capture exclusion readback failed')
+    return ProtectionResult(True)
 
 def parse_feedback_hotkey(text):
     """Ctrl/Alt/Shift/Win + F1..F24 or A..Z/0..9. None/empty disables."""

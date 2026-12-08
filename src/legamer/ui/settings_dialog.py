@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QDialog,QWidget,QFrame,QLabel,QPushButton,QComboB
 from .icons import UI_FONT
 from .prefs import FIELDS,MODES,MODE_TITLES,SIDE_BUTTON_MODES,record_key_name
 from .qr import qr_matrix
+from .native import ProtectionResult,exclude_from_capture,native_allowed
 
 BG,SURF,LINE,DIVIDER='#151a22','#1c2330','#2c3646','#232b38'
 TEXT,MUTED,FAINT='#e8ecf3','#9aa4b5','#6b7586'
@@ -22,7 +23,8 @@ HOTKEY_FAILED='등록 실패 · 다른 앱이 사용 중'
 KILL_NOTE='AI가 실행 중일 때는 녹화 키({key})가 긴급 정지로 동작합니다.'
 PHONE_NOTE=("한 번 QR을 찍고 브라우저에서 '홈 화면에 추가'를 해 두면 다음부터 아이콘으로 바로 열려요. "
     "처음 켤 때 Windows 방화벽 창이 뜨면 '개인 네트워크'만 허용하세요. PC 주소(IP)가 바뀌면 QR을 다시 찍으세요. "
-    "토큰을 재발급하면 예전 QR과 아이콘은 더 이상 동작하지 않아요.")
+    "토큰을 재발급하면 예전 QR과 아이콘은 더 이상 동작하지 않아요. "
+    "집처럼 믿을 수 있는 네트워크에서만 켜 주세요. 같은 와이파이의 다른 기기가 토큰을 엿볼 수 있어요.")
 STYLE=f"""
 QDialog#settings,QWidget#page{{background:{BG};}}
 QLabel{{color:{TEXT};background:transparent;}}
@@ -157,8 +159,9 @@ class SettingsDialog(QDialog):
     folder_requested=Signal()
     phone_remote_chosen=Signal(bool)
     phone_token_requested=Signal()
-    def __init__(self,parent=None):
+    def __init__(self,parent=None,capture_api=None):
         super().__init__(parent);self.setObjectName('settings');self.setWindowTitle(TITLE);self.setModal(False)
+        self.capture_api=capture_api;self.capture_excluded=False;self.capture_error=''   # capture_api: native.NativeUiApi seam for tests
         self.setStyleSheet(STYLE);self.setFont(font(10));self.resize(640,700);self.setMinimumWidth(560)
         self.choices={};self.help={};self.alias_rows=[];self.storage_key=None
         outer=QVBoxLayout(self);outer.setContentsMargins(0,0,0,0);outer.setSpacing(0)
@@ -170,6 +173,13 @@ class SettingsDialog(QDialog):
         bar=QHBoxLayout(footer);bar.setContentsMargins(32,10,30,12)
         self.saved_note=label('',9,'faint');bar.addWidget(self.saved_note);bar.addStretch()
         close=button('닫기');close.clicked.connect(self.close);bar.addWidget(close);outer.addWidget(footer)
+    def showEvent(self,event):
+        """Keep the window out of screen recordings: it shows the phone pairing QR and token."""
+        super().showEvent(event)
+        if self.capture_api is None and not native_allowed():return   # headless/tests: no native window to protect
+        try:result=exclude_from_capture(int(self.winId()),self.capture_api)
+        except (OSError,RuntimeError) as error:result=ProtectionResult(False,str(error))
+        self.capture_excluded=result.ok;self.capture_error=result.reason
     # ---- layout helpers
     def heading(self,text,caption=''):
         self.body.addSpacing(30);self.body.addWidget(label(text,12,bold=True))

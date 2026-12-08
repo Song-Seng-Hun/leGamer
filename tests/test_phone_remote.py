@@ -114,6 +114,44 @@ def test_toggle_needs_token_and_requested_with_header(server):
     assert len(server.toggles)==1 and server.toggles[0] is not threading.main_thread()
 
 
+def raw(port,head):
+    """Send exact request bytes, read until the server closes; the 5 s client timeout fails a hung server."""
+    with socket.create_connection(('127.0.0.1',port),timeout=5) as s:
+        s.sendall(head);data=b''
+        while chunk:=s.recv(4096):data+=chunk
+    return int(data.split(b' ',2)[1]) if data else None
+
+
+def toggle_head(length,token=TOKEN):
+    auth=f'X-LeGamer-Token: {token}\r\nX-Requested-With: leGamer\r\n' if token else ''
+    return f'POST /api/toggle HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: {length}\r\n\r\n'.encode()
+
+
+def test_stalled_client_is_dropped_after_the_socket_timeout(server,monkeypatch):
+    import time
+    assert phone_remote._Handler.timeout==10
+    monkeypatch.setattr(phone_remote._Handler,'timeout',.5)
+    with socket.create_connection(('127.0.0.1',server.port),timeout=5) as s:
+        s.sendall(b'POST /api/toggle HTTP/1.1\r\nHost: x\r\n');start=time.monotonic()   # headers never finish
+        try:left=s.recv(4096)
+        except ConnectionResetError:left=b''
+        assert left==b'' and time.monotonic()-start<3
+    assert server.toggles==[]
+
+
+def test_bad_content_length_gets_an_answer(server):
+    assert raw(server.port,toggle_head('abc'))==400 and server.toggles==[]
+    assert raw(server.port,toggle_head(-1))==202 and len(server.toggles)==1   # clamped to 0, never read(-1)
+
+
+def test_gate_answers_before_any_body_is_read(server,monkeypatch):
+    # Promised 4096 body bytes never arrive: reading them first would stall past the client's 5 s timeout.
+    assert raw(server.port,toggle_head(4096,token='wrong'))==401
+    assert raw(server.port,toggle_head(4096,token=''))==401
+    monkeypatch.setattr(phone_remote,'client_allowed',lambda address:False)
+    assert raw(server.port,toggle_head(4096))==403 and server.toggles==[]
+
+
 def test_rotation_invalidates_the_old_token(server):
     server.set_token('fresh-token-0123456789abcdefghij')
     assert call(server.port,'GET','/api/status',{'X-LeGamer-Token':TOKEN})[0]==401
