@@ -204,7 +204,8 @@ def tray(app,tmp_path,monkeypatch):
     shell=TrayApp(tmp_path/'out',demo=True);shell.demo_timer.stop();shell.preview_timer.stop()
     shell.prefs=RecordingPrefs(phone_remote_port=free_port());shell.prefs_path=tmp_path/'prefs.json';shell.phone_host='127.0.0.1';shell.action('save')
     yield shell
-    shell.cleanup();QApplication.processEvents()
+    from PySide6.QtCore import QEvent
+    shell.cleanup();QApplication.processEvents();QApplication.sendPostedEvents(None,QEvent.Type.DeferredDelete)   # no exec() loop: deleteLater needs this
 
 
 def test_demo_hud_never_listens(tray):

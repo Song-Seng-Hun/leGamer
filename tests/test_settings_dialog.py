@@ -21,7 +21,8 @@ def shell(app,tmp_path,monkeypatch):
     tray=TrayApp(tmp_path/'out',demo=True);tray.demo_timer.stop();tray.preview_timer.stop()
     tray.prefs=RecordingPrefs();tray.prefs_path=tmp_path/'prefs.json';tray.action('save')
     yield tray
-    tray.cleanup();QApplication.processEvents()
+    from PySide6.QtCore import QEvent
+    tray.cleanup();QApplication.processEvents();QApplication.sendPostedEvents(None,QEvent.Type.DeferredDelete)   # no exec() loop: deleteLater needs this
 
 
 def wait_probe(tray):

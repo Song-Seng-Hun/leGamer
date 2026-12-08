@@ -72,12 +72,14 @@ def test_long_korean_tag_with_loss_fits_the_window(app):
     from PySide6.QtGui import QFontMetricsF
     from legamer.ui.score_hud import PAD
     hud=ScoreOverlay(clock=lambda:0);tag='보스전마지막페이즈클리어보너스획득연속콤보대성공'[:TAG_MAX];assert len(tag)==TAG_MAX
-    metrics=QFontMetricsF(hud.small)
-    assert metrics.horizontalAdvance(tag+'  ·  LOSS')>hud.width()-2*PAD   # unelided it would clip
-    hud.reading=dict(READING,event_tag=tag,outcome='loss');runs=[t for t,_ in hud.detail_runs()]
+    metrics=QFontMetricsF(hud.small);hud.reading=dict(READING,event_tag=tag,outcome='loss')
+    assert sum(metrics.horizontalAdvance(t) for t,_ in hud.detail_runs())<=hud.width()-2*PAD   # the real 440 px window
+    hud.reading=dict(READING,event_tag='coin',outcome='loss',event_count=2);assert [t for t,_ in hud.detail_runs()]==['coin','  ·  ','LOSS']
+    # Glyph widths depend on which fonts Qt resolved, so force the overflow: narrow the window to half the unelided line.
+    hud.setFixedWidth(int(metrics.horizontalAdvance(tag+'  ·  LOSS')/2)+2*PAD)
+    hud.reading=dict(READING,event_tag=tag,outcome='loss',event_count=3);runs=[t for t,_ in hud.detail_runs()]
     assert runs[1:]==['  ·  ','LOSS'] and runs[0].endswith('…') and tag.startswith(runs[0][:-1])
     assert sum(metrics.horizontalAdvance(t) for t in runs)<=hud.width()-2*PAD
-    hud.reading=dict(READING,event_tag='coin',outcome='loss',event_count=2);assert [t for t,_ in hud.detail_runs()]==['coin','  ·  ','LOSS']
 
 def test_untrusted_tag_is_one_short_line(app):
     assert display_tag('boss\x00\x1b[31m\nkill\x7f‮  now\t\t!')=='boss[31m kill now !'

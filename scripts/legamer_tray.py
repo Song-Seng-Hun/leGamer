@@ -14,7 +14,7 @@ def main():
     parser.add_argument('--motion-profile',choices=['UI_PIXEL','GAME_RAW_COUNTS'],default='UI_PIXEL')
     parser.add_argument('--motion-range',type=float,default=8192.,help='explicit physical pixels or raw counts per axis, stored in v2 recipe')
     parser.add_argument('--no-input-capture',action='store_true',help='screen-only recording; disable supervised keyboard/mouse labels')
-    parser.add_argument('--record-audio',action='store_true',help='Opt-in microphone WAV sidecars; no STT/GPU while recording')
+    parser.add_argument('--record-audio',action='store_true',help='Opt-in microphone FLAC sidecars; no STT/GPU while recording')
     parser.add_argument('--good-hotkey',default='Ctrl+Alt+F9',help='quality mark; empty string disables')
     parser.add_argument('--mistake-hotkey',default='Ctrl+Alt+F10',help='quality mark; empty string disables')
     from legamer.runtime.feedback_bridge import ANTI_CHEAT_NOTICE

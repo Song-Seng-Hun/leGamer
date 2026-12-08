@@ -270,7 +270,7 @@ class SettingsDialog(QDialog):
         """Show `prefs` (RecordingPrefs) and `info` (SettingsInfo). Safe to call any time; emits nothing."""
         for field,c in self.choices.items():c.set_value(getattr(prefs,field).value)
         for field in FIELDS:self.help[field].setText(MODES[field][getattr(prefs,field).value][1])
-        if info.cli_record_audio and prefs.mic.value=='off':self.help['mic'].setText('--record-audio로 실행 중이라 이번 실행 동안 마이크 WAV를 저장합니다. 설정값은 끔으로 남습니다.')
+        if info.cli_record_audio and prefs.mic.value=='off':self.help['mic'].setText('--record-audio로 실행 중이라 이번 실행 동안 마이크 녹음(FLAC)을 저장합니다. 설정값은 끔으로 남습니다.')
         self.sound_choice.set_value('on' if prefs.sound_cues else 'off')
         self.help['sound_cues'].setText(SOUND_CUES_NOTE if prefs.sound_cues else '알림음 없이 녹화합니다.')
         self.help['side_button_record'].setText(SIDE_BUTTON_MODES[prefs.side_button_record.value][1])

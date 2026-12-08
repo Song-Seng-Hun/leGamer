@@ -284,7 +284,7 @@ class TrayApp(QObject):
         if state.get('error'):tip+=' · '+state['error']
         if state.get('notice'):tip+=' · '+state['notice']
         if not self.demo:tip+=' · 입력 캡처 켜짐' if state.get('input_recording') else ' · 입력 캡처 꺼짐'
-        if state.get('audio_recording'):tip+=' · 마이크 WAV 녹음 중'
+        if state.get('audio_recording'):tip+=' · 마이크 녹음 중'
         if self.cli_record_audio and self.prefs.mic==MicMode.OFF:tip+=' · --record-audio 우선 적용'
         if state.get('active') and bool(state.get('audio_recording'))!=bool(state.get('record_audio_next')):tip+=' · 마이크 변경은 다음 녹화부터'
         if self.hotkeys and [key for key in self.hotkeys.errors if key!=self.hotkeys.RECORD_ID]:tip+=' · 일부 단축키 등록 실패'
@@ -373,7 +373,7 @@ class TrayApp(QObject):
     def finish_quit(self):self.io_shutdown_complete=True;self.thread.quit();self.application.quit()
     def cleanup(self):
         if self.game_name_dialog is not None:self.game_name_dialog.reject()
-        if self.settings is not None:self.settings.close()
+        if self.settings is not None:self.settings.close();self.settings.deleteLater();self.settings=None   # top-level: close() alone leaves it alive
         if self.phone is not None:self.phone.stop();self.phone=None
         self.preview_timer.stop();self.menu.hide();self.tray.hide()
         if self.feedback_bridge:self.feedback_bridge.close()

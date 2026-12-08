@@ -1,4 +1,4 @@
-"""Qt-free recording preferences. Mic WAV is wired; system audio/webcam remain preferences."""
+"""Qt-free recording preferences. Mic and game audio are wired (saved as FLAC); webcam remains a preference."""
 from dataclasses import dataclass,field
 from enum import Enum
 from pathlib import Path
@@ -27,10 +27,10 @@ SIDE_BUTTON_MODES={'upper':('위','마우스 옆 버튼 중 위쪽(앞으로, X2
 # Single source of the user-facing mode labels: field -> title, field -> value -> (label, what would be saved).
 MODE_TITLES={'system_audio':'시스템 소리','mic':'마이크','webcam':'웹캠'}
 MODES={
-    'system_audio':{'off':('끔','시스템 소리를 기록하지 않습니다.'),'on':('켬','선택한 창의 게임 프로세스 소리를 별도 WAV에 기록합니다. 모니터 대상이나 지원하지 않는 Windows에서는 경고 후 꺼집니다.')},
+    'system_audio':{'off':('끔','시스템 소리를 기록하지 않습니다.'),'on':('켬','선택한 창의 게임 프로세스 소리를 별도 FLAC 파일에 기록합니다. 모니터 대상이나 지원하지 않는 Windows에서는 경고 후 꺼집니다.')},
     'mic':{'off':('끔','마이크를 쓰지 않습니다.'),
-        'text_only':('텍스트용 WAV','현재는 후처리 STT용 마이크 WAV를 저장합니다(다음 녹화부터). 자동 STT·원음 삭제는 아직 연결되지 않았습니다.'),
-        'audio_and_text':('음성+텍스트','마이크 WAV를 저장합니다(다음 녹화부터). STT 텍스트는 후처리 정렬이 필요합니다.')},
+        'text_only':('텍스트용 녹음','현재는 후처리 STT용 마이크 녹음(FLAC)을 저장합니다(다음 녹화부터). 자동 STT·원음 삭제는 아직 연결되지 않았습니다.'),
+        'audio_and_text':('음성+텍스트','마이크 녹음(FLAC)을 저장합니다(다음 녹화부터). STT 텍스트는 후처리 정렬이 필요합니다.')},
     'webcam':{'off':('끔','웹캠을 쓰지 않습니다.'),
         'face_rig_only':('얼굴 리그만','현재는 설정만 저장합니다. 얼굴 리그 추출은 아직 연결되지 않았습니다.'),
         'video_and_face_rig':('영상+리그','현재는 설정만 저장합니다. 웹캠 영상·리그 캡처는 아직 연결되지 않았습니다.')}}

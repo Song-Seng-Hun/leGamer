@@ -24,7 +24,8 @@ def test_tray_menu_items_and_enable_rules(app):
     def visible():return [a.text() for a in menu.actions() if not a.isSeparator() and a.isVisible()]
     try:
         assert visible()==['● 대기','녹화\tPause','대상: 왼쪽 모니터 전체','설정…','출력 폴더 열기','종료']
-        assert [a.isSeparator() for a in menu.actions()].count(True)==2 and not menu.status.isEnabled()
+        assert [a.isSeparator() and a.isVisible() for a in menu.actions()].count(True)==2 and not menu.status.isEnabled()   # the QR's separator hides with the QR
+        assert not menu.qr_separator.isVisible() and not menu.items['qr'].isVisible()
         def enabled():return {n:menu.items[n].isEnabled() for n in ('toggle','pick')}
         assert enabled()==dict(toggle=True,pick=True)
         assert 'cancel' not in menu.items and 'stop' not in menu.items
@@ -127,7 +128,7 @@ def test_settings_mode_choices_exclusive_and_persist_prefs(app,tmp_path,monkeypa
     shell.open_settings();mic=shell.settings.choices['mic'].buttons
     try:
         assert list(shell.settings.choices)==['system_audio','mic','webcam','side_button_record']
-        assert [b.text() for b in mic.values()]==['끔','텍스트용 WAV','음성+텍스트'] and mic['off'].isChecked()
+        assert [b.text() for b in mic.values()]==['끔','텍스트용 녹음','음성+텍스트'] and mic['off'].isChecked()
         mic['audio_and_text'].click()
         assert RecordingPrefs.load(tmp_path/'prefs.json').mic==MicMode.AUDIO_AND_TEXT
         mic['text_only'].click()
