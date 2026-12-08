@@ -110,7 +110,7 @@ class TrayApp(QObject):
             self.prefs.remember_game_name(self.game_name_override);self.save_prefs()
         actions={name:(lambda checked=False,n=name:self.action(n)) for name in ('record','pick','monitor','folder','power')}
         self.menu=TrayMenu({**actions,'toggle':self.toggle_record,'settings':self.open_settings})
-        self.menu.selected.connect(lambda hwnd:self.action('select',hwnd))
+        self.menu.selected.connect(lambda hwnd:self.action('select',hwnd));self.menu.aboutToShow.connect(self.refresh_menu_qr)
         # Left click toggles recording/save; right click opens the native context menu.
         self.tray=QSystemTrayIcon(tray_icon('idle'),self);self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(lambda why:self.toggle_record() if why==QSystemTrayIcon.Trigger else None)
@@ -217,6 +217,9 @@ class TrayApp(QObject):
         try:phone.start()
         except OSError as error:self.phone_error=f'폰 리모컨을 켜지 못했어요 (포트 {self.prefs.phone_remote_port}): {error}';return
         self.phone=phone;self.phone_error='';phone.set_status(self.state)
+    def refresh_menu_qr(self):
+        """The PC may have changed networks since the server started; the menu QR follows, like the settings window."""
+        if self.phone is not None:self.phone.refresh_ip();self.menu.set_phone_url(self.phone.url())
     def set_phone_remote(self,on):
         self.prefs.set_phone_remote(on);self.save_prefs();self.sync_phone_remote();self.apply_state(self.state)
     def rotate_phone_token(self):
@@ -268,6 +271,7 @@ class TrayApp(QObject):
     def apply_state(self,state):
         self.state=dict(state);status=TrayStatus(self.state['status']);self.inputs.status=status
         if status==TrayStatus.ERROR:self.closing=False
+        self.menu.phone_url=self.phone.url() if self.phone is not None else ''
         self.menu.set_state(self.state);self.tray.setIcon(tray_icon(status.value))
         tip=f"{'데모 · 녹화 없음' if self.demo else status.value} · 세그먼트 {state.get('segment_count',0)} · 드롭 {state.get('drop_count',0)}"
         if state.get('error'):tip+=' · '+state['error']

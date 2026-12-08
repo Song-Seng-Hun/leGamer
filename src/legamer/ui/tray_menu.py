@@ -1,8 +1,9 @@
 """Plain, system-styled tray menu: everyday actions only. Configuration lives in the 설정… window (settings_dialog)."""
-from PySide6.QtWidgets import QMenu
-from PySide6.QtGui import QActionGroup
-from PySide6.QtCore import Signal
+from PySide6.QtWidgets import QMenu,QWidget,QWidgetAction,QLabel,QVBoxLayout
+from PySide6.QtGui import QActionGroup,QFont
+from PySide6.QtCore import Qt,Signal
 from .prefs import VK_PAUSE,record_key_name
+from .settings_dialog import QrView
 
 STATUS_TEXT={'idle':'대기','recording':'녹화 중','paused_focus':'일시정지','executing':'실행 중','error':'오류'}
 # One toggle, same rule as app.toggle_record (record key / side button): 녹화 with no session, 정지 (= save) while a session is open,
@@ -14,6 +15,8 @@ COMMANDS={'record':('재개','Ctrl+Shift+F9'),'settings':('설정…',''),'folde
 MONITOR_LABEL='왼쪽 모니터 전체'
 TARGET_TITLE='대상'
 TITLE_LIMIT=60
+QR_SIDE=144                    # whole-pixel modules: 3 px each for the usual LAN pairing URL (v4/v5)
+QR_CAPTION='폰 리모컨'
 
 def short(title):
     title=title or '(제목 없음)'
@@ -31,7 +34,18 @@ class TrayMenu(QMenu):
         self.addSeparator()
         self.windows=self.addMenu(TARGET_TITLE);self.items['pick']=self.windows.menuAction();self.set_windows(None)
         self.add_command('settings');self.add_command('folder');self.addSeparator();self.add_command('power')
+        self.phone_url='';self.add_qr()
         self.set_record_key(VK_PAUSE);self.aboutToShow.connect(self.request_windows);self.set_state(self.state)
+    def add_qr(self):
+        """Pairing QR at the bottom, one right-click away; shown only by set_state's rule."""
+        self.qr_separator=self.addSeparator();box=QWidget();column=QVBoxLayout(box);column.setContentsMargins(12,6,12,8);column.setSpacing(4)
+        self.qr=QrView(QR_SIDE);self.qr_caption=QLabel();self.qr_caption.setEnabled(False)   # disabled text: subtle in light and dark menus
+        caption_font=QFont(self.qr_caption.font());caption_font.setPointSizeF(8.5);self.qr_caption.setFont(caption_font)
+        column.addWidget(self.qr,0,Qt.AlignHCenter);column.addWidget(self.qr_caption,0,Qt.AlignHCenter)
+        self.items['qr']=QWidgetAction(self);self.items['qr'].setDefaultWidget(box);self.addAction(self.items['qr'])
+    def set_phone_url(self,url):
+        """Pairing URL while the phone remote runs, else ''."""
+        self.phone_url=url or '';self.set_state(self.state)
     def add_command(self,name):
         text,keys=COMMANDS[name];action=self.addAction(f'{text}\t{keys}' if keys else text)
         action.triggered.connect(lambda checked=False,n=name:self.actions_by_name[n]());self.items[name]=action
@@ -65,3 +79,7 @@ class TrayMenu(QMenu):
         self.items['pick'].setEnabled(not active);self.windows.setTitle(f'{TARGET_TITLE}: {self.target_label()}')
         detail=f" · 세그먼트 {state.get('segment_count',0)}" if active else ''
         self.status.setText(f"● {STATUS_TEXT.get(status,status)}{detail}")
+        # The menu can land in a whole-monitor capture: the token-bearing QR never shows while recording.
+        show_qr=bool(self.phone_url) and not active
+        if show_qr:self.qr.set_text(self.phone_url);self.qr_caption.setText(f"{QR_CAPTION} · {self.phone_url.split('://',1)[-1].split('/',1)[0]}")
+        self.qr_separator.setVisible(show_qr);self.items['qr'].setVisible(show_qr)

@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 import numpy as np
 
+# The tray runs under pythonw (no console): without this each console ffmpeg call flashes a black window on Windows.
+_NO_WINDOW={'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {}
 
 def ffmpeg_path(path=None):
     """Require default H264 capabilities; explicit selection never falls back.
@@ -39,7 +41,7 @@ def ffmpeg_path(path=None):
             continue
         for option in ('-version','-encoders'):
             try:
-                result=subprocess.run([executable,'-hide_banner','-loglevel','error',option],stdin=subprocess.DEVNULL,capture_output=True,timeout=10)
+                result=subprocess.run([executable,'-hide_banner','-loglevel','error',option],stdin=subprocess.DEVNULL,capture_output=True,timeout=10,**_NO_WINDOW)
             except (OSError,subprocess.TimeoutExpired) as exc:
                 reason=f'{option}: {type(exc).__name__}: {exc}'
                 break
@@ -98,14 +100,14 @@ def encode_video(raw_path,output_path,*,ffmpeg,width=256,height=256,fps=20,
           '-i',str(raw_path),'-an','-c:v',codec,'-pix_fmt',settings['pixel_format'],
           '-preset','fast','-crf',str(settings['crf']),'-g','10','-keyint_min','10',
           '-sc_threshold','0','-bf','0','-threads','1',str(output_path)]
-    result=subprocess.run(args,capture_output=True,timeout=120)
+    result=subprocess.run(args,stdin=subprocess.DEVNULL,capture_output=True,timeout=120,**_NO_WINDOW)
     if result.returncode: raise RuntimeError('H264 encode failed: '+result.stderr.decode('utf-8',errors='replace')[-2000:])
 
 
 def decode_frames(path,*,ffmpeg,width=256,height=256):
     process=subprocess.Popen([ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-threads','1',
                               '-i',str(path),'-f','rawvideo','-pix_fmt','rgb24','-threads','1','pipe:1'],
-                             stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+                             stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,**_NO_WINDOW)
     size=width*height*3
     try:
         while True:
