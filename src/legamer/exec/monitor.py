@@ -3,6 +3,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import os,threading
 from ..core.codec import SCAN_CODES
+from ..core.native_channels import SCANS_V2,SPECIAL_VKS
 from .driver import TAG,U32,UPTR
 
 class KBDLLHOOKSTRUCT(C.Structure):
@@ -15,19 +16,25 @@ class Win32TakeoverMonitor:
         if armed is not True or (controller.driver.kind!='win32' and api is None):raise PermissionError('native takeover monitor requires an explicitly armed native controller')
         self.controller=controller;self.api=api;self.thread=None;self.thread_id=None;self.error=None
         self.ready=threading.Event();self.closing=threading.Event();self.callbacks=[]
-        self.scan_names={scan:name for name,scan in SCAN_CODES.items()}
+        self.scan_names={scan:name for name,scan in (SCANS_V2 if getattr(controller.driver,'action_format','action-v1')=='action-v2' else SCAN_CODES).items()}
     def handle_keyboard(self,message,event):
         if self.controller.stop_event.is_set():return
         if event.dwExtraInfo==TAG and event.flags&0x10:return
         if message in (0x100,0x104):
-            if event.vkCode==0x1b:self.controller.request_stop('stopped');return
+            if event.vkCode in (0x13,0x03) and self.api is not None and hasattr(self.api,'GetAsyncKeyState') and all(self.api.GetAsyncKeyState(vk)&0x8000 for vk in (0x11,0x12)):
+                self.controller.request_stop('stopped');return
             scan=int(event.scanCode)|(0xe000 if event.flags&1 else 0)
-            self.controller.notify_user_input(channel=self.scan_names.get(scan))
+            name=self.scan_names.get(scan)
+            if getattr(self.controller.driver,'action_format','action-v1')=='action-v2':
+                if event.vkCode in (0x13,0x03):name='Pause'
+                elif event.vkCode in (0x15,0x19):name={0x15:'Hangul',0x19:'Hanja'}[event.vkCode]
+            self.controller.notify_user_input(channel=name)
         elif message in (0x101,0x105):self.controller.notify_user_input()
     def handle_mouse(self,message,event):
         if self.controller.stop_event.is_set():return
         if event.dwExtraInfo==TAG and event.flags&1:return
-        down={0x201:'LMB',0x204:'RMB',0x207:'MMB',0x20b:None}
+        xbutton='X1' if (int(event.mouseData)>>16)&0xffff==1 else 'X2'
+        down={0x201:'LMB',0x204:'RMB',0x207:'MMB',0x20b:xbutton if getattr(self.controller.driver,'action_format','action-v1')=='action-v2' else None}
         if message in down:self.controller.notify_user_input(channel=down[message])
         elif message in (0x200,0x202,0x205,0x208,0x20a,0x20e,0x20c):self.controller.notify_user_input()
     def start(self):
@@ -47,9 +54,11 @@ class Win32TakeoverMonitor:
         user.GetMessageW.argtypes=[C.POINTER(W.MSG),W.HWND,W.UINT,W.UINT];user.GetMessageW.restype=C.c_int
         user.PeekMessageW.argtypes=[C.POINTER(W.MSG),W.HWND,W.UINT,W.UINT,W.UINT];user.PeekMessageW.restype=W.BOOL
         user.TranslateMessage.argtypes=[C.POINTER(W.MSG)];user.DispatchMessageW.argtypes=[C.POINTER(W.MSG)];user.DispatchMessageW.restype=result_type
+        user.GetAsyncKeyState.argtypes=[C.c_int];user.GetAsyncKeyState.restype=C.c_int16
         kernel.GetCurrentThreadId.restype=W.DWORD;kernel.GetModuleHandleW.argtypes=[W.LPCWSTR];kernel.GetModuleHandleW.restype=W.HMODULE
         hooks=[]
         try:
+            self.api=user
             self.thread_id=kernel.GetCurrentThreadId();msg=W.MSG();user.PeekMessageW(C.byref(msg),None,0,0,0)
             def key(code,message,pointer):
                 if code>=0:

@@ -78,12 +78,15 @@ class WindowSegment(EpisodeRecorder):
             **state.cursor_metadata())
         if self.owner.input_enabled:
             row['input_observed_until_ns']=self.owner.observer.observed_until_ns
+        if getattr(self.owner.backend,'geometry_metadata',None):row['vision_geometry_json']=json.dumps(self.owner.backend.geometry_metadata)
         self.frames.append(row);self.outcomes.append(dict(frame_id=row['frame_id'],task_done=False,state_json=None))
 
     def _signals(self):
         if self.owner.input_enabled:
-            from ..core.window_labels import compile_window_labels
-            return compile_window_labels(self.raw,self.frames,start_ns=self.meta.start_ns,input_enabled=True,action_format=self.owner.action_format,motion=self.owner.motion)
+            from ..core.window_labels import compile_window_labels,label_coverage
+            rows=compile_window_labels(self.raw,self.frames,start_ns=self.meta.start_ns,input_enabled=True,action_format=self.owner.action_format,motion=self.owner.motion)
+            self.label_coverage=label_coverage(rows)
+            return rows
         # Screen-only or optional raw observations are not executed expert labels.
         # Never silently turn absence/discontinuity into supervised KEEP targets.
         count=(self.frames[-1]['available_ns']-self.meta.start_ns)//50_000_000+1
@@ -107,6 +110,7 @@ class WindowSegment(EpisodeRecorder):
             supervised_input_enabled=self.owner.input_enabled,
             labeler_version=self.owner.info['labeler_version'],compiler_config_id=self.owner.info.get('compiler_config_id'),
             deployment_contract=self.owner.deployment_contract.to_dict() if self.owner.deployment_contract else None,goal_source=self.owner.goal_source,
+            label_coverage=getattr(self,'label_coverage',None),
             tracks={k:'disabled' for k in self.meta.optional_streams})))
 
     def close(self):
@@ -119,7 +123,7 @@ class WindowSegment(EpisodeRecorder):
 class CaptureSession:
     segment_class=WindowSegment   # capture.monitor swaps in MonitorSegment for whole-monitor sessions
     def __init__(self,root,hwnd,*,backend,clock,observer=None,goal_text='',segment_max_frames=120,
-                 segment_max_seconds=10.,video_profile='h264_yuv420p',crf=20,ffmpeg=None,split='train',action_format='action-v1',motion=None,deployment_contract=None,goal_source=None):
+                 segment_max_seconds=10.,video_profile='h264_yuv420p',crf=20,ffmpeg=None,split='train',action_format='action-v1',motion=None,deployment_contract=None,goal_source=None,async_seal=False,max_pending_seals=2):
         if type(hwnd) is not int or hwnd<=0:raise ValueError('explicit positive HWND required')
         if type(segment_max_frames) is not int or segment_max_frames<1 or not math.isfinite(segment_max_seconds) or segment_max_seconds<=0:raise ValueError('invalid segment budget')
         if split not in ('train','eval'):raise ValueError('invalid capture split')
@@ -132,7 +136,7 @@ class CaptureSession:
             goal_text,goal_source=format_goal(goal_text,goal_source)
         self.goal_source=goal_source
         self.action_format=action_format;self.motion=motion or MotionSpec()
-        if action_format=='action-v2' and self.motion.motion_profile!='UI_PIXEL':raise ValueError('native raw-count capture unsupported; cursor differences are UI pixels')
+        if action_format=='action-v2' and self.motion.motion_profile!='UI_PIXEL' and getattr(observer,'motion_source',None)!='raw_input':raise ValueError('raw counts require genuine Raw Input observer')
         self.split=split;self.observer=observer or NoInputObserver();self.input_enabled=getattr(self.observer,'capture_input',False) is True
         if action_format=='action-v2' and (not self.input_enabled or getattr(self.observer,'action_format',None)!='action-v2'):raise ValueError('v2 capture requires explicit v2 input observer')
         state=backend.status(hwnd)
@@ -148,7 +152,8 @@ class CaptureSession:
         if action_format=='action-v2':
             from ..core.window_labels import v2_label_config
             config=v2_label_config(self.motion)
-            self.info.update(schema_version='0.5',action_format='action-v2',labeler_version=config['version'],compiler_config=config,compiler_config_id=hashlib.sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest())
+            self.info.update(schema_version='0.5',profile=self.motion.profile,action_format='action-v2',labeler_version=config['version'],compiler_config=config,compiler_config_id=hashlib.sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest())
+        if getattr(backend,'spatial_recipe',None):self.info.update(spatial_recipe=backend.spatial_recipe,canvas_hw=[448,768])
         if self.deployment_contract is not None:self.info['deployment_contract']=self.deployment_contract.to_dict()
         info=self.root/'meta'/'info.json'
         if info.exists() and json.loads(info.read_text(encoding='utf-8'))!=self.info:raise ValueError('dataset schema/config mismatch')
@@ -161,17 +166,48 @@ class CaptureSession:
         self.journal_path=self.root/'sessions'/f'{self.session_id}.jsonl';self.journal_path.parent.mkdir(parents=True,exist_ok=True)
         self.journal=self.journal_path.open('x',encoding='utf-8',newline='\n')
         self._log('start',clock=clock.metadata(),hwnd=hwnd,pid=self.pid)
+        if type(max_pending_seals) is not int or max_pending_seals<1:raise ValueError('positive seal queue bound required')
+        self.pending_seals=[];self.max_pending_seals=max_pending_seals;self.seal_error=None;self.seal_requested=False;self.writer_error=None
+        self.sealer=None
+        if async_seal:
+            from concurrent.futures import ThreadPoolExecutor
+            self.sealer=ThreadPoolExecutor(max_workers=1,thread_name_prefix='legamer-seal')
 
     def _log(self,kind,**data):
         self.journal.write(json.dumps(dict(kind=kind,session_id=self.session_id,ns=self.clock.now_ns(),**data),allow_nan=False)+'\n')
         self.journal.flush();os.fsync(self.journal.fileno())
 
     def _seal(self):
-        segment=self.segment;self.segment=None
+        self.drain_seals()
+        segment=self.segment
         if segment is None:return
+        if self.sealer is not None and len(self.pending_seals)>=self.max_pending_seals:self.seal_requested=True;return False
+        self.seal_requested=False
+        self.segment=None
         if self.input_enabled:self.observer.reset()
-        eid=segment.finalize();self.previous_segment_id=eid;self.segment_index+=1
-        self._log('segment_committed',episode_id=eid,frame_count=len(segment.frames))
+        # Freeze metadata used by finalize; the next capture spool owns fresh lists/files.
+        segment.owner=SimpleNamespace(**self.__dict__)
+        self.previous_segment_id=segment.episode_id;self.segment_index+=1
+        if self.sealer is None:
+            segment.finalize();self._on_committed(segment)
+        else:self.pending_seals.append((segment,self.sealer.submit(self._finalize_segment,segment)))
+        return True
+
+    def _finalize_segment(self,segment):
+        if self.writer_error is not None:raise RuntimeError('prior segment failed; spool retained') from self.writer_error
+        try:return segment.finalize()
+        except BaseException as error:self.writer_error=error;raise
+
+    def _on_committed(self,segment):
+        self._log('segment_committed',episode_id=segment.episode_id,frame_count=len(segment.frames))
+
+    def drain_seals(self,*,wait=False):
+        if self.seal_error is not None:raise RuntimeError('segment writer failed; pending data retained') from self.seal_error
+        while self.pending_seals and (wait or self.pending_seals[0][1].done()):
+            segment,future=self.pending_seals[0]
+            try:future.result()
+            except BaseException as error:self.seal_error=error;raise
+            self.pending_seals.pop(0);self._on_committed(segment)
 
     def _drop(self,reason,*,count=1):
         if self.input_enabled and self.segment is not None and self.segment.frames:
@@ -191,12 +227,20 @@ class CaptureSession:
 
     def poll(self):
         if self.closed:raise RuntimeError('session closed')
+        self.drain_seals()
+        if self.segment is not None and (self.seal_requested or len(self.segment.frames)>=self.max_frames):
+            if not self._seal():
+                self.drop_count+=1;self.discontinuity='seal_backpressure';self.epoch_ns=None;self.observer.reset()
+                self._log('drop',reason='seal_backpressure',count=1,total=self.drop_count)
+                return False
         before=self.backend.status(self.hwnd);reason=before.rejection(self.pid)
         if reason:return self._drop(reason)
         if self.geometry is not None and before.geometry!=self.geometry:return self._drop('geometry_changed')
         capture_ns=self.clock.now_ns();ns(capture_ns)
         if self.segment is not None and capture_ns-self.segment.meta.start_ns>=self.max_ns:
-            self._seal()
+            if not self._seal():
+                self.drop_count+=1;self.discontinuity='seal_backpressure';self.observer.reset();self.epoch_ns=None
+                self._log('drop',reason='seal_backpressure',count=1,total=self.drop_count);return False
             return self.poll()  # Encoding can take time; re-admit before observing anything new.
         if capture_ns<=self.last_capture_ns:raise ValueError('capture clock must increase')
         if self.epoch_ns is None:self.epoch_ns=capture_ns
@@ -234,11 +278,12 @@ class CaptureSession:
         if self.closed:return
         try:
             if self.input_enabled:self.observer.close()
-            self._seal();self._log('stop',drop_count=self.drop_count)
+            self.drain_seals(wait=True);self._seal();self.drain_seals(wait=True);self._log('stop',drop_count=self.drop_count)
         except BaseException:
             if self.segment is not None:self.segment.close()
             raise
         finally:
+            if self.sealer is not None:self.sealer.shutdown(wait=True)
             self.journal.close();os.close(self.lock_fd)
             if self.lock.read_text()==self.session_id:self.lock.unlink()
             self.closed=True

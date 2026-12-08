@@ -26,7 +26,7 @@ class HoverHold:
 class CaptureBorder(ProtectedOverlay):
     """Frame only, no fill; click-through and excluded from capture like the other overlays."""
     def __init__(self,protection=None):
-        super().__init__(protection);self.timer.stop();self.area=None   # static paint: no animation timer
+        super().__init__(protection);self.timer.stop();self.area=None;self.warning=False   # static paint: no animation timer
     def set_area(self,area):
         self.area=area
         if self.isVisible():self.anchor()
@@ -34,4 +34,4 @@ class CaptureBorder(ProtectedOverlay):
         if self.area:self.setGeometry(QRect(*self.area))
     def paintEvent(self,event):
         p=QPainter(self);half=BORDER_PX/2
-        p.setPen(QPen(QColor(BORDER_COLOR),BORDER_PX));p.setBrush(Qt.NoBrush);p.drawRect(QRectF(half,half,self.width()-BORDER_PX,self.height()-BORDER_PX))
+        p.setPen(QPen(QColor('#ff2525' if self.warning else BORDER_COLOR),BORDER_PX));p.setBrush(Qt.NoBrush);p.drawRect(QRectF(half,half,self.width()-BORDER_PX,self.height()-BORDER_PX))

@@ -25,6 +25,8 @@ def main():
     ap.add_argument('--segment-frames',type=int,default=120);ap.add_argument('--segment-seconds',type=float,default=10.)
     ap.add_argument('--video-profile',choices=['h264_yuv420p','lossless_rgb'],default=None)
     ap.add_argument('--action-format',choices=['action-v1','action-v2'],default='action-v1')
+    ap.add_argument('--motion-profile',choices=['UI_PIXEL','GAME_RAW_COUNTS'],default='UI_PIXEL')
+    ap.add_argument('--motion-range',type=float,default=None)
     ap.add_argument('--goal-source',choices=['user','sys2','self'],default=None,help='v2 source tag (default user); legacy v1 remains untagged')
     ap.add_argument('--capture-input',action='store_true',help='opt in to focused-target physical input observation')
     ap.add_argument('--control-source',choices=['demo','policy','user_takeover'],default='demo')
@@ -34,13 +36,21 @@ def main():
     import math
     if not math.isfinite(args.duration) or args.duration<=0:ap.error('duration must be finite and positive')
     if args.control_source!='demo' and not args.capture_input:ap.error('control-source requires capture-input')
-    contract=None
+    contract=None;motion=None
     if args.action_format=='action-v2':
         from legamer.core.deployment import DeploymentContract
-        if not args.capture_input or args.max_long_side not in (None,0) :ap.error('v2 requires input capture, direct256 spatial recipe')
-        contract=DeploymentContract(recording_encoding=args.video_profile or 'h264_yuv420p',recording_crf=0 if args.video_profile=='lossless_rgb' else 20).to_dict()
-    side=args.max_long_side if args.max_long_side is not None else (0 if contract else 768)
+        if not args.capture_input:ap.error('v2 requires input capture')
+        from legamer.core.action_v2 import MotionSpec
+        limit=args.motion_range or (256. if args.max_long_side==0 else 8192.)
+        motion=MotionSpec(args.motion_profile,'physical_px' if args.motion_profile=='UI_PIXEL' else 'raw_count',(limit,limit),'client-physical:identity-v1' if args.motion_profile=='UI_PIXEL' else 'raw-counts:identity-v1')
+        recipe=dict(frame_size=(448,768),spatial_recipe='aspect-letterbox-448x768-v1') if args.max_long_side in (None,768) else {}
+        contract=DeploymentContract(motion=motion,action_profile=motion.profile,recording_encoding=args.video_profile or 'h264_yuv420p',recording_crf=0 if args.video_profile=='lossless_rgb' else 20,**recipe).to_dict()
+    if args.action_format=='action-v1' and args.motion_profile!='UI_PIXEL':ap.error('raw counts require v2')
+    side=args.max_long_side if args.max_long_side is not None else 768
     backend=Win32Backend(max_long_side=None if side<=0 else side)
+    if side==768:
+        from legamer.capture.modern import ModernCaptureBackend
+        backend=ModernCaptureBackend(Win32Backend(frame_size=(448,768)))
     if args.list_windows:
         print(json.dumps(backend.list_windows(),ensure_ascii=False));return
     if args.output_dir is None or (args.hwnd is None and args.title_contains is None):ap.error('capture requires output-dir and an explicit HWND or unambiguous title')
@@ -55,9 +65,12 @@ def main():
     observer=None
     if args.capture_input:
         from legamer.capture.input_observer import Win32InputObserver
-        observer=Win32InputObserver(hwnd,backend,clock,enabled=True,control_source=args.control_source,action_format=args.action_format)
+        if args.action_format=='action-v2':
+            from legamer.capture.raw_input import RawInputObserver
+            observer=RawInputObserver(hwnd,backend,clock,enabled=True,control_source=args.control_source,action_format='action-v2',motion_profile=args.motion_profile)
+        else:observer=Win32InputObserver(hwnd,backend,clock,enabled=True,control_source=args.control_source,action_format=args.action_format)
     with CaptureSession(output_dir,hwnd,backend=backend,clock=clock,goal_text=args.goal_text,
-        segment_max_frames=args.segment_frames,segment_max_seconds=args.segment_seconds,video_profile=args.video_profile or 'h264_yuv420p',observer=observer,split=args.split,action_format=args.action_format,deployment_contract=contract,goal_source=args.goal_source) as session:
+        segment_max_frames=args.segment_frames,segment_max_seconds=args.segment_seconds,video_profile=args.video_profile or 'h264_yuv420p',observer=observer,split=args.split,action_format=args.action_format,deployment_contract=contract,goal_source=args.goal_source,motion=motion,async_seal=True) as session:
         try:
             if observer:observer.start()
             while clock.now_ns()<deadline:
@@ -68,6 +81,7 @@ def main():
                 session.poll();next_ns+=period
                 if not backend.status(hwnd).valid:break
         except KeyboardInterrupt:pass
+    if hasattr(backend,'close'):backend.close()
     print(json.dumps(dict(session_id=session.session_id,segments=session.segment_index,drops=session.drop_count,
         output_dir=str(output_dir),process_name=process,
         journal=str(session.journal_path),input_capture_enabled=args.capture_input)))

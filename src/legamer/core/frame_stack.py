@@ -11,6 +11,9 @@ def resize_frame(image,frame_size):
     if image.dtype!=np.uint8 or image.ndim!=3 or image.shape[0]!=3:raise ValueError('uint8 CHW RGB frame required')
     if frame_size is None or tuple(image.shape[1:])==tuple(frame_size):return image
     from PIL import Image
+    if tuple(frame_size)==(448,768):
+        from .vision_geometry import LetterboxTransform
+        return LetterboxTransform.from_source(tuple(image.shape[1:])).apply(image)
     height,width=frame_size
     if any(type(x) is not int or x<1 for x in (height,width)):raise ValueError('positive frame dimensions required')
     return np.asarray(Image.fromarray(image.transpose(1,2,0)).resize((width,height),Image.Resampling.BILINEAR),dtype=np.uint8).transpose(2,0,1).copy()

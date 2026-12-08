@@ -346,6 +346,9 @@ class AsyncPipeline:
             if any(p.exitcode is not None for p in self.processes.values()):self.stop_event.set();break
             self.stop_event.wait(.01)
         return self.stop()
+    def request_stop(self,reason='stopped'):
+        """Nonblocking host/tray handoff to the existing actuator stop signal."""
+        self.stop_event.set()
     def stop(self):
         if self.closed:return self.result
         self.stop_event.set();deadline=time.monotonic()+self.config.join_timeout_s;terminated=[]

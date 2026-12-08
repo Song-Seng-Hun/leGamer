@@ -40,6 +40,7 @@ def test_cancel_preserves_committed_and_focus_pending(tmp_path):
     s=UiCaptureSession(tmp_path,123,backend=b,clock=c,segment_max_frames=2)
     try:
         assert s.poll();c.t+=50_000_000;assert s.poll();c.t+=50_000_000;assert s.poll()
+        s.drain_seals(wait=True)  # explicit completion barrier; capture no longer seals synchronously
         committed=list_episodes(tmp_path);assert len(committed)==1
         pending=s.segment.stage;b.state=replace(b.state,foreground=False)
         assert not s.poll() and pending.exists() and len(list_episodes(tmp_path))==1
@@ -76,6 +77,9 @@ class NativeStub:
     def GetWindowThreadProcessId(self,hwnd,out):C.cast(out,C.POINTER(W.DWORD))[0]=os.getpid();return 1
     def get_style(self,*args):return self.style
     def set_style(self,hwnd,index,value):self.style=value;return 1
+    def SetWindowPos(self,hwnd,after,x,y,width,height,flags):
+        assert after==-1 and flags==0x13
+        self.style|=8;return True
     def SetWindowDisplayAffinity(self,hwnd,value):assert value==0x11;return self.affinity_ok
     def GetWindowDisplayAffinity(self,hwnd,out):C.cast(out,C.POINTER(W.DWORD))[0]=self.readback;return True
     def RegisterHotKey(self,hwnd,key,mods,vk):return key!=2

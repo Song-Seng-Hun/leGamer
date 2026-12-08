@@ -78,7 +78,7 @@ def test_native_prearm_refusals_and_observed_cursor_seed(monkeypatch,tmp_path):
     finally:backend.close()
     c,cap,model,act=specs(tmp_path,armed=True);Path(model.kwargs['policy_checkpoint']).unlink()
     with pytest.raises(ValueError,match='policy_checkpoint'):AsyncPipeline(cap,model,act,config=AsyncConfig(deployment_contract=c.to_dict()))
-    for bad in (replace(c,capture_target='monitor',view_transform='monitor-full-v1'),replace(c,frame_size=(128,128)),replace(c,capability_limits=(True,)*112),replace(c,action_profile='game_raw_counts',motion=MotionSpec('GAME_RAW_COUNTS','raw_count',coordinate_transform_id='raw-counts:fake'))):
+    for bad in (replace(c,capture_target='monitor',view_transform='monitor-full-v1'),replace(c,frame_size=(128,128)),replace(c,action_profile='game_raw_counts',motion=MotionSpec('GAME_RAW_COUNTS','raw_count',coordinate_transform_id='raw-counts:fake'))):
         with pytest.raises(ValueError):bad.require_native()
     for key,value in (('action_format','action-v1'),('action_profile','game_raw_counts'),('motion',dict(motion_profile='UI_PIXEL',motion_unit='physical_px',axis_range=[128.,256.],coordinate_transform_id='client-physical:identity-v1'))):
         kw=dict(model.kwargs);kw[key]=value
@@ -117,11 +117,11 @@ def test_recorded_v2_h264_recipe_to_policy_codec_and_fake_actuator(tmp_path):
     finally:controller.close()
     p.training_capabilities=c.capability_limits;p.successful_updates=1;payload=p.checkpoint_payload()
     restored=make_policy();restored.bind_deployment_contract(c);restored.load_policy_checkpoint(payload);assert restored.artifact_verified
-    p.training_capabilities=(True,)*112
+    p.training_capabilities=(False,)+(True,)*111
     with pytest.raises(ValueError,match='equal deployment'):p.checkpoint_payload()
     p.training_capabilities=(False,)*112
     with pytest.raises(ValueError,match='equal deployment'):p.checkpoint_payload()
-    forged=dict(payload,metadata=dict(payload['metadata'],training_capabilities=[True]*112))
+    forged=dict(payload,metadata=dict(payload['metadata'],training_capabilities=[False]+[True]*111))
     with pytest.raises(ValueError,match='equal deployment'):restored.load_policy_checkpoint(forged)
     wrong=replace(c,capture_target='monitor',view_transform='monitor-full-v1');restored.bind_deployment_contract(wrong);assert not restored.artifact_verified
     with pytest.raises(ValueError):restored.load_policy_checkpoint(payload)

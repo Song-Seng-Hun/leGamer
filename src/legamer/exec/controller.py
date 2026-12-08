@@ -35,7 +35,8 @@ class SafeExecutionController:
             game=binding.profile=='game_raw_counts'
             self.motion=MotionSpec('GAME_RAW_COUNTS' if game else 'UI_PIXEL','raw_count' if game else 'physical_px',tuple(binding.axis_range),binding.coordinate_transform_id)
             if self.motion.profile!=binding.profile:raise ValueError('binding motion profile mismatch')
-            if game and (driver.kind=='win32' or not callable(getattr(driver,'move_relative',None))):raise ValueError('native GAME_RAW_COUNTS execution unsupported; explicit relative backend required')
+            if game and (not callable(getattr(driver,'move_relative',None)) or (driver.kind=='win32' and 'GAME_RAW_COUNTS' not in getattr(driver,'motion_profiles',()))):raise ValueError('native GAME_RAW_COUNTS execution unsupported; explicit relative backend required')
+            if driver.kind=='win32' and getattr(driver,'motion_profile',None)!=self.motion.motion_profile:raise ValueError('native driver/binding motion profile mismatch')
         elif binding.profile!=PROFILE:raise ValueError('only ui_client_px is supported')
         if getattr(driver,'action_format','action-v1')!=binding.action_format:raise ValueError('driver/controller action format mismatch')
         if binding.hwnd<=0 or binding.pid<=0 or not binding.obs_id or type(binding.lease_until_ms) is not int:raise ValueError('invalid host binding')
@@ -49,7 +50,7 @@ class SafeExecutionController:
         if state.profile!=binding.profile:raise ValueError('controller/state profile mismatch')
         host_allowed=tuple(allowed if allowed is not None else [True]*len(self.channels))
         if len(host_allowed)!=len(self.channels) or any(type(x) is not bool for x in host_allowed) or len(driver.supported)!=len(self.channels):raise ValueError(f'{len(self.channels)}-channel allowed mask required')
-        mask=tuple(a and b and (not self.is_v2 or name!='Esc') for name,a,b in zip(self.channels,host_allowed,driver.supported))
+        mask=tuple(a and b for name,a,b in zip(self.channels,host_allowed,driver.supported))
         if any(state.owned):raise ValueError('cannot restore OS-owned holds without a live driver ledger')
         self.foreign={self.channels[i] for i,h in enumerate(state.held) if h};driver.foreign.update(self.foreign)
         if len(state.held)!=len(self.channels):raise ValueError('controller/state action format mismatch')

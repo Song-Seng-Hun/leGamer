@@ -37,11 +37,12 @@ def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='act
     if action_format not in ('action-v1','action-v2'):raise ValueError('unknown label action format')
     v2=action_format=='action-v2';channels=CHANNELS_V2 if v2 else CHANNELS;n=len(channels)
     motion=motion or MotionSpec()
-    if v2 and motion.motion_profile!='UI_PIXEL':raise ValueError('window cursor differences are not raw-count capture')
     step_type=ActionStepV2 if v2 else ActionStep
     config=v2_label_config(motion) if v2 else CONFIG
     config_id=hashlib.sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     ns(start_ns);raw=tuple(raw);frames=tuple(frames)
+    if v2 and motion.motion_profile=='GAME_RAW_COUNTS' and (not any(r.kind=='input_state' for r in raw) or not all(r.value.get('motion_source')=='raw_input' for r in raw if r.kind=='input_state')):
+        raise ValueError('raw-count labels require genuine Raw Input snapshots')
     if not frames:return []
     eid=frames[0]['episode_id']
     if any(f['episode_id']!=eid for f in frames) or any(r.episode_id!=eid or r.sequence!=i for i,r in enumerate(raw)):
@@ -93,7 +94,14 @@ def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='act
         elif any(r.available_ns>hi for r in group):reason='late_input'
         elif any(r.kind=='input_state' and r.occurred_ns>lo for r in group):reason='state_reinitialized_mid_tick'
         if input_enabled and reason is None:
-            actions=[r for r in group if r.kind not in ('input_state','boundary')]
+            actions=[];physical=list(before);repeat_count=0
+            for r in group:
+                if r.kind in ('input_state','boundary'):continue
+                if r.kind in ('down','up') and r.channel in channels:
+                    j=channels.index(r.channel)
+                    if r.kind=='down' and physical[j]:repeat_count+=1;continue
+                    physical[j]=r.kind=='down'
+                actions.append(r)
             if any(r.kind=='text' or (r.kind in ('up','down') and (r.channel not in channels or not supported[channels.index(r.channel)])) for r in actions):
                 reason='unsupported_channel_or_text'
             else:
@@ -127,9 +135,19 @@ def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='act
             raw_begin=begin,raw_stop=offset,held_before=before,input_state_known=state_known,
             supported=list(supported) if state_known and input_enabled else [False]*n,control_source=source,input_epoch=epoch,
             loss_mask=reason is None,unsupported_reason=reason,action_json=(encode_label(step,motion=motion,observed_label_mask=tuple(supported)) if v2 else json.dumps(asdict(step))) if reason is None else None))
+        rows[-1].update(ordered_subtick_version='physical-events-ns-v1',ordered_subtick_json=json.dumps([
+            dict(offset_ns=r.occurred_ns-lo,available_offset_ns=r.available_ns-lo,kind=r.kind,channel=r.channel,value=r.value)
+            for r in group if r.kind not in ('input_state','boundary')],separators=(',',':')))
         if v2:rows[-1].update(action_format='action-v2',channel_table_hash=CHANNEL_TABLE_HASH,motion_json=json.dumps(asdict(motion)))
     return rows
 
 
 def v2_label_config(motion):
     return dict(version='window-labeled-v2',record_format='action-label-v2',tick_ns=50_000_000,action_format='action-v2',channel_table_hash=CHANNEL_TABLE_HASH,motion=asdict(motion),source='demo|user_takeover',text=False)
+
+
+def label_coverage(rows):
+    from collections import Counter
+    reasons=Counter(row['unsupported_reason'] for row in rows if not row['loss_mask'])
+    retained=sum(bool(row['loss_mask']) for row in rows)
+    return dict(total=len(rows),retained=retained,retained_fraction=retained/len(rows) if rows else 0.,drop_reasons=dict(reasons))

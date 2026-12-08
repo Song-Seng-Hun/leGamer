@@ -90,7 +90,8 @@ def test_recording_marks_bridge_segment_commit_and_cancel(tmp_path):
         ctrl.select_target(123);ctrl.start();ctrl.poll();eid=ctrl.session.segment.episode_id
         assert ctrl.mark_feedback(1.,event_tag='good_play')
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sender:sender.sendto(json.dumps(dict(episode_id=eid,reward=2.,window_ms=4000)).encode(),('127.0.0.1',bridge.port))
-        c.t+=50_000_000;ctrl.poll() # seals first segment and flushes both sources
+        c.t+=50_000_000;ctrl.poll() # queues the first segment
+        ctrl.session.drain_seals(wait=True) # feedback attaches only after atomic commit
         assert {e['source'] for e in read_episode_feedback(tmp_path,eid)}=={'hotkey','mod_bridge'}
         c.t+=50_000_000;ctrl.poll();pending=ctrl.session.segment.episode_id
         assert ctrl.mark_feedback(-1.,event_tag='mistake') # window also applies to preceding segment

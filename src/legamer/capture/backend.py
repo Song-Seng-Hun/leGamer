@@ -99,11 +99,11 @@ def is_ignored_shell_process(name):
 
 class Win32Backend:
     """PrintWindow to private DIB. A failed render is a drop, never a screen fallback."""
-    def __init__(self,*,max_long_side=None):
+    def __init__(self,*,max_long_side=None,frame_size=None):
         if os.name!='nt':raise OSError('Win32 capture requires Windows')
         if max_long_side is not None and (type(max_long_side) is not int or max_long_side<16):
             raise ValueError('max_long_side must be None or an integer >= 16')
-        self.max_long_side=max_long_side
+        self.max_long_side=max_long_side;self.frame_size=frame_size
         self.u=C.WinDLL('user32',use_last_error=True);self.g=C.WinDLL('gdi32',use_last_error=True)
         self.k=C.WinDLL('kernel32',use_last_error=True)
         self.k.OpenProcess.argtypes=[W.DWORD,W.BOOL,W.DWORD];self.k.OpenProcess.restype=W.HANDLE
@@ -239,6 +239,9 @@ class Win32Backend:
                 if not self.u.PrintWindow(state.hwnd,memory,3):raise OSError('PrintWindow client render failed')
                 raw=C.string_at(bits,state.width*state.height*4)
                 rgb=np.frombuffer(raw,np.uint8).reshape(state.height,state.width,4)[:,:,:3][:,:,::-1]
+                if self.frame_size==(448,768):
+                    from ..core.vision_geometry import LetterboxTransform
+                    return LetterboxTransform.from_source((state.height,state.width)).apply(rgb.transpose(2,0,1))
                 target_size=(256,256) if self.max_long_side is None else aspect_fit_even(state.width,state.height,self.max_long_side)
                 resized=Image.fromarray(rgb).resize(target_size,Image.Resampling.BILINEAR)
                 return np.asarray(resized,dtype=np.uint8).transpose(2,0,1).copy()

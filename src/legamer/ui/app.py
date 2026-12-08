@@ -25,7 +25,12 @@ class IoWorker(QObject):
         try:
             from ..capture.monitor import MonitorBackend
             self.controller.set_game_name(self.initial_game_name);self.controller.set_exe_aliases(self.initial_exe_aliases)
-            self.controller.backend=Win32Backend(max_long_side=self.max_long_side);self.controller.monitor_backend=MonitorBackend(max_long_side=self.max_long_side);self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(50)
+            self.controller.backend=Win32Backend(max_long_side=self.max_long_side);self.controller.monitor_backend=MonitorBackend(max_long_side=self.max_long_side)
+            if self.max_long_side==768:
+                from ..capture.modern import ModernCaptureBackend
+                self.controller.backend=ModernCaptureBackend(Win32Backend(frame_size=(448,768)))
+                self.controller.monitor_backend=ModernCaptureBackend(MonitorBackend(frame_size=(448,768)),target_kind='monitor')
+            self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(50)
         except Exception as e:self.controller.status=TrayStatus.ERROR;self.controller.error=str(e)
         self.changed.emit(self.controller.snapshot())
     @Slot()
@@ -37,6 +42,7 @@ class IoWorker(QObject):
             elif name=='select':self.controller.select_target(int(value))
             elif name=='monitor':self.controller.select_monitor()
             elif name=='record_audio':self.controller.set_record_audio(value)
+            elif name=='record_game_audio':self.controller.set_record_game_audio(value)
             elif name=='set_game_name':self.controller.set_game_name(value)
             elif name=='set_exe_aliases':self.controller.set_exe_aliases(value)
             elif name=='record':self.controller.start()
@@ -67,7 +73,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
 
 class TrayApp(QObject):
     command=Signal(str,object)
-    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=True,observer_factory=None,game_name=None,action_format='action-v1'):
+    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=True,observer_factory=None,game_name=None,action_format='action-v1',motion=None):
         super().__init__();self.application=QApplication.instance();self.application.setQuitOnLastWindowClosed(False)
         # The Windows offscreen plugin has no system font database. Register
         # installed fonts so exported verification images include real text.
@@ -78,13 +84,15 @@ class TrayApp(QObject):
                 if font.is_file():QFontDatabase.addApplicationFont(str(font))
         self.application.setWindowIcon(app_icon())
         self.output_dir=output_dir;self.demo=demo;self.controller=None;self.thread=None;self.hotkeys=None;self.preview=None;self.side_button=None;self.capture=None;self.closing=False;self.hud_failed=False;self.io_shutdown_complete=False
-        self.feedback_bridge=feedback_bridge;self.cli_record_audio=bool(record_audio);self.game_name_dialog=None
+        self.feedback_bridge=feedback_bridge;self.cli_record_audio=bool(record_audio);self.game_name_dialog=None;self.capture_input=bool(capture_input)
         from ..dataset.mixed import sanitize_game_name
         self.game_name_override=sanitize_game_name(game_name) if game_name and game_name.strip() else None
         from .native import parse_feedback_hotkey
         parse_feedback_hotkey(good_hotkey);parse_feedback_hotkey(mistake_hotkey)
         self.inputs=InputHudState();self.subtitle=SubtitleState()
         self.subtitle_hud=SubtitleOverlay(self.subtitle);self.input_hud=InputOverlay(self.inputs);self.overlays=(self.subtitle_hud,self.input_hud)
+        from .mic_hud import MicOverlay
+        self.mic_hud=MicOverlay();self.overlays=(*self.overlays,self.mic_hud)
         for overlay in self.overlays:overlay.protection_failed.connect(self.protection_error)
         self.border=CaptureBorder();self.border.protection_failed.connect(self.border_protection_error);self.border_error='';self.hover=HoverHold()
         self.state=dict(status='idle',target=None,target_pid=None,target_kind='monitor',capture=None,active=False,error='',drop_count=0,segment_count=0)
@@ -114,7 +122,7 @@ class TrayApp(QObject):
             from ..capture.monitor import MonitorBackend
             self.preview=ReadOnlyInputPreview(Win32Backend());self.side_button=SideButtonToggle(self.preview.api)
             self.monitor_preview=ReadOnlyInputPreview(MonitorBackend(),self.preview.api)
-            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge,record_audio=self.cli_record_audio or self.prefs.mic!=MicMode.OFF,audio_source_factory=audio_source_factory,capture_input=capture_input,observer_factory=observer_factory,action_format=action_format);self.worker=IoWorker(self.controller,max_long_side=max_long_side,game_name=self.game_name_override,exe_aliases=self.prefs.exe_aliases);self.thread=QThread(self)
+            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge,record_audio=self.cli_record_audio or self.prefs.mic!=MicMode.OFF,audio_source_factory=audio_source_factory,capture_input=capture_input,observer_factory=observer_factory,action_format=action_format,record_game_audio=self.prefs.system_audio==SystemAudioMode.ON,motion=motion);self.worker=IoWorker(self.controller,max_long_side=max_long_side,game_name=self.game_name_override,exe_aliases=self.prefs.exe_aliases);self.thread=QThread(self)
             self.worker.moveToThread(self.thread);self.thread.started.connect(self.worker.initialize)
             self.command.connect(self.worker.command,Qt.QueuedConnection);self.worker.changed.connect(self.apply_state);self.worker.windows.connect(lambda rows:self.menu.set_windows(rows,self.state.get('target')))
             self.worker.closed.connect(self.finish_quit);self.thread.start()
@@ -153,6 +161,7 @@ class TrayApp(QObject):
         """Mic applies on the next recording start through the owning I/O worker."""
         self.prefs.choose(name,value);self.save_prefs()
         if name=='mic' and self.controller is not None:self.command.emit('record_audio',self.cli_record_audio or self.prefs.mic!=MicMode.OFF)
+        if name=='system_audio' and self.controller is not None:self.command.emit('record_game_audio',self.prefs.system_audio==SystemAudioMode.ON)
         self.menu.set_prefs(self.prefs);self.apply_state(self.state)
     def save_prefs(self):
         """A failed save keeps the in-memory choice and shows in the tooltip; the next good save clears it."""
@@ -221,10 +230,18 @@ class TrayApp(QObject):
             if state.get('active') and folder and folder!=next_name:tip+=f' · 다음: {next_name} · 폴더 변경은 다음 녹화부터'
         if self.prefs_error:tip+=' · '+self.prefs_error
         if self.border_error:tip+=' · 캡처 영역 테두리 숨김 · 캡처 제외 미확인: '+self.border_error
+        if state.get('capture_fallback'):tip+=' · GDI 대체: '+state['capture_fallback']
+        if state.get('black_frame_active'):
+            tip+=' · 검은 화면 감지: 캡처 경로를 확인하세요'
+            if not getattr(self,'black_warned',False):self.tray.showMessage('leGamer','검은 화면이 계속됩니다. 전체 화면에서는 테두리가 안 보일 수 있어요.',QSystemTrayIcon.Warning,5000);QApplication.beep()
+        self.black_warned=bool(state.get('black_frame_active'))
         self.tray.setToolTip(tip)
         if overlays_wanted(self.state):
             for overlay in self.overlays:
-                if not overlay.isVisible() and not self.hud_failed:overlay.show_protected()
+                wanted=(overlay is not self.input_hud or state.get('input_recording',self.demo and self.capture_input)) and (overlay is not self.mic_hud or state.get('audio_recording',False) or bool(state.get('mic_error')))
+                if overlay is self.mic_hud:self.mic_hud.reading=state.get('mic_meter') or {};self.mic_hud.update()
+                if not wanted:overlay.hide()
+                elif not overlay.isVisible() and not self.hud_failed:overlay.show_protected()
         else:
             self.inputs.clear();self.subtitle.clear()
             for overlay in self.overlays:overlay.hide()
@@ -243,7 +260,8 @@ class TrayApp(QObject):
         return capture_area(self.state,self.preview.backend,self.monitor_preview.backend)
     def border_tick(self):
         """Blue frame around the capture area while the icon is hovered or the menu is open, held 0.5 s after."""
-        if not self.hover.wanted(time.monotonic_ns(),self.icon_rect(),self.cursor_pos(),self.menu.isVisible()) or self.border_error:
+        warning=bool(self.state.get('black_frame_active'));self.border.warning=warning;self.border.update()
+        if (not warning and not self.hover.wanted(time.monotonic_ns(),self.icon_rect(),self.cursor_pos(),self.menu.isVisible())) or self.border_error:
             if self.border.isVisible():self.border.hide()
             return
         try:area=self.current_area()
@@ -257,7 +275,7 @@ class TrayApp(QObject):
     def preview_tick(self):
         self.side_button_tick();self.border_tick()
         if self.demo or self.preview is None:return
-        if not self.state.get('active') or self.state.get('status')!='recording' or not self.state.get('capture'):self.inputs.clear();return
+        if not self.capture_input or not self.state.get('active') or self.state.get('status')!='recording' or not self.state.get('capture'):self.inputs.clear();return
         try:
             preview=self.monitor_preview if self.state.get('target_kind')=='monitor' else self.preview
             packet=preview.poll(*self.state['capture']);self.inputs.set_pressed(packet['pressed'],time.monotonic_ns());self.inputs.focused=packet['focused']

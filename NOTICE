@@ -11,3 +11,5 @@ Qt: https://code.qt.io/qt/
 
 H-nets adapters load the separately installed H-nets project. External FFmpeg,
 model weights and datasets retain their own licenses; they are not bundled here.
+
+Optional native-capture extra: windows-capture2.0.1 (NiiightmareXD, MIT) provides WGC/DXGI; process-audio-capture1.0.0 (tsubome, MIT) provides process-only WASAPI. Their notices are preserved in LICENSES/windows-capture-MIT.txt and LICENSES/process-audio-capture-MIT.txt. These dependencies retain their original licenses.

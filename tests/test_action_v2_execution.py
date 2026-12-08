@@ -48,7 +48,8 @@ def test_actual_carry_replacement_and_edge_rounding():
 
 @pytest.mark.parametrize('reason',['stop','takeover','focus','lease','profile','reject'])
 def test_carry_resets_on_safety_boundaries(reason):
-    c,b,t,d,m=setup()
+    driver=RecordingFakeDriver(action_format='action-v2',supported=tuple(name!='F5' for name in CHANNELS_V2)) if reason=='reject' else None
+    c,b,t,d,m=setup(driver=driver)
     try:
         assert c.submit(chunk(m,ActionStepV2('0',0,.3))) and c.tick() and c.carry[0]==.3
         if reason=='stop':c.stop()
@@ -57,7 +58,7 @@ def test_carry_resets_on_safety_boundaries(reason):
         elif reason=='lease':t.ms=1000;assert not c.tick()
         elif reason=='profile':
             other=MotionSpec('GAME_RAW_COUNTS','raw_count',coordinate_transform_id='raw-counts:test-source');assert not c.submit(chunk(other,ActionStepV2('1',0),name='wrong'))
-        else:assert not c.submit(chunk(m,ActionStepV2('blocked',0,commands=cmds('Esc',1)),name='blocked'))
+        else:assert not c.submit(chunk(m,ActionStepV2('blocked',0,commands=cmds('F5',1)),name='blocked'))
         assert c.carry==(0.,0.) and not d.owned
     finally:c.close()
 
@@ -100,7 +101,7 @@ def test_fake_fps_signed_counts_and_native_support_guard():
     fake_native=RecordingFakeDriver(action_format='action-v2');fake_native.kind='win32'
     with pytest.raises(ValueError,match='native GAME_RAW_COUNTS'):setup(game=True,driver=fake_native)
     b=Backend();api=StubAPI();native=Win32SendInputDriver(hwnd=123,pid=42,geometry=b.state.geometry,backend=b,armed=True,api=api,action_format='action-v2')
-    assert sum(native.supported)==62 and not any(native.supported[63:]) and not native.supported[CHANNELS_V2.index('Esc')]
+    assert sum(native.supported)==112 and all(native.supported[63:]) and native.supported[CHANNELS_V2.index('Esc')]
     binding=IntentBinding(123,42,b.state.geometry,'f0',1000,action_format='action-v2')
     with pytest.raises(ValueError,match='observed cursor'):
         SafeExecutionController(binding,backend=b,clock=Clock(),driver=RecordingFakeDriver(action_format='action-v2'),state=ActionStateV2(cursor_position_valid=False))

@@ -8,6 +8,8 @@ from ..core.codec import CHANNELS,SCAN_CODES
 WDA_EXCLUDEFROMCAPTURE=0x11
 WS_EX_NOACTIVATE=0x08000000
 WS_EX_TRANSPARENT=0x20
+WS_EX_LAYERED=0x80000
+WS_EX_TOPMOST=0x8
 # HUD-only keys outside the action codec's CHANNELS, polled by virtual-key code. Display only, never recorded.
 # Wheel notches are not pollable (they would need a hook), so the HUD wheel flash has no live source yet.
 PREVIEW_VKS={'X1':0x05,'X2':0x06,'CapsLock':0x14,**{f'F{n}':0x6f+n for n in range(5,13)}}
@@ -37,6 +39,7 @@ class NativeUiApi:
         self.u=C.WinDLL('user32',use_last_error=True)
         for name,args,result in (
             ('SetWindowDisplayAffinity',[W.HWND,W.DWORD],W.BOOL),('GetWindowDisplayAffinity',[W.HWND,C.POINTER(W.DWORD)],W.BOOL),
+            ('SetWindowPos',[W.HWND,W.HWND,C.c_int,C.c_int,C.c_int,C.c_int,W.UINT],W.BOOL),
             ('GetWindowThreadProcessId',[W.HWND,C.POINTER(W.DWORD)],W.DWORD),
             ('RegisterHotKey',[W.HWND,C.c_int,W.UINT,W.UINT],W.BOOL),('UnregisterHotKey',[W.HWND,C.c_int],W.BOOL),
             ('GetAsyncKeyState',[C.c_int],C.c_int16),('MapVirtualKeyW',[W.UINT,W.UINT],W.UINT)):
@@ -57,10 +60,12 @@ class OverlayProtection:
     def apply(self,hwnd):
         api=self.api;pid=W.DWORD();api.GetWindowThreadProcessId(hwnd,C.byref(pid))
         if pid.value!=os.getpid():return ProtectionResult(False,'HUD HWND is not owned by this process')
-        style=api.get_style(hwnd,-20);desired=style|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT
+        style=api.get_style(hwnd,-20);desired=style|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_LAYERED|WS_EX_TOPMOST
         C.set_last_error(0);old=api.set_style(hwnd,-20,desired)
         if old==0 and C.get_last_error():return ProtectionResult(False,'click-through style failed')
-        if api.get_style(hwnd,-20)&(WS_EX_NOACTIVATE|WS_EX_TRANSPARENT)!=(WS_EX_NOACTIVATE|WS_EX_TRANSPARENT):
+        if not api.SetWindowPos(hwnd,-1,0,0,0,0,0x13):return ProtectionResult(False,'non-activating topmost placement failed')
+        required=WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_LAYERED|WS_EX_TOPMOST
+        if api.get_style(hwnd,-20)&required!=required:
             return ProtectionResult(False,'click-through style readback failed')
         if not api.SetWindowDisplayAffinity(hwnd,WDA_EXCLUDEFROMCAPTURE):return ProtectionResult(False,'capture exclusion failed')
         value=W.DWORD()

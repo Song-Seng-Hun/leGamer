@@ -4,9 +4,10 @@ import json
 from .action_v2 import MotionSpec,state_from_dict
 from .action_registry import CHANNELS_V2,CHANNEL_TABLE_ID,CHANNEL_TABLE_HASH
 from .codec import SCAN_CODES
+from .native_channels import CAPABILITIES_V2
 from .schema import ns
 
-NATIVE_UI_CAPABILITIES=tuple(c!='Esc' and (c in ('LMB','RMB','MMB') or c in SCAN_CODES) for c in CHANNELS_V2)
+NATIVE_UI_CAPABILITIES=CAPABILITIES_V2
 
 @dataclass(frozen=True)
 class DeploymentContract:
@@ -32,7 +33,7 @@ class DeploymentContract:
         views={'window_client':'window-client-full-v1','monitor':'monitor-full-v1'}
         if self.capture_target not in views or self.view_transform!=views[self.capture_target]:raise ValueError('capture target/view transform mismatch')
         if not isinstance(self.frame_size,tuple) or len(self.frame_size)!=2 or any(type(x) is not int or not 16<=x<=4096 for x in self.frame_size):raise ValueError('invalid deployment frame size')
-        if self.spatial_recipe!='full-target-bilinear-square-v1' or self.recording_encoding not in ('h264_yuv420p','lossless_rgb') or type(self.recording_crf) is not int or not 0<=self.recording_crf<=51 or self.live_encoding!='rgb_uint8' or self.goal_recipe!='source-tags-v1':raise ValueError('unsupported deployment preprocessing/conditioning recipe')
+        if self.spatial_recipe not in ('full-target-bilinear-square-v1','aspect-letterbox-448x768-v1') or self.recording_encoding not in ('h264_yuv420p','lossless_rgb') or type(self.recording_crf) is not int or not 0<=self.recording_crf<=51 or self.live_encoding!='rgb_uint8' or self.goal_recipe!='source-tags-v1':raise ValueError('unsupported deployment preprocessing/conditioning recipe')
     @classmethod
     def for_capture(cls,target='window_client',**kwargs):return cls(capture_target=target,view_transform={'window_client':'window-client-full-v1','monitor':'monitor-full-v1'}[target],**kwargs)
     def to_dict(self):return json.loads(json.dumps(asdict(self)))
@@ -42,7 +43,9 @@ class DeploymentContract:
         d=dict(value);m=dict(d['motion']);m['axis_range']=tuple(m['axis_range']);d['motion']=MotionSpec(**m)
         d['capability_limits']=tuple(d['capability_limits']);d['frame_size']=tuple(d['frame_size']);return cls(**d)
     def require_native(self):
-        if self.capture_target!='window_client' or self.action_profile!='ui_client_px' or self.motion!=MotionSpec() or self.frame_size!=(256,256):raise ValueError('native deployment requires matching UI window-client256 recipe; native FPS unsupported')
+        if self.capture_target!='window_client' or self.frame_size not in ((256,256),(448,768)):raise ValueError('native deployment requires matching selected-window recipe')
+        if (self.frame_size==(448,768)) != (self.spatial_recipe=='aspect-letterbox-448x768-v1'):raise ValueError('native spatial recipe mismatch')
+        if self.motion.coordinate_transform_id not in ('client-physical:identity-v1','raw-counts:identity-v1'):raise ValueError('unsupported native coordinate transform')
         if any(a and not b for a,b in zip(self.capability_limits,NATIVE_UI_CAPABILITIES)):raise ValueError('native extended key/Xbutton capability unsupported')
     def match(self,value):
         other=value if isinstance(value,DeploymentContract) else self.from_dict(value)

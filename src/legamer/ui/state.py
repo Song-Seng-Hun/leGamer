@@ -89,9 +89,9 @@ class SubtitleState:
 class SessionController:
     """Sync methods belong to one I/O worker. GUI may set the Emergency Event."""
     """Default target is the leftmost monitor's full screen (`target_kind='monitor'`); select_target switches to one window."""
-    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep,feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=False,observer_factory=None,action_format='action-v1'):
+    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep,feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=False,observer_factory=None,action_format='action-v1',record_game_audio=False,game_audio_factory=None,motion=None):
         if action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
-        self.action_format=action_format
+        self.action_format=action_format;self.motion=motion;self.record_game_audio=bool(record_game_audio);self.game_audio_factory=game_audio_factory;self.game_audio=None
         self.output_dir=output_dir;self.backend=backend;self.monitor_backend=monitor_backend;self.clock_factory=clock_factory;self.session_factory=session_factory
         self.executor=executor;self.auto_game_dir=auto_game_dir;self.auto_game_delay_s=float(auto_game_delay_s);self.sleep_fn=sleep_fn
         self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
@@ -99,7 +99,7 @@ class SessionController:
         self.feedback=RecordingFeedback();self.feedback_bridge=feedback_bridge;self.feedback_segments=[];self.feedback_root=None
         self.capture_input=bool(capture_input);self.observer_factory=observer_factory;self.observer=None
         self.game_name_override=None;self.exe_aliases={};self.active_game_name=None;self.active_exe_key=None
-        self.record_audio=bool(record_audio);self.audio_source_factory=audio_source_factory;self.audio_sidecar=None
+        self.record_audio=bool(record_audio);self.audio_source_factory=audio_source_factory;self.audio_sidecar=None;self.mic_error=''
 
     def set_game_name(self,name):
         from ..dataset.mixed import sanitize_game_name
@@ -157,10 +157,19 @@ class SessionController:
             if self.action_format=='action-v2':
                 from ..core.deployment import DeploymentContract
                 if not self.capture_input:raise ValueError('v2 requires supervised input capture')
-                options.update(action_format='action-v2',deployment_contract=DeploymentContract.for_capture('monitor' if self.target_kind=='monitor' else 'window_client').to_dict(),goal_source='user')
+                recipe={}
+                if getattr(backend,'spatial_recipe',None):
+                    from ..core.action_v2 import MotionSpec
+                    recipe=dict(frame_size=(448,768),spatial_recipe=backend.spatial_recipe,motion=self.motion or MotionSpec(axis_range=(8192.,8192.)))
+                elif self.motion is not None:recipe['motion']=self.motion
+                if recipe.get('motion') is not None:recipe['action_profile']=recipe['motion'].profile
+                options.update(action_format='action-v2',deployment_contract=DeploymentContract.for_capture('monitor' if self.target_kind=='monitor' else 'window_client',**recipe).to_dict(),goal_source='user',motion=recipe.get('motion'))
             if self.capture_input:
                 from ..capture.input_observer import Win32InputObserver
-                self.observer=(self.observer_factory or Win32InputObserver)(handle,backend,clock,enabled=True,monitor_mode=self.target_kind=='monitor',**({'action_format':'action-v2'} if self.action_format=='action-v2' else {}))
+                if self.action_format=='action-v2':
+                    from ..capture.raw_input import RawInputObserver
+                    Win32InputObserver=RawInputObserver
+                self.observer=(self.observer_factory or Win32InputObserver)(handle,backend,clock,enabled=True,monitor_mode=self.target_kind=='monitor',**(dict(action_format='action-v2',**({'motion_profile':options['motion'].motion_profile} if self.observer_factory is None and options.get('motion') is not None else {})) if self.action_format=='action-v2' else {}))
                 if getattr(self.observer,'capture_input',False) is not True:raise ValueError('observer must support supervised input capture')
                 if hasattr(self.observer,'start'):self.observer.start()
                 options['observer']=self.observer
@@ -169,6 +178,7 @@ class SessionController:
             self._feedback_start(capture_root)
             self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.status=TrayStatus.RECORDING
             self._audio_start(clock)
+            self._game_audio_start(clock)
         except BaseException as error:
             try:self.stop()
             finally:self.status=TrayStatus.ERROR;self.error=str(error)
@@ -181,12 +191,20 @@ class SessionController:
         """I/O-owner command: an active sidecar finishes unchanged; next start reads this."""
         self.record_audio=bool(enabled)
     def _audio_start(self,clock):
+        self.mic_error=''
         if not self.record_audio:return
         from ..runtime.voice_capture import RecordingAudioSidecar,WindowsMicSource
         try:
             source=(self.audio_source_factory or WindowsMicSource)()
             self.audio_sidecar=RecordingAudioSidecar(source,spool_dir=Path(self.feedback_root)/'.audio-pending',clock=clock.now_ns)
-        except (OSError,ValueError) as error:self.notice='Microphone unavailable: '+str(error);self.audio_sidecar=None
+        except (OSError,ValueError) as error:self.mic_error=str(error);self.notice='Microphone unavailable: '+str(error);self.audio_sidecar=None
+    def set_record_game_audio(self,enabled):self.record_game_audio=bool(enabled)
+    def _game_audio_start(self,clock):
+        if not self.record_game_audio:return
+        if self.target_kind!='window':self.notice='게임 소리: 창을 선택해야 프로세스 오디오를 분리할 수 있어요';return
+        from ..runtime.game_audio import ProcessGameAudio
+        try:self.game_audio=(self.game_audio_factory or ProcessGameAudio)(self.target_pid,self.feedback_root,clock.now_ns)
+        except Exception as error:self.notice='게임 소리 녹음 불가: '+str(error);self.game_audio=None
     def _feedback_start(self,root):
         self.feedback_root=root;self.feedback_segments=[]
         self.session.feedback_commit=self._feedback_committed
@@ -237,9 +255,14 @@ class SessionController:
                     self.feedback.flush(self.feedback_root)
             finally:
                 try:
-                    if self.audio_sidecar is not None:
-                        try:self.audio_sidecar.discard()
-                        finally:self.audio_sidecar=None
+                    try:
+                        if self.game_audio is not None:
+                            try:self.game_audio.finish(self.feedback_segments)
+                            finally:self.game_audio=None
+                    finally:
+                        if self.audio_sidecar is not None:
+                            try:self.audio_sidecar.discard()
+                            finally:self.audio_sidecar=None
                 finally:self._close_observer()
         except BaseException as error:
             self.status=TrayStatus.ERROR;self.error=str(error);raise
@@ -248,6 +271,8 @@ class SessionController:
             if session is not None:
                 self.last_drop_count=session.drop_count;self.last_segments=getattr(session,'committed_count',session.segment_index)
             self.session=None
+            for owned_backend in (self.backend,self.monitor_backend):
+                if hasattr(owned_backend,'close'):owned_backend.close()
     def cancel(self):
         if self.session is None:
             self.stop();return None
@@ -270,5 +295,5 @@ class SessionController:
     def snapshot(self):
         return dict(game_name_override=self.game_name_override,active_game_name=self.active_game_name if self.session is not None else None,active_exe_key=self.active_exe_key,auto_game_dir=self.auto_game_dir,status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
             capture=(self.session.hwnd,self.session.pid) if self.session is not None else None,error=self.error,drop_count=self.last_drop_count,
-            segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set(),notice=self.notice,audio_recording=self.audio_sidecar is not None,record_audio_next=self.record_audio,
-            input_recording=bool(self.session is not None and getattr(self.session,'input_enabled',False) and self.observer is not None and not getattr(self.observer,'closed',False) and not getattr(self.observer,'error',None)))
+            segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set(),notice=self.notice,audio_recording=self.audio_sidecar is not None,record_audio_next=self.record_audio,mic_meter=self.audio_sidecar.meter() if self.audio_sidecar is not None else (dict(device='마이크 연결 오류',error=self.mic_error,rms_db=-120.,too_quiet=True) if self.mic_error else None),mic_error=self.mic_error,game_audio_recording=self.game_audio is not None,
+            capture_backend=getattr(self.backend if self.target_kind=='window' else self.monitor_backend,'backend_name','gdi'),capture_fallback=getattr(self.backend if self.target_kind=='window' else self.monitor_backend,'fallback_reason',''),black_frame_active=getattr(getattr(self.backend if self.target_kind=='window' else self.monitor_backend,'detector',None),'active',False),input_recording=bool(self.session is not None and getattr(self.session,'input_enabled',False) and self.observer is not None and not getattr(self.observer,'closed',False) and not getattr(self.observer,'error',None)))

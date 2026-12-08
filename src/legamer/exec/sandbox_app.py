@@ -24,7 +24,7 @@ def live_demo(path):
     import tkinter as tk
     root=tk.Tk();root.title('leGamer opt-in local sandbox');root.geometry('420x260')
     value=tk.BooleanVar(value=False);controller=None;monitor=None
-    tk.Label(root,text='Own sandbox only. Esc / Ctrl+C / close = STOP.\nMove the mouse or press a key to take over.').pack(pady=12)
+    tk.Label(root,text='Own sandbox only. Ctrl+Alt+Pause / Ctrl+C / close = STOP.\nMove the mouse or press a key to take over.').pack(pady=12)
     target=tk.Checkbutton(root,text='Target toggle',variable=value);target.pack(pady=20)
     status=tk.StringVar(value='Not armed. Put this window in foreground, then click Arm.')
     tk.Label(root,textvariable=status,wraplength=390).pack()
@@ -58,9 +58,9 @@ def live_demo(path):
         start=clock.now_ns()//1_000_000+30
         chunk=ActionChunk('sandbox-demo',tuple(steps),len(steps),obs_id='sandbox-0',start_ms=start,available_at_ms=clock.now_ns()//1_000_000,
             lease_until_ms=lease)
-        accepted=controller.submit(chunk);status.set('Accepted: '+str(accepted)+'. Esc to STOP.');button.config(state='disabled')
+        accepted=controller.submit(chunk);status.set('Accepted: '+str(accepted)+'. Ctrl+Alt+Pause to STOP.');button.config(state='disabled')
     button=tk.Button(root,text='Arm one 3-second own-window lease',command=arm);button.pack(pady=10)
-    root.bind('<Escape>',lambda event:stop())
+    root.bind('<Control-Alt-Pause>',lambda event:stop())
     def close():
         try:
             if controller is not None:controller.close()

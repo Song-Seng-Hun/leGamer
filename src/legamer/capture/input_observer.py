@@ -67,6 +67,7 @@ class BufferedInputObserver:
                     held,supported=physical
                     value=dict(held=list(held),supported=list(supported),control_source=self.control_source,epoch=self.epoch)
                     if self.action_format=='action-v2':value['action_format']='action-v2'
+                    value['motion_source']=getattr(self,'motion_source','cursor_pixels')
                     value=input_snapshot(value,action_format=self.action_format)
                     self._append('input_state',value=value)
                 self.accepting=True

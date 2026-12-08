@@ -4,6 +4,7 @@ from typing import Protocol
 import ctypes as C
 import os,math
 from ..core.codec import CHANNELS,MODIFIERS,SCAN_CODES,ActionConflict
+from ..core.native_channels import SCANS_V2,SPECIAL_VKS,MOUSE_VKS
 
 TAG=0x4C474D52
 U32=C.c_uint32;I32=C.c_int32;U16=C.c_uint16;UPTR=C.c_size_t
@@ -96,11 +97,15 @@ class DryRunDriver(RecordingFakeDriver):
 
 class Win32SendInputDriver(RecordingFakeDriver):
     kind='win32';dry_run=False
-    def __init__(self,*,hwnd,pid,geometry,backend,armed=False,api=None,supported=None,action_format='action-v1'):
+    def __init__(self,*,hwnd,pid,geometry,backend,armed=False,api=None,supported=None,action_format='action-v1',motion_profile='UI_PIXEL'):
         if armed is not True or type(hwnd) is not int or hwnd<=0 or type(pid) is not int or pid<=0:raise PermissionError('explicit armed=True, HWND and PID required')
         super().__init__(supported=supported,action_format=action_format)
         self.hwnd,self.pid,self.geometry,self.backend=hwnd,pid,tuple(geometry),backend
         self.armed=True;self.expected_positions=[]
+        if motion_profile not in ('UI_PIXEL','GAME_RAW_COUNTS') or (motion_profile=='GAME_RAW_COUNTS' and action_format!='action-v2'):raise ValueError('invalid native motion profile')
+        self.motion_profile=motion_profile
+        self.scan_codes=SCANS_V2 if action_format=='action-v2' else SCAN_CODES
+        self.motion_profiles=('UI_PIXEL','GAME_RAW_COUNTS') if action_format=='action-v2' else ('UI_PIXEL',)
         if api is None:
             if os.environ.get('LEGAMER_TEST_NO_OS_INPUT')=='1':raise PermissionError('native input prohibited by test guard')
             if os.name!='nt':raise OSError('SendInput requires Windows')
@@ -110,16 +115,19 @@ class Win32SendInputDriver(RecordingFakeDriver):
             api.GetAsyncKeyState.argtypes=[C.c_int];api.GetAsyncKeyState.restype=C.c_int16
             api.MapVirtualKeyW.argtypes=[U32,U32];api.MapVirtualKeyW.restype=U32
         self.api=api
-        # Escape is a host STOP key, never a policy channel in this runtime.
-        self.supported=tuple(x and c!='Esc' and (c in ('LMB','RMB','MMB') or c in SCAN_CODES) for c,x in zip(self.channels,self.supported))
+        # Host emergency STOP is Ctrl+Alt+Pause; Esc is a policy channel.
+        self.supported=tuple(x and (c in self.mouse_channels or c in self.scan_codes or c in SPECIAL_VKS) for c,x in zip(self.channels,self.supported))
         self._guard()
         state=backend.status(hwnd)
-        if state.cursor_x is None or state.cursor_y is None:raise ActionConflict('cursor_unavailable')
-        self.cursor=(state.cursor_x-state.origin_x,state.cursor_y-state.origin_y)
+        if motion_profile=='UI_PIXEL' and (state.cursor_x is None or state.cursor_y is None):raise ActionConflict('cursor_unavailable')
+        self.cursor=(state.cursor_x-state.origin_x,state.cursor_y-state.origin_y) if state.cursor_x is not None and state.cursor_y is not None else (0.,0.)
         self.expected_positions=[self.cursor]
     def _guard(self,channel=None,*,cleanup=False):
         if not self.armed:raise PermissionError('driver unarmed')
         super()._guard(channel,cleanup=cleanup)
+        # Only _up of our owned, non-foreign channels uses cleanup. Releasing a
+        # global key state must remain possible after focus/target loss.
+        if cleanup:return None
         state=self.backend.status(self.hwnd)
         reason=state.rejection(self.pid)
         if reason:raise ActionConflict(reason)
@@ -140,13 +148,15 @@ class Win32SendInputDriver(RecordingFakeDriver):
         row=self._send(packet,'move',x=x,y=y);self.cursor=(x,y);return row
     def _physical_packet(self,channel,up):
         packet=INPUT()
-        if channel in ('LMB','RMB','MMB'):
+        if channel in self.mouse_channels:
             packet.type=0
-            flags={'LMB':(0x2,0x4),'RMB':(0x8,0x10),'MMB':(0x20,0x40)}[channel]
-            packet.mi=MOUSEINPUT(0,0,0,flags[int(up)],0,TAG)
+            flags={'LMB':(0x2,0x4),'RMB':(0x8,0x10),'MMB':(0x20,0x40),'X1':(0x80,0x100),'X2':(0x80,0x100)}[channel]
+            packet.mi=MOUSEINPUT(0,0,{'X1':1,'X2':2}.get(channel,0),flags[int(up)],0,TAG)
         else:
-            if channel not in SCAN_CODES:raise ActionConflict('disallowed_channel')
-            scan=SCAN_CODES[channel];packet.type=1
+            if channel in SPECIAL_VKS:
+                packet.type=1;packet.ki=KEYBDINPUT(SPECIAL_VKS[channel],0,0x2 if up else 0,0,TAG);return packet
+            if channel not in self.scan_codes:raise ActionConflict('disallowed_channel')
+            scan=self.scan_codes[channel];packet.type=1
             packet.ki=KEYBDINPUT(0,scan&0xff,0x8|(0x2 if up else 0)|(0x1 if scan&0xe000 else 0),0,TAG)
         return packet
     def _down(self,channel):
@@ -154,27 +164,38 @@ class Win32SendInputDriver(RecordingFakeDriver):
         if channel in self.foreign:raise ActionConflict('foreign_hold')
         vk=self._vk(channel)
         if vk and self.api.GetAsyncKeyState(vk)&0x8000 and channel not in self.owned:raise ActionConflict('foreign_hold')
-        if channel in ('LMB','RMB','MMB'):self._mouse_inside()
+        if channel in self.mouse_channels:self._mouse_inside()
         row=self._send(self._physical_packet(channel,False),'down',channel);self.owned.add(channel);return row
     def _up(self,channel,*,cleanup=False):
         if channel not in self.owned or channel in self.foreign:raise ActionConflict('foreign_hold')
         row=self._send(self._physical_packet(channel,True),'up',channel,cleanup=cleanup);self.owned.remove(channel);return row
     def _mouse_inside(self):
         state=self._guard();x=state.cursor_x;y=state.cursor_y
+        if self.motion_profile=='GAME_RAW_COUNTS':return
         if x is None or y is None or not (state.origin_x<=x<state.origin_x+state.width and state.origin_y<=y<state.origin_y+state.height):raise ActionConflict('out_of_bounds')
         if math.dist((x-state.origin_x,y-state.origin_y),self.cursor)>1.:raise ActionConflict('cursor_move_unconfirmed')
     def wheel(self,amount):
         self._mouse_inside();packet=INPUT(type=0);packet.mi=MOUSEINPUT(0,0,(amount*120)&0xffffffff,0x0800,0,TAG)
         return self._send(packet,'wheel',amount=amount)
     def _vk(self,channel):
-        if channel in ('LMB','RMB','MMB'):return {'LMB':1,'RMB':2,'MMB':4}[channel]
-        scan=SCAN_CODES.get(channel)
+        if channel in MOUSE_VKS:return MOUSE_VKS[channel]
+        if channel in SPECIAL_VKS:return SPECIAL_VKS[channel]
+        scan=self.scan_codes.get(channel)
         return int(self.api.MapVirtualKeyW(scan,3)) if scan is not None else 0
+    def move_relative(self,dx,dy):
+        if self.action_format!='action-v2' or any(type(v) is not int or not -2**31<=v<2**31 for v in (dx,dy)):raise ValueError('v2 signed32 relative counts required')
+        packet=INPUT(type=0);packet.mi=MOUSEINPUT(dx,dy,0,0x1,0,TAG)
+        return self._send(packet,'move_relative',dx=dx,dy=dy,submitted=(dx,dy),observed=None)
+    def wheel_horizontal(self,amount):
+        self._mouse_inside();packet=INPUT(type=0);packet.mi=MOUSEINPUT(0,0,(amount*120)&0xffffffff,0x1000,0,TAG)
+        return self._send(packet,'wheel_horizontal',amount=amount)
     def physical_snapshot(self):
         state=self.backend.status(self.hwnd)
         held={c for c in self.channels if (vk:=self._vk(c)) and self.api.GetAsyncKeyState(vk)&0x8000}
+        if self.action_format=='action-v2' and self.api.GetAsyncKeyState(0x03)&0x8000:held.add('Pause')
         cursor=None if state.cursor_x is None or state.cursor_y is None else (state.cursor_x-state.origin_x,state.cursor_y-state.origin_y)
-        return dict(held=held,cursor=cursor,escape=bool(self.api.GetAsyncKeyState(0x1b)&0x8000))
+        stop=all(self.api.GetAsyncKeyState(vk)&0x8000 for vk in (0x11,0x12)) and any(self.api.GetAsyncKeyState(vk)&0x8000 for vk in (0x13,0x03))
+        return dict(held=held,cursor=cursor,escape=bool(stop),stop_binding='Ctrl+Alt+Pause')
 
 
 class RecordingRelativeDriver(RecordingFakeDriver):

@@ -45,7 +45,7 @@ def press(shell,vk,hold_ms=60,gap_ms=500):
     shell.clock.advance(hold_ms);shell.side_button_tick();shell.buttons.down.discard(vk);shell.side_button_tick();shell.clock.advance(gap_ms)
 
 
-def overlays_visible(shell):return [o.isVisible() for o in shell.overlays]
+def overlays_visible(shell):return [o.isVisible() for o in (shell.subtitle_hud,shell.input_hud)]
 
 
 def test_side_button_pref_saved_restored_and_validated(tmp_path):

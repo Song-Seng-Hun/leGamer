@@ -60,11 +60,11 @@ class _BitmapHeader(C.Structure):
 
 class MonitorBackend:
     """`status(handle)` reports a monitor as an always-admitted target owned by this process (pid = own pid)."""
-    def __init__(self,*,max_long_side=None):
+    def __init__(self,*,max_long_side=None,frame_size=None):
         if os.name!='nt':raise OSError('monitor capture requires Windows')
         if max_long_side is not None and (type(max_long_side) is not int or max_long_side<16):
             raise ValueError('max_long_side must be None or an integer >= 16')
-        self.max_long_side=max_long_side
+        self.max_long_side=max_long_side;self.frame_size=frame_size
         self.u=C.WinDLL('user32',use_last_error=True);self.g=C.WinDLL('gdi32',use_last_error=True)
         self.enum_proc=C.WINFUNCTYPE(W.BOOL,W.HMONITOR,W.HDC,C.POINTER(W.RECT),W.LPARAM)
         class CursorInfo(C.Structure):
@@ -116,7 +116,11 @@ class MonitorBackend:
         current=self.status(state.hwnd)
         if current.rejection(state.pid) or current.geometry!=state.geometry:raise OSError('monitor changed before capture')
         target_size=(256,256) if self.max_long_side is None else aspect_fit_even(current.width,current.height,self.max_long_side)
-        resized=self.grab(current).resize(target_size,Image.Resampling.BILINEAR)
+        original=self.grab(current)
+        if self.frame_size==(448,768):
+            from ..core.vision_geometry import LetterboxTransform
+            return reject_black(LetterboxTransform.from_source((current.height,current.width)).apply(np.asarray(original,dtype=np.uint8).transpose(2,0,1)))
+        resized=original.resize(target_size,Image.Resampling.BILINEAR)
         return reject_black(np.asarray(resized,dtype=np.uint8).transpose(2,0,1).copy())
 
     def grab(self,current):

@@ -15,6 +15,9 @@ class WindowCaptureSource:
         self.deployment_contract=DeploymentContract.from_dict(deployment_contract) if deployment_contract is not None else None
         if self.deployment_contract is not None:self.deployment_contract.require_native()
         self.backend=Win32Backend(max_long_side=None);self.hwnd=hwnd;self.pid=pid;self.geometry=None
+        if self.deployment_contract is not None and self.deployment_contract.spatial_recipe=='aspect-letterbox-448x768-v1':
+            from ..capture.modern import ModernCaptureBackend
+            self.backend=ModernCaptureBackend(Win32Backend(frame_size=(448,768)))
     def capture(self):
         state=self.backend.status(self.hwnd);reason=state.rejection(self.pid)
         if reason:raise RuntimeError(reason)
@@ -23,7 +26,8 @@ class WindowCaptureSource:
         capture=time.monotonic_ns();image=self.backend.capture_client(state)
         if self.deployment_contract is not None and tuple(image.shape[1:])!=self.deployment_contract.frame_size:raise ValueError('live capture spatial recipe mismatch')
         return image,capture,time.monotonic_ns()
-    def close(self):pass
+    def close(self):
+        if hasattr(self.backend,'close'):self.backend.close()
 
 
 class HNetPolicyBackend:
@@ -103,8 +107,15 @@ class SafeActuatorBackend:
         if observed.geometry!=self.binding.geometry:raise ValueError('initial observed geometry/binding mismatch')
         seed_type=ActionStateV2 if self.binding.action_format=='action-v2' else ActionState
         seed=seed_type(profile=self.binding.profile,cursor_uv=(meta['cursor_u'],meta['cursor_v']) if meta['cursor_valid'] else (0.,0.),cursor_visible=meta['cursor_visible'],cursor_position_valid=meta['cursor_valid'],width=observed.width,height=observed.height)
-        driver=Win32SendInputDriver(hwnd=self.binding.hwnd,pid=self.binding.pid,geometry=self.binding.geometry,backend=backend,armed=True,action_format=self.binding.action_format) if allow_os_input is True else DryRunDriver(action_format=self.binding.action_format)
+        driver=Win32SendInputDriver(hwnd=self.binding.hwnd,pid=self.binding.pid,geometry=self.binding.geometry,backend=backend,armed=True,action_format=self.binding.action_format,motion_profile='GAME_RAW_COUNTS' if self.binding.profile=='game_raw_counts' else 'UI_PIXEL') if allow_os_input is True else DryRunDriver(action_format=self.binding.action_format)
         self.controller=SafeExecutionController(self.binding,backend=backend,clock=clock,driver=driver,allow_os_input=allow_os_input,state=seed,allowed=self.deployment_contract.capability_limits if self.deployment_contract else None)
+        self.monitor=None
+        if allow_os_input:
+            from ..exec.monitor import Win32TakeoverMonitor
+            self.monitor=Win32TakeoverMonitor(self.controller,armed=True)
+            try:self.monitor.start()
+            except BaseException:
+                self.monitor.close();self.controller.close();raise
     def state(self):
         c=self.controller;w,h,_,_=c.binding.geometry
         observed=c.backend.status(c.binding.hwnd)
@@ -119,6 +130,11 @@ class SafeActuatorBackend:
         return self.controller.submit(chunk)
     def tick(self):return self.controller.tick()
     def stop(self,reason):self.controller.stop(reason)
+    def request_stop(self,reason='stopped'):self.controller.request_stop(reason)
     def close(self):
-        self.controller.close()
-        return not self.controller.pending_cleanup
+        monitor=getattr(self,'monitor',None)
+        try:
+            if monitor is not None:monitor.close()
+        finally:self.controller.close()
+        hooks_closed=monitor is None or monitor.thread is None or not monitor.thread.is_alive()
+        return hooks_closed and not self.controller.pending_cleanup

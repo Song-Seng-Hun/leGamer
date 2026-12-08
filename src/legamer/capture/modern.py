@@ -1,0 +1,105 @@
+"""Selected-target WGC/DXGI acquisition with explicit, observable GDI fallback."""
+import ctypes as C
+from ctypes import wintypes as W
+import os,threading,time
+import numpy as np
+from .monitor import BlackFrameError
+from ..core.vision_geometry import LetterboxTransform,RECIPE
+
+class CapturePending(OSError):
+    drop_reason='capture_pending'
+
+class BlackFrameDetector:
+    def __init__(self,threshold=8,consecutive=6):
+        if not 0<=threshold<=255 or type(consecutive) is not int or consecutive<1:raise ValueError('invalid black-frame detector')
+        self.threshold=threshold;self.consecutive=consecutive;self.count=0;self.active=False
+    def observe(self,image):
+        self.count=self.count+1 if image.max()<=self.threshold else 0
+        self.active=self.count>=self.consecutive
+        return self.active
+
+class NativeFrames:
+    def __init__(self,state,*,target_kind,monitor_index=None):
+        if os.environ.get('LEGAMER_TEST_NO_OS_INPUT')=='1' or os.environ.get('QT_QPA_PLATFORM') in ('offscreen','minimal'):raise OSError('native screen capture disabled in tests')
+        import windows_capture
+        self.state=state;self.target_kind=target_kind;self.latest=None;self.at=0.;self.lock=threading.Lock();self.ready=threading.Event();self.closed=False;self.control=None
+        if target_kind=='monitor':
+            self.capture=windows_capture.DxgiDuplicationSession(monitor_index=monitor_index)
+        else:
+            self.capture=windows_capture.WindowsCapture(window_hwnd=state.hwnd,cursor_capture=False,draw_border=False)
+            def on_frame_arrived(frame,control):
+                with self.lock:self.latest=frame.frame_buffer[:,:,:3][:,:,::-1].copy();self.at=time.monotonic()
+                self.ready.set()
+            def on_closed():self.closed=True;self.ready.set()
+            self.capture.frame_handler=on_frame_arrived;self.capture.closed_handler=on_closed
+            self.control=self.capture.start_free_threaded()
+    def grab(self,state):
+        if self.target_kind=='monitor':
+            frame=self.capture.acquire_frame(timeout_ms=1)
+            if frame is not None:
+                self.latest=frame.to_bgr()[:,:,::-1].copy();self.at=time.monotonic()
+            image=self.latest
+        else:
+            if self.latest is None:self.ready.wait(.25)
+            with self.lock:image=None if self.latest is None else self.latest.copy()
+        if self.closed:raise OSError('modern capture item closed')
+        if image is None:raise CapturePending('modern capture awaits its first frame')
+        # Both APIs may report no update for a static scene. Retain the valid
+        # surface until a real API/access-loss error; record its update age.
+        if self.target_kind=='window':
+            rect=W.RECT();api=C.WinDLL('dwmapi');api.DwmGetWindowAttribute.argtypes=[W.HWND,W.DWORD,C.c_void_p,W.DWORD];api.DwmGetWindowAttribute.restype=C.c_int32
+            if api.DwmGetWindowAttribute(state.hwnd,9,C.byref(rect),C.sizeof(rect))<0:raise OSError('cannot bind WGC frame bounds')
+            if image.shape[:2]!=(rect.bottom-rect.top,rect.right-rect.left):raise OSError('WGC frame geometry changed')
+            x,y=state.origin_x-rect.left,state.origin_y-rect.top
+            if x<0 or y<0 or x+state.width>image.shape[1] or y+state.height>image.shape[0]:raise OSError('WGC client crop outside frame')
+            image=image[y:y+state.height,x:x+state.width]
+        if image.shape[:2]!=(state.height,state.width):raise OSError('modern target FOV mismatch')
+        return image.transpose(2,0,1).copy()
+    def close(self):
+        if self.control is not None:self.control.stop();self.control=None
+        self.capture=None;self.closed=True;self.latest=None
+
+class ModernCaptureBackend:
+    """One active target per backend. Cold dependency/API failure is visible in status.
+
+    GDI remains an explicit fallback, using the same declared FOV and geometry.
+    No capture starts at import/construction; session admission starts acquisition.
+    """
+    max_long_side=None
+    spatial_recipe=RECIPE
+    def __init__(self,metadata,*,target_kind='window',source_factory=NativeFrames):
+        self.metadata=metadata;self.target_kind=target_kind;self.source_factory=source_factory
+        self.source=None;self.binding=None;self.fallback_reason='';self.detector=BlackFrameDetector();self.geometry_metadata=None;self.backend_name='unstarted'
+    def __getattr__(self,name):return getattr(self.metadata,name)
+    def capture_client(self,state):
+        before=self.metadata.status(state.hwnd)
+        if before.rejection(state.pid) or before.geometry!=state.geometry:raise OSError('capture target changed')
+        binding=(state.hwnd,state.pid,state.geometry)
+        if self.binding!=binding:
+            self.close();self.binding=binding;self.fallback_reason=''
+            monitors=self.metadata.monitors() if self.target_kind=='monitor' else []
+            index=next((i+1 for i,m in enumerate(monitors) if m.handle==state.hwnd),None)
+            if self.target_kind=='monitor' and index is None:self.binding=None;raise OSError('selected monitor missing; no primary-monitor substitution')
+            try:self.source=self.source_factory(state,target_kind=self.target_kind,monitor_index=index);self.backend_name='dxgi' if self.target_kind=='monitor' else 'wgc'
+            except Exception as error:self.fallback_reason=f'{type(error).__name__}: {error}';self.backend_name='gdi'
+        if self.source is not None:
+            try:raw=self.source.grab(state)
+            except CapturePending:raise
+            except Exception as error:
+                self.source.close();self.source=None;self.fallback_reason=str(error);self.backend_name='gdi'
+            else:
+                self.geometry_metadata=LetterboxTransform.from_source((state.height,state.width)).metadata()
+                self.geometry_metadata['source_update_age_ms']=max(0.,(time.monotonic()-self.source.at)*1000) if hasattr(self.source,'at') else None
+                if self.detector.observe(raw):raise BlackFrameError('sustained black modern capture')
+                return LetterboxTransform.from_source((state.height,state.width)).apply(raw)
+        # Existing GDI implementation owns its native DC lifetime; letterbox occurs
+        # from original RGB inside that owner, never by stretching a square copy.
+        try:image=self.metadata.capture_client(state)
+        except BlackFrameError:
+            self.detector.observe(np.zeros((3,1,1),dtype=np.uint8));raise
+        if self.detector.observe(image):raise BlackFrameError('sustained black GDI capture')
+        self.geometry_metadata=LetterboxTransform.from_source((state.height,state.width)).metadata()
+        return image
+    def close(self):
+        if self.source is not None:self.source.close();self.source=None
+        self.binding=None;self.detector.count=0;self.detector.active=False

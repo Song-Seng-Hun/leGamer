@@ -196,10 +196,11 @@ def test_native_failed_cleanup_is_pending_not_false_zero():
         state=ActionState(cursor_uv=(80/319,60/239)))
     try:
         ctl.submit(chunk(step()));ctl.tick();assert d.owned=={'A'}
+        submit=api.SendInput;api.SendInput=lambda *args:0  # real API failure, not the repaired focus gate
         b.state=replace(b.state,foreground=False);count=len(api.packets);ctl.tick()
         assert ctl.pending_cleanup==('A',) and len(api.packets)==count
         assert any(r['reason']=='cleanup_pending' for r in ctl.ledger.rows)
-        b.state=replace(b.state,foreground=True);ctl.stop();assert not ctl.pending_cleanup
+        api.SendInput=submit;ctl.stop();assert not ctl.pending_cleanup
     finally:ctl.close()
 
 

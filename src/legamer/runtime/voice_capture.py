@@ -19,6 +19,7 @@ class AudioFrameSource(Protocol):
 class RecordingAudioSidecar:
     def __init__(self,source,*,spool_dir,clock=time.monotonic_ns,background=True):
         self.source=source;self.clock=clock;self.lock=threading.Lock();self.stop_event=threading.Event();self.error=None;self.closed=False;self.thread=None;self.frames=0
+        self.rms_db=-120.;self.peak=0.;self.last_loud_ns=time.monotonic_ns()
         self.folder=Path(spool_dir);self.folder.mkdir(parents=True,exist_ok=True);self.path=self.folder/(uuid4().hex+'.pcm');self.fp=self.path.open('x+b')
         try:
             self.source.start();self.origin_ns=clock()
@@ -32,8 +33,16 @@ class RecordingAudioSidecar:
         data=self.source.read_pcm16()
         if not isinstance(data,bytes) or len(data)%2:raise ValueError('source must return PCM16 bytes')
         if data:
-            with self.lock:self.fp.seek(0,2);self.fp.write(data);self.fp.flush();self.frames+=len(data)//2
+            import numpy as np
+            samples=np.frombuffer(data,dtype='<i2').astype(np.float32)/32768.
+            rms=float(np.sqrt(np.mean(samples*samples)));db=20*__import__('math').log10(max(rms,1e-6))
+            with self.lock:
+                self.fp.seek(0,2);self.fp.write(data);self.fp.flush();self.frames+=len(data)//2
+                self.rms_db=db;self.peak=float(np.abs(samples).max())
+                if db>-45:self.last_loud_ns=time.monotonic_ns()
         return len(data)//2
+    def meter(self):
+        with self.lock:return dict(rms_db=self.rms_db,peak=self.peak,device=getattr(self.source,'device_name','마이크 (장치명 확인 불가)'),too_quiet=time.monotonic_ns()-self.last_loud_ns>3_000_000_000,error=str(self.error) if self.error else '')
     def _run(self):
         try:
             while not self.stop_event.wait(.01):self.pump()
@@ -113,6 +122,13 @@ class WindowsMicSource:
     def start(self):
         C=self.C;self._check(self.api.waveInOpen(C.byref(self.handle),0xffffffff,C.byref(self.format),0,0,0))
         try:
+            from ctypes import wintypes as W
+            class Caps(C.Structure):
+                _fields_=[('mid',W.WORD),('pid',W.WORD),('version',W.DWORD),('name',W.WCHAR*32),('formats',W.DWORD),('channels',W.WORD),('reserved',W.WORD)]
+            self.api.waveInGetID.argtypes=[C.c_void_p,C.POINTER(W.UINT)];self.api.waveInGetID.restype=W.UINT
+            self.api.waveInGetDevCapsW.argtypes=[C.c_size_t,C.POINTER(Caps),W.UINT];self.api.waveInGetDevCapsW.restype=W.UINT
+            device=W.UINT();caps=Caps();self._check(self.api.waveInGetID(self.handle,C.byref(device)))
+            self._check(self.api.waveInGetDevCapsW(device.value,C.byref(caps),C.sizeof(caps)));self.device_name=caps.name
             for _ in range(20):
                 data=C.create_string_buffer(3200);header=self.Header(C.addressof(data),3200,0,0,0,0,None,0)
                 self._check(self.api.waveInPrepareHeader(self.handle,C.byref(header),C.sizeof(header)));self.buffers.append((data,header))
