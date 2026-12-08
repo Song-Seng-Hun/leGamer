@@ -107,9 +107,9 @@ class TrayApp(QObject):
         self.menu=TrayMenu({**actions,'toggle':self.toggle_record});self.menu.set_prefs(self.prefs);self.menu.set_game_names(self.prefs,self.game_name_override)
         self.menu.game_name_requested.connect(self.ask_game_name);self.menu.game_name_chosen.connect(self.set_game_name);self.menu.exe_alias_removed.connect(self.remove_exe_alias)
         self.menu.selected.connect(lambda hwnd:self.action('select',hwnd));self.menu.mode_chosen.connect(self.set_mode)
-        # Right click opens the context menu natively; a left click opens the same menu at the cursor.
+        # Left click toggles recording/save; right click opens the native context menu.
         self.tray=QSystemTrayIcon(tray_icon('idle'),self);self.tray.setContextMenu(self.menu)
-        self.tray.activated.connect(lambda why:self.menu.popup(QCursor.pos()) if why==QSystemTrayIcon.Trigger else None)
+        self.tray.activated.connect(lambda why:self.toggle_record() if why==QSystemTrayIcon.Trigger else None)
         if QSystemTrayIcon.isSystemTrayAvailable():self.tray.show()
         self.icon_rect=self.tray.geometry;self.cursor_pos=QCursor.pos   # hover sources for the capture-area border (tests swap these)
         self.preview_timer=QTimer(self);self.preview_timer.timeout.connect(self.preview_tick);self.preview_timer.start(20)
@@ -184,7 +184,7 @@ class TrayApp(QObject):
         self.save_prefs()
         self.menu.set_record_key(vk,self.record_key_failed());self.apply_state(self.state)
     def toggle_record(self):
-        """Menu toggle, side button and record key: 녹화 when no session, 정지 (save) while recording or paused."""
+        """Left tray click, menu, side button and record key: record without a session, save while recording/paused."""
         if not self.closing:self.action('save' if self.state.get('active') else 'record')
     def hotkey_command(self,name):
         if name=='toggle':self.toggle_record()

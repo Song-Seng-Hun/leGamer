@@ -23,13 +23,15 @@ def test_tray_menu_items_and_enable_rules(app):
     menu=TrayMenu({n:(lambda n=n:calls.append(n)) for n in names})
     def visible():return [a.text() for a in menu.actions() if not a.isSeparator() and a.isVisible()]
     try:
-        assert visible()==['● 대기','녹화\tPause','지금 구간 버리기\tCtrl+Shift+F11',
+        assert visible()==['● 대기','녹화\tPause',
             '대상: 왼쪽 모니터 전체','저장 폴더 · 자동 (exe)','기록할 항목','옆 버튼으로 녹화','녹화 키 정하기 · Pause','긴급 정지\tCtrl+Shift+F12','출력 폴더 열기','종료']
         assert [a.isSeparator() for a in menu.actions()].count(True)==2 and not menu.status.isEnabled()
-        def enabled():return {n:menu.items[n].isEnabled() for n in ('toggle','cancel','stop','pick')}
-        assert enabled()==dict(toggle=True,cancel=False,stop=False,pick=True)
+        def enabled():return {n:menu.items[n].isEnabled() for n in ('toggle','stop','pick')}
+        assert enabled()==dict(toggle=True,stop=False,pick=True)
+        assert 'cancel' not in menu.items
         menu.set_state(dict(active=True,status='recording',segment_count=2))
-        assert enabled()==dict(toggle=True,cancel=True,stop=True,pick=False) and menu.status.text()=='● 녹화 중 · 세그먼트 2'
+        assert enabled()==dict(toggle=True,stop=True,pick=False) and menu.status.text()=='● 녹화 중 · 세그먼트 2'
+        assert 'cancel' not in menu.items and all('저장하지 않고' not in a.text() for a in menu.actions())
         assert menu.items['toggle'].text()=='정지\tPause' and not menu.items['record'].isVisible()
         menu.aboutToShow.emit();assert 'pick' not in calls   # no window refresh while recording
         menu.set_state(dict(active=True,status='paused_focus',emergency=True))
@@ -155,3 +157,37 @@ def test_qt_import_preserves_python_typing_self():
     code="import typing; before=getattr(typing,'Self',None); import PySide6.QtWidgets; assert getattr(typing,'Self',None) is before"
     result=subprocess.run([sys.executable,'-I','-B','-c',code],capture_output=True,text=True,timeout=20)
     assert result.returncode==0,result.stdout+result.stderr
+
+
+@pytest.fixture
+def tray_shell(app,tmp_path):
+    from legamer.ui.app import TrayApp
+    from PySide6.QtWidgets import QApplication
+    shell=TrayApp(tmp_path/'tray',demo=True);shell.demo_timer.stop();shell.preview_timer.stop()
+    shell.apply_state(dict(shell.state,active=False,status='idle'))
+    yield shell
+    shell.cleanup();QApplication.processEvents()
+
+
+def test_tray_trigger_records_then_saves_without_menu(tray_shell,monkeypatch):
+    from PySide6.QtWidgets import QSystemTrayIcon
+    shell=tray_shell;calls=[];original=shell.action
+    def action(name,*args):calls.append(name);return original(name,*args)
+    monkeypatch.setattr(shell,'action',action)
+    monkeypatch.setattr(shell.menu,'popup',lambda *args:pytest.fail('left click must not open menu'))
+    assert shell.tray.contextMenu() is shell.menu
+    shell.tray.activated.emit(QSystemTrayIcon.Trigger)
+    assert shell.state['active'] and calls==['record'] and not shell.menu.isVisible()
+    shell.tray.activated.emit(QSystemTrayIcon.Trigger)
+    assert not shell.state['active'] and calls==['record','save'] and not shell.menu.isVisible()
+    shell.apply_state(dict(shell.state,active=True,status='paused_focus',emergency=True))
+    shell.tray.activated.emit(QSystemTrayIcon.Trigger)
+    assert not shell.state['active'] and calls==['record','save','save']
+
+
+@pytest.mark.parametrize('reason',['DoubleClick','MiddleClick','Context'])
+def test_tray_nontrigger_does_not_toggle(tray_shell,monkeypatch,reason):
+    from PySide6.QtWidgets import QSystemTrayIcon
+    calls=[];monkeypatch.setattr(tray_shell,'toggle_record',lambda:calls.append('toggle'))
+    tray_shell.tray.activated.emit(getattr(QSystemTrayIcon,reason))
+    assert calls==[] and tray_shell.tray.contextMenu() is tray_shell.menu

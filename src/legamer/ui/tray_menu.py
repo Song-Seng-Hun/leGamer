@@ -8,7 +8,7 @@ STATUS_TEXT={'idle':'대기','recording':'녹화 중','paused_focus':'일시정�
 # One toggle, same rule as app.toggle_record (record key / side button): 녹화 with no session, 정지 (= save) while a session is open.
 TOGGLE_TEXT={False:'녹화',True:'정지'}
 # Shortcut text mirrors native.GlobalHotkeys (Ctrl+Shift+F9/F11/F12); the toggle shows the user's record key.
-COMMANDS={'record':('재개','Ctrl+Shift+F9'),'cancel':('지금 구간 버리기','Ctrl+Shift+F11'),'stop':('긴급 정지','Ctrl+Shift+F12'),
+COMMANDS={'record':('재개','Ctrl+Shift+F9'),'stop':('긴급 정지','Ctrl+Shift+F12'),
     'folder':('출력 폴더 열기',''),'power':('종료','')}
 MONITOR_LABEL='왼쪽 모니터 전체'
 TARGET_TITLE='대상'
@@ -26,12 +26,12 @@ class TrayMenu(QMenu):
     exe_alias_removed=Signal(str)
     record_key_requested=Signal()
     def __init__(self,actions):
-        """`actions` maps toggle/record/cancel/stop/folder/power/pick/monitor to callables."""
+        """`actions` maps toggle/record/stop/folder/power/pick/monitor to callables."""
         super().__init__();self.setToolTipsVisible(True);self.actions_by_name=actions;self.items={};self.choice_labels={}
         self.titles={};self.key_text='';self.state=dict(active=False,status='idle')
         self.status=self.addAction('');self.status.setEnabled(False)
         self.items['toggle']=self.addAction('');self.items['toggle'].triggered.connect(lambda checked=False:self.actions_by_name['toggle']())
-        for name in ('record','cancel'):self.add_command(name)
+        self.add_command('record')
         self.addSeparator()
         self.windows=self.addMenu(TARGET_TITLE);self.items['pick']=self.windows.menuAction();self.set_windows(None)
         self.game_names=self.addMenu('저장 폴더 · 자동 (exe)');self.game_group=None;self.game_names_key=None;self.game_name_override=None;self.alias_menu=None
@@ -107,7 +107,7 @@ class TrayMenu(QMenu):
         self.game_names.setToolTip('폴더 변경은 다음 녹화부터 적용' if state.get('auto_game_dir',True) else '--no-auto-game-dir: 출력 루트에 직접 저장')
         self.items['toggle'].setText(TOGGLE_TEXT[active]+(f'\t{self.key_text}' if self.key_text else ''))
         self.items['record'].setVisible(bool(active and state.get('emergency')))   # 재개 only after an emergency stop
-        for name in ('cancel','stop'):self.items[name].setEnabled(active)
+        self.items['stop'].setEnabled(active)
         self.items['pick'].setEnabled(not active);self.windows.setTitle(f'{TARGET_TITLE}: {self.target_label()}')
         detail=f" · 세그먼트 {state.get('segment_count',0)}" if active else ''
         self.status.setText(f"● {STATUS_TEXT.get(status,status)}{detail}")
