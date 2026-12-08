@@ -126,7 +126,7 @@ class TrayApp(QObject):
             from ..capture.monitor import MonitorBackend
             self.preview=ReadOnlyInputPreview(Win32Backend());self.side_button=SideButtonToggle(self.preview.api)
             self.monitor_preview=ReadOnlyInputPreview(MonitorBackend(),self.preview.api)
-            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge,record_audio=self.cli_record_audio or self.prefs.mic!=MicMode.OFF,audio_source_factory=audio_source_factory,capture_input=capture_input,observer_factory=observer_factory,action_format=action_format,record_game_audio=self.prefs.system_audio==SystemAudioMode.ON,motion=motion);self.worker=IoWorker(self.controller,max_long_side=max_long_side,game_name=self.game_name_override,exe_aliases=self.prefs.exe_aliases);self.thread=QThread(self)
+            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge,record_audio=self.cli_record_audio or self.prefs.mic!=MicMode.OFF,audio_source_factory=audio_source_factory,capture_input=capture_input,observer_factory=observer_factory,action_format=action_format,record_game_audio=self.prefs.system_audio==SystemAudioMode.ON,motion=motion,sound_player=self.play_cue);self.worker=IoWorker(self.controller,max_long_side=max_long_side,game_name=self.game_name_override,exe_aliases=self.prefs.exe_aliases);self.thread=QThread(self)
             self.worker.moveToThread(self.thread);self.thread.started.connect(self.worker.initialize)
             self.command.connect(self.worker.command,Qt.QueuedConnection);self.worker.changed.connect(self.apply_state);self.worker.windows.connect(lambda rows:self.menu.set_windows(rows,self.state.get('target')))
             self.worker.closed.connect(self.finish_quit);self.thread.start()
@@ -161,6 +161,7 @@ class TrayApp(QObject):
             dialog.game_name_requested.connect(self.ask_game_name);dialog.game_name_chosen.connect(self.set_game_name)
             dialog.exe_alias_removed.connect(self.remove_exe_alias);dialog.folder_requested.connect(lambda:self.action('folder'))
             dialog.phone_remote_chosen.connect(self.set_phone_remote);dialog.phone_token_requested.connect(self.rotate_phone_token)
+            dialog.sound_cues_chosen.connect(self.set_sound_cues)
         if self.phone is not None:self.phone.refresh_ip()   # the PC may have changed networks since the server started
         if self.ffmpeg_probe is None:   # ffmpeg -version/-encoders can take seconds; never block hotkeys on it
             self.ffmpeg_probe=threading.Thread(target=lambda:self.ffmpeg_found.emit(*self.find_ffmpeg()),name='ffmpeg-probe',daemon=True);self.ffmpeg_probe.start()
@@ -217,6 +218,12 @@ class TrayApp(QObject):
         try:phone.start()
         except OSError as error:self.phone_error=f'폰 리모컨을 켜지 못했어요 (포트 {self.prefs.phone_remote_port}): {error}';return
         self.phone=phone;self.phone_error='';phone.set_status(self.state)
+    def play_cue(self,name):
+        """SessionController's sound player, called on the I/O thread; reads the switch at call time so a settings change applies at once."""
+        from .sound_cues import play
+        return play(name,enabled=self.prefs.sound_cues,demo=self.demo)
+    def set_sound_cues(self,on):
+        self.prefs.set_sound_cues(on);self.save_prefs();self.apply_state(self.state)
     def refresh_menu_qr(self):
         """The PC may have changed networks since the server started; the menu QR follows, like the settings window."""
         if self.phone is not None:self.phone.refresh_ip();self.menu.set_phone_url(self.phone.url())

@@ -20,6 +20,7 @@ AUTO_NAME='자동 (exe 이름)'
 FIXED_HOTKEYS=((1,'재개','Ctrl+Shift+F9','긴급 정지 뒤에만'),(3,'지금 구간 버리기','Ctrl+Shift+F11','저장하지 않음'),
     (4,'긴급 정지','Ctrl+Shift+F12','AI 실행도 멈춤'))
 HOTKEY_FAILED='등록 실패 · 다른 앱이 사용 중'
+SOUND_CUES_NOTE='시작(올라가는 음) / 종료(내려가는 음) · 녹음에는 포함되지 않습니다.'
 KILL_NOTE='AI가 실행 중일 때는 녹화 키({key})가 긴급 정지로 동작합니다.'
 PHONE_NOTE=("한 번 QR을 찍고 브라우저에서 '홈 화면에 추가'를 해 두면 다음부터 아이콘으로 바로 열려요. "
     "처음 켤 때 Windows 방화벽 창이 뜨면 '개인 네트워크'만 허용하세요. PC 주소(IP)가 바뀌면 QR을 다시 찍으세요. "
@@ -159,6 +160,7 @@ class SettingsDialog(QDialog):
     folder_requested=Signal()
     phone_remote_chosen=Signal(bool)
     phone_token_requested=Signal()
+    sound_cues_chosen=Signal(bool)
     def __init__(self,parent=None,capture_api=None):
         super().__init__(parent);self.setObjectName('settings');self.setWindowTitle(TITLE);self.setModal(False)
         self.capture_api=capture_api;self.capture_excluded=False;self.capture_error=''   # capture_api: native.NativeUiApi seam for tests
@@ -205,6 +207,8 @@ class SettingsDialog(QDialog):
     def build_record(self):
         self.heading('기록','화면·입력과 함께 남길 것을 고릅니다.')
         for i,field in enumerate(FIELDS):self.row(MODE_TITLES[field],self.choice(field,MODES[field]),field,first=i==0)
+        self.sound_choice=Choice({'off':'끔','on':'켬'});self.sound_choice.picked.connect(lambda value:self.sound_cues_chosen.emit(value=='on'))
+        self.row('녹화 시작/끝 알림음',self.sound_choice,'sound_cues')
     def build_input(self):
         self.heading('단축키·입력')
         key=QWidget();line=QHBoxLayout(key);line.setContentsMargins(0,0,0,0);line.setSpacing(10)
@@ -267,6 +271,8 @@ class SettingsDialog(QDialog):
         for field,c in self.choices.items():c.set_value(getattr(prefs,field).value)
         for field in FIELDS:self.help[field].setText(MODES[field][getattr(prefs,field).value][1])
         if info.cli_record_audio and prefs.mic.value=='off':self.help['mic'].setText('--record-audio로 실행 중이라 이번 실행 동안 마이크 WAV를 저장합니다. 설정값은 끔으로 남습니다.')
+        self.sound_choice.set_value('on' if prefs.sound_cues else 'off')
+        self.help['sound_cues'].setText(SOUND_CUES_NOTE if prefs.sound_cues else '알림음 없이 녹화합니다.')
         self.help['side_button_record'].setText(SIDE_BUTTON_MODES[prefs.side_button_record.value][1])
         key=record_key_name(prefs.record_key);self.record_keycap.set_text(key)
         self.help['record_key'].setText('다른 앱이 이 키를 쓰고 있어 등록하지 못했어요. 다른 키로 바꿔 주세요.' if info.record_key_failed else '게임에서 쓰지 않는 키 하나로 녹화를 시작하고, 다시 누르면 저장합니다.')

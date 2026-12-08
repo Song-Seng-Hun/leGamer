@@ -97,8 +97,10 @@ class SubtitleState:
 class SessionController:
     """Sync methods belong to one I/O worker. GUI may set the Emergency Event."""
     """Default target is the leftmost monitor's full screen (`target_kind='monitor'`); select_target switches to one window."""
-    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep,feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=False,observer_factory=None,action_format='action-v1',record_game_audio=False,game_audio_factory=None,motion=None):
+    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=0.0,sleep_fn=time.sleep,feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=False,observer_factory=None,action_format='action-v1',record_game_audio=False,game_audio_factory=None,motion=None,sound_player=None):
+        """`sound_player(name)` plays the 'start'/'stop' chime (TrayApp passes one gated by prefs); None stays silent."""
         if action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
+        self.sound_player=sound_player
         self.action_format=action_format;self.motion=motion;self.record_game_audio=bool(record_game_audio);self.game_audio_factory=game_audio_factory;self.game_audio=None
         self.output_dir=output_dir;self.backend=backend;self.monitor_backend=monitor_backend;self.clock_factory=clock_factory;self.session_factory=session_factory
         self.executor=executor;self.auto_game_dir=auto_game_dir;self.auto_game_delay_s=float(auto_game_delay_s);self.sleep_fn=sleep_fn
@@ -151,6 +153,7 @@ class SessionController:
         from ..capture.backend import QPCClock
         if self.target_kind=='monitor':
             from ..capture.monitor import leftmost_monitor
+            cue_error=self._cue('start')   # before the auto-game delay, so the confirmation is immediate
             if self.auto_game_dir and self.auto_game_delay_s>0:self.sleep_fn(self.auto_game_delay_s)
             monitor=leftmost_monitor(self.monitor_backend.monitors());handle=monitor.handle;backend=self.monitor_backend
             capture_root=self._resolve_root(None,monitor_rect=(monitor.left,monitor.top,monitor.right,monitor.bottom))
@@ -159,6 +162,7 @@ class SessionController:
             if self.target is None:raise ValueError('select a target window')
             selected=self.backend.status(self.target)
             if not selected.valid or selected.pid!=self.target_pid:raise ValueError('selected window was replaced; select it again')
+            cue_error=self._cue('start')
             handle=self.target;backend=self.backend;capture_root=self._resolve_root(selected.pid);factory=self.session_factory or UiCaptureSession
         clock=(self.clock_factory or QPCClock)()
         try:
@@ -186,12 +190,19 @@ class SessionController:
             self.active_game_name=Path(capture_root).name
             self._feedback_start(capture_root)
             self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.score_hud=None;self.status=TrayStatus.RECORDING
-            self._audio_start(clock)
+            if cue_error:self.notice=cue_error
+            self._audio_start(clock)   # the start chime has already finished: it never reaches the mic WAV
             self._game_audio_start(clock)
         except BaseException as error:
-            try:self.stop()
+            try:self.stop(cue=False)
             finally:self.status=TrayStatus.ERROR;self.error=str(error)
             raise
+    def _cue(self,name):
+        """Play a chime; a failed one is reported as notice text, never fails the recording."""
+        if self.sound_player is None:return ''
+        try:self.sound_player(name)
+        except (OSError,RuntimeError) as error:return f'알림음 재생 실패: {error}'
+        return ''
     def _close_observer(self):
         if self.observer is not None:
             # Keep the reference on failed teardown so stop() can retry it.
@@ -261,7 +272,8 @@ class SessionController:
         from ..capture.monitor import BLACK_REASON
         if self.session.discontinuity==BLACK_REASON:self.notice=BLACK_NOTICE   # kept until the next start: one plain line, not a flood
         self.last_drop_count=self.session.drop_count;self.last_segments=getattr(self.session,'committed_count',self.session.segment_index)
-    def stop(self):
+    def stop(self,*,cue=True):
+        """The stop chime plays only after an open session was sealed cleanly (mic and game audio closed); idle and error stops stay silent."""
         session=self.session
         try:
             try:
@@ -282,7 +294,9 @@ class SessionController:
                 finally:self._close_observer()
         except BaseException as error:
             self.status=TrayStatus.ERROR;self.error=str(error);raise
-        else:self.status=TrayStatus.IDLE
+        else:
+            self.status=TrayStatus.IDLE
+            if session is not None and cue:self.notice=self._cue('stop') or self.notice
         finally:
             if session is not None:
                 self.last_drop_count=session.drop_count;self.last_segments=getattr(session,'committed_count',session.segment_index)
@@ -303,7 +317,7 @@ class SessionController:
                 if self.session.segment is not None:
                     self.session.segment.close();self.session.segment=None
             finally:
-                try:self.stop()
+                try:self.stop(cue=False)
                 finally:self.status=TrayStatus.ERROR;self.error=str(error)
             raise
         finally:
