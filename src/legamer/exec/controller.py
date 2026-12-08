@@ -27,7 +27,9 @@ class IntentBinding:
 
 class SafeExecutionController:
     def __init__(self,binding,*,backend,clock,driver,allow_os_input=False,state=None,allowed=None,
-                 ledger=None,effect_callback=None,max_lateness_ms=30,autostart=False):
+                 ledger=None,effect_callback=None,max_lateness_ms=30,autostart=False,timing_policy="strict"):
+        if timing_policy not in ('strict','live_suffix'):raise ValueError('unknown timing policy')
+        self.timing_policy=timing_policy;self.last_rejection=None;self.last_rejection_transient=False
         if type(max_lateness_ms) is not int or max_lateness_ms<0:raise ValueError('invalid lateness budget')
         if binding.action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
         self.is_v2=binding.action_format=='action-v2';self.channels=CHANNELS_V2 if self.is_v2 else CHANNELS
@@ -179,7 +181,8 @@ class SafeExecutionController:
         with self.lock:
             if obs_id!=self.core.obs_id:
                 self.core.obs_id=obs_id;self._cancel('stale_obs')
-    def submit(self,chunk):
+    def submit(self,chunk,*,skipped_prefix=False):
+        self.last_rejection=None;self.last_rejection_transient=False
         if type(chunk) is not (ActionChunkV2 if self.is_v2 else ActionChunk):
             with self.lock:self._cancel('invalid_proposal')
             return False
@@ -204,7 +207,11 @@ class SafeExecutionController:
                 except ActionConflict as error:reason='disallowed_channel' if 'unsupported channel' in str(error) else str(error)
             if reason is not None:
                 self._record('accepted',chunk.chunk_id,accepted=False,reason=reason)
-                if reason!='dry_run':self._cancel(reason)
+                self.last_rejection=reason
+                legality=any(reason.startswith(prefix) for prefix in ('click requires released channel:', 'tap pending:', 'modifier release pending', 'cannot release foreign hold', 'ambiguous modifier tap chord'))
+                transient=self.timing_policy=='live_suffix' and (reason=='late_chunk' or (skipped_prefix and legality))
+                self.last_rejection_transient=transient
+                if reason!='dry_run' and not transient:self._cancel(reason)
                 return False
             self.core.submit(chunk);self.active_id=chunk.chunk_id
             self._record('accepted',chunk.chunk_id,accepted=True);return True

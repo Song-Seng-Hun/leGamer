@@ -43,17 +43,17 @@ The current observation decision is model-start time, with the original capture
 decision retained. Frame capture/availability and actuator sampled time remain
 distinct; none is replaced by production time. State older than deadman is refused.
 
-Every forecast microstep is anchored at observation_capture_ns + k*50ms. A 35ms
+Every forecast microstep is anchored at observation_capture_ns + k*50ms. Strict mode's 35ms
 submission lead allows Windows host scheduling while preserving the original
 deadline. The whole accepted future suffix is queued once into the existing
 SafeExecutionController; its tick owns20Hz execution. The async loop does not
 resubmit each microstep at its deadline. Runtime step counters/events count
 scheduled steps; confirmed submissions remain the execution receipt ledger.
 Custom async actuator backends must implement submit_plan (phase-bound suffix);
-execute_step remains a compatibility API for direct single-step callers. Expired motion-only prefixes are discarded. If an expired prefix
+execute_step remains a compatibility API for direct single-step callers. In strict mode, expired motion-only prefixes are discarded. If an expired prefix
 contains a button/wheel/text edge, horizon is exhausted, or the deadline is missed,
 the runtime stops and performs owned cleanup. It never shifts stale t0 to now.
-This deliberately prefers a stop over a changed drag/button history. It can stop
+Strict mode deliberately prefers a stop over a changed drag/button history. It can stop
 frequently if a model puts every edge in t0 or is slower than its horizon; train
 and benchmark a suitable future horizon before native deployment. No 20Hz timing
 guarantee is inferred from fake tests.
@@ -63,10 +63,10 @@ executor. They use the current readout memory and do not ingest future vision,
 advance the actual central state or commit their own output. The next actual
 observation is the only owner of the live state advance. Training supervises
 the coarse anchor, teacher-anchor residual, raw observed/capable channels and
-wheel at the dataset's valid horizon steps. The hand's current MotionSpec is
-explicitly +/-256; recordings declaring a wider range are rejected rather than
-silently reinterpreted or clipped. This needs a separate explicit migration or
-head-range change before those datasets can train this backend.
+wheel at the dataset's valid horizon steps. The hand's default MotionSpec remains
++/-256. A policy explicitly constructed for a wider MotionSpec trains those
+recordings using its matching head layout; mismatched ranges reject without
+reinterpretation or clipping. See the wide-range contract below.
 
 ## Goals, artifacts and audio
 
@@ -113,14 +113,50 @@ No real OS input is injected by the tests. The Qt event loop owns GUI updates;
 Capture/Model/Actuator remain the existing three spawn processes.
 
 
-### Strict phase limitation
+### Live timing policy
 
-The explicit strict-future policy always discards t0 after capture. A button,
-wheel or text edge in that expired prefix stops the runtime; it cannot be moved
-to now while preserving the original timing claim. This is the brief's allowed
-fail-closed branch, not a claim that an arbitrary old or newly trained policy is
-playable. In particular a policy that emits all clicks at t0 needs a separately
-defined future-action training/timing contract before real native use. No such
-performance/timing experiment or target reinterpretation is included here.
-Real controller tests verify35ms future enqueue with a fake clock/driver;
-Windows timer jitter, live games and actual physical effects remain unverified.
+`runtime.timing_policy` in the async JSON config selects `strict` (default,
+original fail-closed behavior,35ms lead) or `live_suffix` (use for live scheduling,
+15ms lead). `runtime.plan_lead_ms` overrides the selected default; integer1..49.
+For example `{"timing_policy":"live_suffix","plan_lead_ms":15}` under `runtime`.
+Deadlines remain capture+k*50ms:30ms inference plus15ms lead selects offset1;
+no stale t0 is moved to now. AsyncConfig is the runtime timing owner and forwards
+its policy through the actuator's `configure_timing(policy)` startup handshake.
+SafeActuatorBackend supports it; wrappers must delegate it or live startup
+refuses rather than silently running a strict controller. Direct controllers stay strict
+unless constructed with `timing_policy='live_suffix'`.
+
+live_suffix drops expired prefix steps (including button/wheel/text edges),
+reports `skipped_expired_edges` in phase telemetry, and validates the suffix
+against actual held/owned state. It never invents or replays discarded events.
+A whole expired horizon emits `expired_horizon_dropped`; late enqueue or
+post-skip legality conflicts emit `plan_dropped`. Legality drops require an
+actual discarded edge, not only a nonzero phase. The controller owns the
+transient classification, exposed by `last_rejection_transient` on the backend.
+These drops do not refresh the
+400ms deadman or cancel the previously accepted plan. Scheduled executor ticks
+that stall beyond their lateness budget still stop. STOP/takeover,lease,geometry,
+capability/MotionSpec/binding/observation errors,bounds,driver/receipt/cleanup
+errors remain terminal. Missed clicks are possible: quality and real Windows
+timer behavior still require live validation. Tests use fake clocks/drivers.
+
+### Motion range and masked observations
+
+UnifiedPlatonPolicy accepts an explicit MotionSpec; profiles must match. Default
+(256,256)/uniform9 preserves the81-anchor model and32px residuals. A range above
+256 automatically selects multiscale13 (169 anchors); explicit `anchor_layout`
+can override it. `(768,448)` preserves per-axis units and is not a frame resize.
+Action config and MotionSpec are pinned in learned checkpoint metadata; a range
+or layout mismatch rejects load. Old v3 metadata missing both new config fields
+loads only into the exact default256/uniform9 model. Larger heads need their own
+trained weights; this is not an implicit old-head conversion. The legacy
+checkpoint recipe's35ms lead records its original strict producer contract;
+live timing selection is a host scheduling override, not learned weights.
+
+Stateful training burns in with no-grad+detach. Masked/zero-weight observations
+inside a supervised chunk advance features with autograd and no detach, so the
+next supervised row can backpropagate through them. An all-unsupervised chunk
+raises `ValueError` before backward.
+Trailing masked observations after the last supervised row use no-grad+detach.
+Explicit anchor-layout overrides are currently available on the direct policy
+constructor; `from_checkpoint` selects the layout automatically from MotionSpec.

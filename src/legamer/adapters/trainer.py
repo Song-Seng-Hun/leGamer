@@ -229,16 +229,20 @@ class MixedGameTrainer:
         self.policy.reset_memory('episode_start')
         self.optimizer.zero_grad(set_to_none=True)
         rows,warm_count=self._ordered_samples()
-        game,sample=next((g,s) for g,s in reversed(rows) if s.get('quality_weight',1.)>0 and s['action_loss_mask'].any())
+        selected=next(((i,g,s) for i,(g,s) in reversed(list(enumerate(rows))) if i>=warm_count and s.get('quality_weight',1.)>0 and s['action_loss_mask'].any()),None)
+        if selected is None:raise ValueError('ordered chunk has no supervised step')
+        last_supervised,game,sample=selected
         def chunk_loss():
             losses=[]
             # memory_chunk owns TBPTT; lifecycle still resets source/epoch discontinuities.
             from contextlib import nullcontext
             with self.policy.memory_chunk() if hasattr(self.policy,'memory_chunk') else nullcontext():
                 for i,(_,item) in enumerate(rows):
-                    if i<warm_count or item.get('quality_weight',1.)<=0 or not item['action_loss_mask'].any():
+                    if i<warm_count or i>last_supervised:
                         with torch.no_grad():self.policy.features(item)
                         self.policy.detach_memory()
+                    elif item.get('quality_weight',1.)<=0 or not item['action_loss_mask'].any():
+                        self.policy.features(item)  # Preserve in-chunk autograd through unsupervised observations.
                     else:losses.append(compute_joint_step_loss(self.policy,item,recon_weight=self.recon_weight,quality_weight=item.get('quality_weight',1.0)))
             if not losses:raise ValueError('ordered chunk has no supervised step')
             return {key:torch.stack([v[key] for v in losses]).mean() for key in ('loss','action_loss','recon_loss','weighted_policy_loss')+ (('talk_loss',) if all('talk_loss' in v for v in losses) else ())}

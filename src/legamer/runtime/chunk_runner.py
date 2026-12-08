@@ -108,15 +108,19 @@ def rollout_chunked(env,predict_chunk,*,max_steps=16,commit_prefix=4,episode_id=
     return dict(success=success,false_clicks=false,stuck_holds=sum(ex.held),rejected=rejected,trace=trace,latencies_ms=timings,**controller.stats())
 
 
-def plan_phase(proposal,observation_capture_ns,now_ns,*,deadman_ms=400,lead_ns=35_000_000):
+def plan_phase(proposal,observation_capture_ns,now_ns,*,deadman_ms=400,lead_ns=None,timing_policy="strict",plan_lead_ms=None):
     """Return future suffix index/deadline; never move t0 to dispatch time.
 
-    A skipped button/wheel edge could alter later legality, so stop rather than
-    replay or invent that history. Expired motion-only prefixes can be discarded.
+    Strict rejects lost edges. live_suffix discards them; the executor validates
+    the suffix against actual held/owned state. No missed edge is replayed.
     """
+    if timing_policy not in ('strict','live_suffix'):raise ValueError('unknown timing policy')
+    if plan_lead_ms is not None and (type(plan_lead_ms) is not int or not 0<plan_lead_ms<50):raise ValueError('plan_lead_ms must be integer1..49')
+    if lead_ns is not None and plan_lead_ms is not None:raise ValueError('choose one lead unit')
+    if lead_ns is None:lead_ns=(plan_lead_ms if plan_lead_ms is not None else (35 if timing_policy=='strict' else 15))*1_000_000
     if any(type(v) is not int or v<0 for v in (observation_capture_ns,now_ns,lead_ns)) or now_ns<observation_capture_ns:raise ValueError('invalid plan clock')
     if now_ns-observation_capture_ns>=deadman_ms*1_000_000:raise ValueError('stale_observation')
     offset=max(0,(now_ns+lead_ns-observation_capture_ns+49_999_999)//50_000_000)
     if offset>=proposal.commit_prefix:raise ValueError('expired_horizon')
-    if any(any(s.commands) or s.wheel_y or s.text for s in proposal.steps[:offset]):raise ValueError('expired_action_edge')
+    if timing_policy=='strict' and any(any(s.commands) or s.wheel_y or s.text for s in proposal.steps[:offset]):raise ValueError('expired_action_edge')
     return offset,observation_capture_ns+offset*50_000_000

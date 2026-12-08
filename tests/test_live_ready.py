@@ -1,0 +1,183 @@
+"""Live stale-suffix handling uses fake drivers/clocks only."""
+from dataclasses import replace
+import copy,json
+import numpy as np
+import pytest
+from legamer.runtime.chunk_runner import plan_phase
+from legamer.runtime.async_pipeline import AsyncConfig
+from legamer.core.action_v2 import ActionChunkV2,ActionStepV2,MotionSpec
+from test_action_v2_execution import setup,chunk,cmds
+
+def test_policy_leads_edges_and_horizon():
+    p=ActionChunkV2('p',tuple(ActionStepV2(str(i),i*50,commands=cmds('F5',1) if i==0 else (0,)*112) for i in range(4)),4,capabilities=(True,)*112)
+    assert AsyncConfig().plan_lead_ms==35 and AsyncConfig(timing_policy='live_suffix').plan_lead_ms==15
+    assert plan_phase(p,0,30_000_000,timing_policy='live_suffix')==(1,50_000_000)
+    with pytest.raises(ValueError,match='expired_action_edge'):plan_phase(p,0,30_000_000)
+    with pytest.raises(ValueError,match='expired_horizon'):plan_phase(p,0,190_000_000,timing_policy='live_suffix')
+    for lead in (0,50,True,1.5):
+        with pytest.raises(ValueError):AsyncConfig(plan_lead_ms=lead)
+    with pytest.raises(ValueError):AsyncConfig(timing_policy='invented')
+
+def test_transient_late_preserves_previous_plan_and_hard_gates():
+    for mode in ('strict','live_suffix'):
+        c,b,t,d,m=setup();c.timing_policy=mode
+        try:
+            assert c.submit(chunk(m,ActionStepV2('future',0),start=100))
+            queued=list(c.core._queue);t.ms=10
+            assert not c.submit(chunk(m,ActionStepV2('late',0),name='late'))
+            assert c.last_rejection=='late_chunk'
+            assert c.stop_event.is_set()==(mode=='strict')
+            if mode=='live_suffix':
+                assert c.core._queue==queued
+                bad=replace(chunk(m,ActionStepV2('bad',0),start=20),obs_id='wrong')
+                assert not c.submit(bad) and c.stop_event.is_set() and c.reason=='stale_obs'
+        finally:c.close()
+
+def test_skip_legality_only_rejects_suffix_and_still_blocks_out_of_bounds():
+    c,b,t,d,m=setup();c.timing_policy='live_suffix'
+    try:
+        c.core.held[0]=True;c.core.owned[0]=True
+        bad=chunk(m,ActionStepV2('click',0,commands=(3,)+(0,)*111),start=50)
+        assert not c.submit(bad,skipped_prefix=True)
+        assert not c.stop_event.is_set() and c.last_rejection.startswith('click requires released')
+        assert not c.submit(chunk(m,ActionStepV2('outside',0,dx=-256.),start=50),skipped_prefix=True)
+        assert c.reason=='out_of_bounds' and c.stop_event.is_set()
+    finally:c.close()
+
+def test_wide_policy_loss_checkpoint_and_mismatch():
+    import torch
+    from test_align3 import make_policy,sample
+    from legamer.adapters.hnets import UnifiedPlatonPolicy
+    p0=make_policy();p=UnifiedPlatonPolicy(p0.lm,vision_cfg=p0.vision.cfg,motion=MotionSpec(axis_range=(768.,448.)),realtime_accel='off')
+    assert p.action.cfg.anchor_layout=='multiscale13' and p.action.anchors.shape==(169,2)
+    s=sample();s['motion']=MotionSpec(axis_range=(768.,448.));s['target_steps']=tuple(replace(x,dx=650.,dy=-400.) for x in s['target_steps'])
+    loss=p.loss(s)['loss'];assert torch.isfinite(loss);loss.backward()
+    assert p.action.residual_head.weight.grad is not None
+    p.training_capabilities=(True,)*112;payload=p.checkpoint_payload()
+    assert payload['metadata']['action_config']['motion_axis_range']==[768.,448.]
+    assert payload['metadata']['action_config']['anchor_layout']=='multiscale13'
+    p.load_policy_checkpoint(payload)
+    bad=copy.deepcopy(payload);bad['metadata']['action_config']['anchor_layout']='uniform9'
+    with pytest.raises(ValueError,match='mismatch'):p.load_policy_checkpoint(bad)
+    with pytest.raises(ValueError,match='mismatch'):p0.load_policy_checkpoint(payload)
+    p0.training_capabilities=(True,)*112;legacy=p0.checkpoint_payload()
+    legacy['metadata']['action_config'].pop('motion_axis_range');legacy['metadata']['action_config'].pop('anchor_layout')
+    p0.load_policy_checkpoint(legacy)
+
+def test_masked_middle_row_retains_tbptt_gradient(monkeypatch):
+    import torch
+    import legamer.adapters.trainer as mod
+    class Policy(torch.nn.Module):
+        def __init__(self):
+            super().__init__();self.w=torch.nn.Parameter(torch.tensor(2.));self.lm=torch.nn.Linear(1,1).requires_grad_(False);self.successful_updates=0
+        def reset_memory(self,*a):self.h=torch.tensor(0.)
+        def features(self,item):self.h=self.h+self.w*item['x']
+        def detach_memory(self):self.h=self.h.detach()
+    p=Policy();t=object.__new__(mod.MixedGameTrainer);t.policy=p;t.optimizer=torch.optim.SGD([p.w],lr=0.);t.use_cuda=False;t.grad_clip=100.;t.use_quality_weights=False;t.recon_weight=0.
+    rows=[dict(x=1.,action_loss_mask=np.array([True])),dict(x=3.,action_loss_mask=np.array([False])),dict(x=0.,action_loss_mask=np.array([True]))]
+    t._ordered_samples=lambda:([('g',s) for s in rows],0)
+    def loss(policy,item,**kw):
+        policy.features(item);v=policy.h
+        return dict(loss=v,action_loss=v,recon_loss=v*0,weighted_policy_loss=v)
+    monkeypatch.setattr(mod,'compute_joint_step_loss',loss)
+    t.train_step();assert p.w.grad.item()==pytest.approx(2.5)
+    t._ordered_samples=lambda:([('g',rows[1])],0)
+    with pytest.raises(ValueError,match='no supervised'):t.train_step()
+
+@pytest.mark.parametrize('case',['expired','late_chunk','click requires released channel: LMB','hard','stale_instruction'])
+def test_actuator_drops_do_not_refresh_or_starve_deadman(monkeypatch,case):
+    import queue,threading
+    from types import SimpleNamespace
+    import legamer.runtime.async_pipeline as ap
+    from legamer.core.codec import encode_chunk
+    from legamer.core.action_v2 import ActionStateV2
+    now=[190_000_000 if case=='expired' else 30_000_000]
+    monkeypatch.setattr(ap.time,'monotonic_ns',lambda:now[0])
+    monkeypatch.setattr(ap,'_actuator_snapshot',lambda b:SimpleNamespace(to_dict=lambda:{}))
+    p=ActionChunkV2('p',tuple(ActionStepV2(str(i),i*50,commands=cmds('F5',1) if i==0 else (0,)*112) for i in range(4)),4,capabilities=(True,)*112)
+    payload=json.dumps(dict(chunk=encode_chunk(p),instruction_version=0,goal_text='',produced_ns=10_000_000,state_sampled_ns=0,state_valid=True,deployment_contract=None,observation_capture_ns=0,frame_seq=1,target_version='runtime')).encode()
+    class Slot:
+        def read(self,after=0):
+            if after>=3:now[0]+=400_000_000  # Bound a broken no-tick implementation too.
+            data=json.loads(payload);capture=max(0,now[0]-(190_000_000 if case=='expired' else 30_000_000))
+            data.update(observation_capture_ns=capture,produced_ns=capture+10_000_000)
+            return after+1,json.dumps(data).encode()
+        def write(self,data):pass
+    class Backend:
+        last_rejection=case if case!='hard' else 'out_of_bounds'
+        last_rejection_transient=case!='hard'
+        def state(self):return ActionStateV2()
+        def submit_plan(self,*a,**kw):return False
+        ticks=0
+        def tick(self):self.ticks+=1;now[0]+=200_000_000;return True
+        def stop(self,reason):self.reason=reason
+    b=Backend();stop=threading.Event();ready=threading.Event();ready.set();events=queue.Queue()
+    if case=='hard':
+        with pytest.raises(RuntimeError,match='rejected plan'):ap._actuator_loop(b,AsyncConfig(timing_policy='live_suffix'),(None,Slot(),Slot()),stop,ready,events,[0]*4)
+        return
+    slots=(None,Slot(),Slot())
+    if case=='stale_instruction':
+        slots=(*slots,object());monkeypatch.setattr(ap,'_instruction',lambda *a:dict(goal_text='new',instruction_version=2))
+    ap._actuator_loop(b,AsyncConfig(timing_policy='live_suffix'),slots,stop,ready,events,[0]*4)
+    assert stop.is_set() and b.reason=='deadman' and b.ticks==2
+    kinds=[v['kind'] for v in list(events.queue)]
+    assert ('expired_horizon_dropped' if case=='expired' else 'stale_instruction' if case=='stale_instruction' else 'plan_dropped') in kinds
+
+@pytest.mark.parametrize('edge',[False,True])
+def test_real_suffix_backend_only_drops_legality_when_edges_were_skipped(edge):
+    from legamer.runtime.async_backends import SafeActuatorBackend
+    c,b,t,d,m=setup();c.timing_policy='live_suffix'
+    try:
+        c.core.held[0]=True;c.core.owned[0]=True
+        backend=object.__new__(SafeActuatorBackend);backend.controller=c
+        p=chunk(m,ActionStepV2('skip',0,commands=cmds('F5',1) if edge else (0,)*112),ActionStepV2('illegal',50,commands=(3,)+(0,)*111))
+        assert not backend.submit_plan(p,anchor_ms=0,start_index=1)
+        assert backend.last_rejection_transient==edge
+        assert c.stop_event.is_set()==(not edge)
+    finally:c.close()
+
+def test_child_configures_actual_safe_actuator_and_rejects_unconfigured_wrapper(monkeypatch):
+    import queue,threading
+    from types import SimpleNamespace
+    import legamer.runtime.async_pipeline as ap
+    from legamer.runtime.async_backends import SafeActuatorBackend
+    from legamer.exec.controller import IntentBinding
+    from test_step4 import Backend
+    import legamer.capture.backend as cap
+    monkeypatch.setattr(cap,'Win32Backend',Backend)
+    checked=[]
+    def loop(backend,*args):checked.append(backend.controller.timing_policy)
+    monkeypatch.setattr(ap,'_actuator_loop',loop)
+    spec=ap.BackendSpec(SafeActuatorBackend,dict(binding=vars(IntentBinding(123,42,Backend().state.geometry,'f0',10**12))))
+    stop=threading.Event();ack=threading.Event();events=queue.Queue()
+    ap._child('actuator',spec,AsyncConfig(timing_policy='live_suffix'),(),stop,threading.Event(),ack,events,[0]*4)
+    assert checked==['live_suffix'] and ack.is_set() and not any(v['kind']=='error' for v in events.queue)
+    class Wrapper:
+        def stop(self,reason):pass
+        def close(self):return True
+    events=queue.Queue()
+    ap._child('actuator',ap.BackendSpec(Wrapper),AsyncConfig(timing_policy='live_suffix'),(),threading.Event(),threading.Event(),threading.Event(),events,[0]*4)
+    assert any('configure_timing' in v.get('message','') for v in events.queue)
+
+def test_real_platon_middle_mask_keeps_gradient_burnin_and_tail_do_not(monkeypatch):
+    import torch
+    from test_align3 import make_policy,sample
+    from legamer.adapters.trainer import MixedGameTrainer
+    p=make_policy();t=object.__new__(MixedGameTrainer);t.policy=p;t.optimizer=torch.optim.SGD([v for v in p.parameters() if v.requires_grad],lr=0.);t.use_cuda=False;t.grad_clip=100.;t.use_quality_weights=False;t.recon_weight=0.
+    rows=[]
+    for i in range(5):
+        s=sample();s['decision_ns']+=i*50_000_000;s['committed_step']=ActionStepV2('observed',0);s['action_loss_mask']=np.full(4,i in (1,3),dtype=bool);rows.append(('g',s))
+    t._ordered_samples=lambda:(rows,1)
+    original=p.features;visits=[];middle=[]
+    def observe(s):
+        result=original(s);visits.append(torch.is_grad_enabled())
+        if s['decision_ns']==rows[2][1]['decision_ns']:
+            from torch.utils._pytree import tree_leaves
+            for value in tree_leaves(p._state_bundle):
+                if torch.is_tensor(value) and value.requires_grad:value.retain_grad();middle.append(value)
+        return result
+    monkeypatch.setattr(p,'features',observe)
+    t.train_step()
+    assert visits==[False,True,True,True,False]
+    assert any(value.grad is not None and value.grad.abs().sum()>0 for value in middle)
+    assert p._state_bundle['central_memory'].grad_fn is None and not p._in_chunk

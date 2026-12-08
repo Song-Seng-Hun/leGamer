@@ -558,6 +558,13 @@ class HNetBCPolicy(nn.Module):
         metadata=payload['metadata']
         if not isinstance(metadata,dict):raise ValueError('v2 checkpoint metadata required')
         expected=self.checkpoint_metadata(metadata.get('training_capabilities'))
+        if getattr(self,'model_variant',None)=='action-v3':
+            # Old v3 snapshots predate range metadata; accept only the old exact
+            # layout/range. New snapshots must pin both fields.
+            saved_cfg=metadata.get('action_config',{})
+            if 'motion_axis_range' not in saved_cfg and 'anchor_layout' not in saved_cfg and self.action.cfg.motion_axis_range==(256.,256.) and self.action.cfg.anchor_layout=='uniform9':
+                expected['action_config'].pop('motion_axis_range')
+                expected['action_config'].pop('anchor_layout')
         if 'state_recipe' not in metadata:expected.pop('state_recipe')
         elif metadata['state_recipe'] in ('legacy-zero-v0','confirmed-prior-step-v1'):expected['state_recipe']=metadata['state_recipe']
         else:raise ValueError('unknown state conditioning recipe')
@@ -1194,7 +1201,7 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
     def __init__(self,lm,*,horizon=4,vision_cfg=None,architecture='unified_platon',with_audio=False,central_every_n_ticks=2,pen_enabled=False,
                  action_format='action-v2',action_profile='ui_client_px',motion=None,deployment_contract=None,
                  realtime_accel='auto',generate_talk=False,max_talk_bytes=8,max_center_tokens=256,vision_backend=None,
-                 num_mem_tokens=0,mem_placement='pre_center',mem_write_mode='broadcast'):
+                 num_mem_tokens=0,mem_placement='pre_center',mem_write_mode='broadcast',anchor_layout=None):
         from hnets.platon_unified import UnifiedPlatonModel
         from hnets.action_hnet_v3 import ActionHNetV3Config
         nn.Module.__init__(self)
@@ -1202,12 +1209,13 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         if realtime_accel not in ('auto','off'):raise ValueError('invalid acceleration mode')
         self.architecture=architecture;self.action_format=action_format;self.model_variant='action-v3';self.pen_enabled=pen_enabled
         self.input_profile=action_profile;self.motion=HMotion(**vars(motion)) if motion else HMotion()
-        if self.motion.profile!=action_profile or self.motion.axis_range!=(256.,256.):raise ValueError('action-v3 requires matching explicit +/-256 MotionSpec')
+        if self.motion.profile!=action_profile:raise ValueError('action-v3 requires matching explicit MotionSpec profile')
+        if anchor_layout is None:anchor_layout='multiscale13' if max(self.motion.axis_range)>256 else 'uniform9'
         self.realtime_accel=realtime_accel;self.horizon=horizon;self.frame_stack=4
         if type(generate_talk) is not bool or type(max_talk_bytes) is not int or not 0<=max_talk_bytes<=256:raise ValueError('explicit talk toggle and byte budget required')
         self.generate_talk=generate_talk;self.max_talk_bytes=max_talk_bytes
         dims=(lm.cfg.stages[0].dim,lm.cfg.stages[1].dim,lm.cfg.center.dim)
-        ac=ActionHNetV3Config(d_lv1=dims[0],d_lv2=dims[1],d_lv3=dims[2],head_dim=lm.cfg.stages[0].head_dim)
+        ac=ActionHNetV3Config(d_lv1=dims[0],d_lv2=dims[1],d_lv3=dims[2],head_dim=lm.cfg.stages[0].head_dim,motion_axis_range=tuple(self.motion.axis_range),anchor_layout=anchor_layout)
         self.core=UnifiedPlatonModel(lm.requires_grad_(False).eval(),vision_cfg=vision_cfg,action_cfg=ac,with_audio=with_audio,
             central_every_n_ticks=central_every_n_ticks,action_chunk_horizon=4,max_center_tokens=max_center_tokens,use_cuda_graph=False,pen_enabled=pen_enabled)
         self.frame_size=self.vision.cfg.img_hw;self.deployment_contract=None
@@ -1321,11 +1329,12 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         for i,row in enumerate(rows):
             if not sample['action_loss_mask'][i]:continue
             target=targets[i];dev=row['motion'].device
-            if target.text is not None or abs(target.dx)>256 or abs(target.dy)>256:raise ValueError('action-v3 target outside supported motion/text contract')
+            if target.text is not None or abs(target.dx)>self.motion.axis_range[0] or abs(target.dy)>self.motion.axis_range[1]:raise ValueError('action-v3 target outside supported motion/text contract')
             xy=torch.tensor([[target.dx,target.dy]],device=dev)
             anchor=(xy[:,None]-self.action.anchors[None]).square().sum(-1).argmin(-1)
             hidden=row['hidden'][:,0];residual=self.action.residual_head(torch.cat((hidden,self.action.anchor_embedding(anchor)),-1))
-            loss=F.cross_entropy(row['coarse_logits'][:,0],anchor)+F.smooth_l1_loss(residual/32,(xy-self.action.anchors[anchor])/32)
+            half=self.action.anchor_half[anchor]
+            loss=F.cross_entropy(row['coarse_logits'][:,0],anchor)+F.smooth_l1_loss(residual/half,(xy-self.action.anchors[anchor])/half)
             labels=torch.tensor(target.commands,device=dev).view(1,112)
             mask=torch.tensor(sample['channel_label_mask'][i],device=dev)&torch.tensor(caps,device=dev)
             ce=F.cross_entropy(row['raw_channel_logits'].reshape(-1,4),labels.flatten(),reduction='none')

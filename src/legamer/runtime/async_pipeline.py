@@ -51,6 +51,8 @@ class AsyncConfig:
     period_ns:int=FRAME_PERIOD_NS
     horizon:int=4
     deadman_ms:int=400
+    timing_policy:str="strict"
+    plan_lead_ms:int|None=None
     join_timeout_s:float=3.
     goal_text:str=''
     target_version:str='runtime'
@@ -60,6 +62,10 @@ class AsyncConfig:
     instruction_ttl_ns:int|None=None
     instruction_version:int=0
     def __post_init__(self):
+        if self.timing_policy not in ('strict','live_suffix'):raise ValueError('unknown timing policy')
+        lead=self.plan_lead_ms if self.plan_lead_ms is not None else (35 if self.timing_policy=='strict' else 15)
+        if type(lead) is not int or not 0<lead<50:raise ValueError('plan_lead_ms must be integer1..49')
+        object.__setattr__(self,'plan_lead_ms',lead)
         if any(type(x) is not int or x<1 for x in (self.width,self.height,self.horizon,self.deadman_ms)) or self.frame_stack!=4 or self.period_ns!=FRAME_PERIOD_NS or self.horizon>8:
             raise ValueError('4-frame20Hz contract and positive dimensions/horizon/deadman required')
         if not 0<self.join_timeout_s<=30:raise ValueError('bounded positive join timeout required')
@@ -273,18 +279,29 @@ def _actuator_loop(backend,config,slots,stop,ready,events,counters):
                 _emit(events,'actuator','stale_observation',capture_age_ms=(now-data['observation_capture_ns'])/1e6,produced_age_ms=(now-data['produced_ns'])/1e6)
                 backend.stop('stale_observation');stop.set();break
             live_instruction=_instruction(slots,config,now,now)
-            if len(slots)>3 and (data['instruction_version']!=live_instruction['instruction_version'] or data['goal_text']!=live_instruction['goal_text']):
-                seen=seq;_emit(events,'actuator','stale_instruction');continue
-            try:phase,phase_ns=plan_phase(proposal,data['observation_capture_ns'],now,deadman_ms=config.deadman_ms)
-            except ValueError as error:
-                _emit(events,'actuator',str(error));backend.stop(str(error));stop.set();break
-            if not backend.submit_plan(proposal,anchor_ms=(data['observation_capture_ns']+999_999)//1_000_000,start_index=phase):raise RuntimeError('actuator rejected plan')
-            current_goal=data['goal_text']
-            _emit(events,'actuator','phase',skipped=phase,anchor_ns=data['observation_capture_ns'],next_ns=phase_ns)
-            current=proposal;current_instruction=data['instruction_version'];seen=seq;last_plan=min(data['produced_ns'],data['observation_capture_ns']);counters[2]+=1
-            _emit(events,'actuator','replace',plan_seq=seq,frame_seq=data['frame_seq'],chunk_id=proposal.chunk_id)
-            for index in range(phase,proposal.commit_prefix):
-                counters[3]+=1;_emit(events,'actuator','step',status='scheduled',chunk_id=proposal.chunk_id,step_id=proposal.steps[index].step_id,index=index,scheduled_ns=data['observation_capture_ns']+index*config.period_ns,observation_capture_ns=data['observation_capture_ns'])
+            stale_instruction=len(slots)>3 and (data['instruction_version']!=live_instruction['instruction_version'] or data['goal_text']!=live_instruction['goal_text'])
+            phase=None
+            if stale_instruction:_emit(events,'actuator','stale_instruction')
+            else:
+                try:phase,phase_ns=plan_phase(proposal,data['observation_capture_ns'],now,deadman_ms=config.deadman_ms,timing_policy=config.timing_policy,plan_lead_ms=config.plan_lead_ms)
+                except ValueError as error:
+                    if str(error)=='expired_horizon' and config.timing_policy=='live_suffix':
+                        _emit(events,'actuator','expired_horizon_dropped')
+                    else:
+                        _emit(events,'actuator',str(error));backend.stop(str(error));stop.set();break
+            if phase is not None and not backend.submit_plan(proposal,anchor_ms=(data['observation_capture_ns']+999_999)//1_000_000,start_index=phase):
+                reason=getattr(backend,'last_rejection',None)
+                if config.timing_policy=='live_suffix' and getattr(backend,'last_rejection_transient',False) is True:
+                    _emit(events,'actuator','plan_dropped',reason=reason);phase=None
+                else:raise RuntimeError('actuator rejected plan')
+            if phase is not None:
+                current_goal=data['goal_text']
+                _emit(events,'actuator','phase',skipped=phase,skipped_expired_edges=sum(bool(any(s.commands) or s.wheel_y or s.text) for s in proposal.steps[:phase]),anchor_ns=data['observation_capture_ns'],next_ns=phase_ns)
+                current=proposal;current_instruction=data['instruction_version'];last_plan=min(data['produced_ns'],data['observation_capture_ns']);counters[2]+=1
+                _emit(events,'actuator','replace',plan_seq=seq,frame_seq=data['frame_seq'],chunk_id=proposal.chunk_id)
+                for index in range(phase,proposal.commit_prefix):
+                    counters[3]+=1;_emit(events,'actuator','step',status='scheduled',chunk_id=proposal.chunk_id,step_id=proposal.steps[index].step_id,index=index,scheduled_ns=data['observation_capture_ns']+index*config.period_ns,observation_capture_ns=data['observation_capture_ns'])
+            seen=seq  # A dropped proposal still services the prior executor queue below.
         if ready.is_set() and last_plan is None:last_plan=now
         if last_plan is not None and now-last_plan>=config.deadman_ms*1_000_000:
             _emit(events,'actuator','deadman');backend.stop('deadman');stop.set();break
@@ -303,7 +320,12 @@ def _child(role,spec,config,slots,stop,ready,cleanup_ack,events,counters,policy_
         if role=='actuator' and policy_ready is not None:
             while not policy_ready.is_set() and _running(stop):stop.wait(.003)
             if not _running(stop):return
-        backend=spec.create(**({'learned_artifact_ready':True} if role=='actuator' and armed else {}));_emit(events,role,'started')
+        internal={'learned_artifact_ready':True} if role=='actuator' and armed else {}
+        backend=spec.create(**internal);_emit(events,role,'started')
+        if role=='actuator':
+            configure=getattr(backend,'configure_timing',None)
+            if configure is not None:configure(config.timing_policy)
+            elif config.timing_policy=='live_suffix':raise ValueError('live_suffix backend must implement configure_timing')
         if role=='model' and policy_ready is not None:
             if getattr(getattr(backend,'policy',None),'pen_enabled',False):raise PermissionError('async pen execution is unavailable; use offline policy API')
             if armed:

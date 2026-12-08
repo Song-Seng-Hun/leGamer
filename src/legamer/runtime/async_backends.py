@@ -90,7 +90,7 @@ class HNetPolicyBackend:
 
 class SafeActuatorBackend:
     """Host-bound existing controller; OS arming remains an explicit constructor gate."""
-    def __init__(self,binding,*,allow_os_input=False,deployment_contract=None,learned_artifact_ready=False):
+    def __init__(self,binding,*,allow_os_input=False,deployment_contract=None,learned_artifact_ready=False,timing_policy="strict"):
         if type(allow_os_input) is not bool:raise ValueError('OS authority must be bool')
         if allow_os_input and learned_artifact_ready is not True:raise ValueError('native actuator requires validated learned artifact readiness')
         from ..capture.backend import Win32Backend
@@ -113,7 +113,7 @@ class SafeActuatorBackend:
         seed_type=ActionStateV2 if self.binding.action_format=='action-v2' else ActionState
         seed=seed_type(profile=self.binding.profile,cursor_uv=(meta['cursor_u'],meta['cursor_v']) if meta['cursor_valid'] else (0.,0.),cursor_visible=meta['cursor_visible'],cursor_position_valid=meta['cursor_valid'],width=observed.width,height=observed.height)
         driver=Win32SendInputDriver(hwnd=self.binding.hwnd,pid=self.binding.pid,geometry=self.binding.geometry,backend=backend,armed=True,action_format=self.binding.action_format,motion_profile='GAME_RAW_COUNTS' if self.binding.profile=='game_raw_counts' else 'UI_PIXEL') if allow_os_input is True else DryRunDriver(action_format=self.binding.action_format)
-        self.controller=SafeExecutionController(self.binding,backend=backend,clock=clock,driver=driver,allow_os_input=allow_os_input,state=seed,allowed=self.deployment_contract.capability_limits if self.deployment_contract else None)
+        self.controller=SafeExecutionController(self.binding,backend=backend,clock=clock,driver=driver,allow_os_input=allow_os_input,state=seed,allowed=self.deployment_contract.capability_limits if self.deployment_contract else None,timing_policy=timing_policy)
         self.monitor=None
         if allow_os_input:
             from ..exec.monitor import Win32TakeoverMonitor
@@ -140,7 +140,16 @@ class SafeActuatorBackend:
         start_ms=anchor_ms+origin
         chunk=replace(plan,chunk_id=f'{plan.chunk_id}:{start_ms}',steps=steps,commit_prefix=len(steps),source=binding.source,target=binding.target,
             obs_id=binding.obs_id,start_ms=start_ms,available_at_ms=min(start_ms,self.controller.clock.now_ns()//1_000_000),lease_until_ms=binding.lease_until_ms)
-        return self.controller.submit(chunk)
+        skipped_edges=any(any(s.commands) or s.wheel_y or s.text for s in plan.steps[:start_index])
+        return self.controller.submit(chunk,skipped_prefix=skipped_edges)
+
+    @property
+    def last_rejection(self):return self.controller.last_rejection
+    @property
+    def last_rejection_transient(self):return self.controller.last_rejection_transient
+    def configure_timing(self,timing_policy):
+        if timing_policy not in ('strict','live_suffix'):raise ValueError('unknown timing policy')
+        self.controller.timing_policy=timing_policy
 
     def execute_step(self,step,plan,*,start_ms):
         # Model supplies action intent only. Binding/lease remain host-owned.
