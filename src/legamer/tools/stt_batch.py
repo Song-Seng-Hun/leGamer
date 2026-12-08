@@ -1,4 +1,4 @@
-"""Sequential local mic WAV -> VAD -> STT -> optional existing goal timeline.
+"""Sequential local mic FLAC/WAV -> VAD -> STT -> optional existing goal timeline.
 
 No model/audio/ML imports, downloads or device allocation at import/dry-run.
 Backends operate on mono16k float arrays; VAD returns sample-index pairs and
@@ -39,6 +39,23 @@ def read_mic_wav(path):
     samples=np.frombuffer(raw,dtype='<i2').astype(np.float32)/32768.
     if not np.isfinite(samples).all():raise ValueError('nonfinite mic samples')
     return samples
+
+def read_mic_audio(path):
+    """New FLAC clips plus the strict legacy PCM16 WAV reader."""
+    path=Path(path)
+    if path.suffix.lower()=='.wav':return read_mic_wav(path)
+    import subprocess
+    import numpy as np
+    from ..dataset.video import ffmpeg_path,_NO_WINDOW
+    result=subprocess.run([ffmpeg_path(),'-hide_banner','-loglevel','error','-xerror','-i',str(path),'-map','0:a:0','-ar','16000','-ac','1','-f','f32le','pipe:1'],
+                          capture_output=True,timeout=120,stdin=subprocess.DEVNULL,
+                          **_NO_WINDOW)
+    if result.returncode:raise RuntimeError('FLAC decoding failed: '+result.stderr.decode('utf-8',errors='replace')[-600:])
+    if len(result.stdout)%4:raise ValueError('truncated decoded microphone audio')
+    samples=np.frombuffer(result.stdout,dtype='<f4').copy()
+    if not np.isfinite(samples).all():raise ValueError('nonfinite mic samples')
+    return samples
+
 
 def _spans(values,size):
     result=[]
@@ -185,7 +202,7 @@ def run_batch(dataset_root,*,episodes=None,vad_backend='silero',stt_backend='fas
     cfg=vad_config or VADConfig();root=Path(dataset_root).resolve();cache=Path(cache_dir).resolve()
     if not root.is_dir():raise ValueError('dataset root must exist')
     audio=_safe_folder(root,'audio');goals=_safe_folder(root,'goals') if write_goals else root/'goals';model=model or ('large-v3-turbo' if stt_backend=='faster-whisper' else 'iic/SenseVoiceSmall')
-    ids=list(dict.fromkeys(episodes)) if episodes is not None else [p.stem for p in sorted((root/'meta/episodes').glob('*.parquet')) if (audio/f'{p.stem}.wav').is_file()]
+    ids=list(dict.fromkeys(episodes)) if episodes is not None else [p.stem for p in sorted((root/'meta/episodes').glob('*.parquet')) if any((audio/f'{p.stem}{ext}').is_file() for ext in ('.flac','.wav'))]
     # Windows Arrow/CTranslate2 DLLs conflict when Arrow is loaded first.
     # Keep module import, dry-run and injected backends free of this native preload.
     if stt_backend=='faster-whisper' and not dry_run and stt_factory is None:
@@ -193,8 +210,8 @@ def run_batch(dataset_root,*,episodes=None,vad_backend='silero',stt_backend='fas
         except ImportError:pass  # FasterWhisperSTT retains its actionable dependency error.
     planned=[]
     for eid in ids:
-        origin=_marker(root,eid,dry_run=dry_run);wav=audio/f'{eid}.wav';out=audio/f'{eid}.stt.json';goal=goals/f'{eid}.parquet'
-        if wav.is_symlink() or out.is_symlink() or (write_goals and goal.is_symlink()) or not wav.is_file():raise ValueError('regular raw microphone WAV and sidecar paths required')
+        origin=_marker(root,eid,dry_run=dry_run);flac=audio/f'{eid}.flac';wav=flac if flac.exists() or flac.is_symlink() else audio/f'{eid}.wav';out=audio/f'{eid}.stt.json';goal=goals/f'{eid}.parquet'
+        if wav.is_symlink() or out.is_symlink() or (write_goals and goal.is_symlink()) or not wav.is_file():raise ValueError('regular microphone audio and sidecar paths required')
         protected=not dry_run and write_goals and overwrite and goal.exists() and _protected_goals(root,eid)
         if write_goals and not protected and (overwrite or not goal.exists()) and not dry_run:
             clock=wav.with_suffix('.json')
@@ -215,7 +232,7 @@ def run_batch(dataset_root,*,episodes=None,vad_backend='silero',stt_backend='fas
                     manifest=json.loads(out.read_text(encoding='utf8'))
                     required={'schema_version','episode_id','audio_relpath','audio_sha256','duration_ms','sample_rate','vad_backend','vad_config','stt_backend','model_name','language','status','speech_spans','segments'}
                     if not isinstance(manifest,dict) or not required.issubset(manifest):raise ValueError('incomplete existing STT manifest; use --overwrite')
-                    if manifest.get('schema_version')!='stt-batch-v1' or manifest.get('episode_id')!=eid or manifest.get('audio_relpath')!=f'audio/{eid}.wav' or manifest.get('audio_sha256')!=checksum:raise ValueError('existing STT manifest/audio mismatch; use --overwrite')
+                    if manifest.get('schema_version')!='stt-batch-v1' or manifest.get('episode_id')!=eid or manifest.get('audio_relpath')!=f'audio/{wav.name}' or manifest.get('audio_sha256')!=checksum:raise ValueError('existing STT manifest/audio mismatch; use --overwrite')
                     duration=manifest['duration_ms']
                     if type(duration) is not int or duration<0 or manifest.get('sample_rate')!=16000 or manifest.get('status') not in ('ok','silent'):raise ValueError('invalid existing STT manifest')
                     spans=manifest.get('speech_spans')
@@ -224,7 +241,7 @@ def run_batch(dataset_root,*,episodes=None,vad_backend='silero',stt_backend='fas
                     segments=_segments(manifest['segments'],0,duration*16)
                     if segments!=manifest['segments']:raise ValueError('invalid existing STT segments')
                 else:
-                    samples=read_mic_wav(wav);size=len(samples);duration=(size+15)//16;spans=[]
+                    samples=read_mic_audio(wav);size=len(samples);duration=(size+15)//16;spans=[]
                     if size and bool((samples!=0).any()):
                         if vad is None:vad=vad_factory() if vad_factory else (EnergyVAD() if vad_backend=='energy' else SileroVAD())
                         spans=_spans(vad(samples,cfg),size)
@@ -234,7 +251,7 @@ def run_batch(dataset_root,*,episodes=None,vad_backend='silero',stt_backend='fas
                             stop=min(end,at+30*16000)
                             if stt is None:stt=stt_factory(model,device,cache,language) if stt_factory else (FasterWhisperSTT if stt_backend=='faster-whisper' else SenseVoiceSTT)(model,device,cache,language)
                             segments.extend(_segments(stt(samples[at:stop]),at,stop))
-                    manifest=dict(schema_version='stt-batch-v1',episode_id=eid,audio_relpath=f'audio/{eid}.wav',audio_sha256=checksum,duration_ms=duration,sample_rate=16000,vad_backend=vad_backend,vad_config=asdict(cfg),stt_backend=stt_backend,model_name=model,language=language,status='ok' if spans else 'silent',speech_spans=[dict(start_ms=a//16,end_ms=(b+15)//16) for a,b in spans],segments=segments)
+                    manifest=dict(schema_version='stt-batch-v1',episode_id=eid,audio_relpath=f'audio/{wav.name}',audio_sha256=checksum,duration_ms=duration,sample_rate=16000,vad_backend=vad_backend,vad_config=asdict(cfg),stt_backend=stt_backend,model_name=model,language=language,status='ok' if spans else 'silent',speech_spans=[dict(start_ms=a//16,end_ms=(b+15)//16) for a,b in spans],segments=segments)
                     _atomic_manifest(out,manifest)
                 goal_status='not_requested'
                 if write_goals:
@@ -242,7 +259,7 @@ def run_batch(dataset_root,*,episodes=None,vad_backend='silero',stt_backend='fas
                     elif goal.exists() and _protected_goals(root,eid):goal_status='skipped_protected'
                     else:
                         from ..dataset.voice_goals import align_transcript_to_goals,write_episode_goals
-                        rows=align_transcript_to_goals(manifest,episode_id=eid,episode_start_ns=origin,hold_ms=hold_ms,merge_gap_ms=merge_gap_ms,audio_relpath=f'audio/{eid}.wav')
+                        rows=align_transcript_to_goals(manifest,episode_id=eid,episode_start_ns=origin,hold_ms=hold_ms,merge_gap_ms=merge_gap_ms,audio_relpath=f'audio/{wav.name}')
                         write_episode_goals(root,eid,rows);goal_status='written'
                 results.append(dict(episode_id=eid,status='skipped_existing' if reused else manifest['status'],manifest=str(out),goals=goal_status))
         finally:

@@ -21,7 +21,7 @@ screen recording itself can continue. Injected/unsupported input and geometry
 changes still invalidate supervision. These rules do not certify hook latency
 or every exclusive-fullscreen/raw-input game's event stream.
 
-The tooltip shows input capture on/off and microphone WAV activity. Supervision
+The tooltip shows input capture on/off and microphone audio activity. Supervision
 uses schema 0.4 and `window-labeled-v1`; only complete valid ticks have loss_mask
 true. Screen-only files retain their existing unlabeled format. Existing roots
 with incompatible schema/config are refused: use a fresh output/game directory
@@ -33,11 +33,11 @@ Do not rewrite old metadata to claim labels were captured.
 Effective microphone recording is `--record-audio OR mic != off`. Menu changes
 are queued to the same I/O worker and apply on the next recording start; an
 active sidecar finishes without interruption. The pending change appears in the
-tooltip. An explicit --record-audio keeps WAV enabled even if the menu says off.
+tooltip. An explicit --record-audio keeps microphone audio enabled even if the menu says off.
 
-Both existing non-off enum values currently write microphone PCM WAV files in
-`audio/<episode>.wav`. The legacy text_only value is visibly labeled “텍스트용
-WAV”: it retains audio for later STT, not immediate text-only retention. There is
+Both existing non-off enum values currently write lossless microphone FLAC files in
+`audio/<episode>.flac`. The legacy text_only value is visibly labeled “텍스트용
+FLAC”: it retains FLAC audio for later STT, not immediate text-only retention. There is
 no automatic STT, diarization, audio deletion or GPU STT during recording.
 Run the existing offline voice-goal alignment separately. System-audio and
 webcam choices remain stored preferences and do not start capture.
@@ -51,6 +51,6 @@ Tests install no global hooks or physical microphone devices. Keep
 LEGAMER_TEST_NO_OS_INPUT=1 and QT_QPA_PLATFORM=offscreen/minimal safeguards.
 CPU tests exercise native event parsers with API stubs, real capture-session
 finalization/FFmpeg, committed supervised labels and both dataset readers,
-observer lifecycle failure paths, queued mic changes and actual WAV sidecars.
+observer lifecycle failure paths, queued mic changes and actual FLAC sidecars.
 Live Win32 hooks, actual microphone hardware and a real game's focus/raw-input
 behavior remain an interactive user verification step.

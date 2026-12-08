@@ -36,12 +36,13 @@ class HttpTranscriptProvider:
         if not math.isfinite(timeout) or not 0<timeout<=120 or mode not in ('multipart','json'):raise ValueError('invalid HTTP timeout/mode')
         self.url=url;self.timeout=timeout;self.mode=mode
     def transcribe_wav(self,wav_path):
-        path=Path(wav_path)
-        if path.stat().st_size>64*1024*1024:raise ValueError('utterance WAV exceeds64MiB')
+        path=Path(wav_path);kind=path.suffix.lower().lstrip('.')
+        if kind not in ('wav','flac'):raise ValueError('explicit WAV or FLAC audio required')
+        if path.stat().st_size>64*1024*1024:raise ValueError('utterance audio exceeds64MiB')
         audio=path.read_bytes()
-        if self.mode=='json':body=json.dumps({'audio_base64':base64.b64encode(audio).decode('ascii'),'format':'wav'}).encode();content='application/json'
+        if self.mode=='json':body=json.dumps({'audio_base64':base64.b64encode(audio).decode('ascii'),'format':kind}).encode();content='application/json'
         else:
-            boundary=uuid4().hex;body=(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="utterance.wav"\r\nContent-Type: audio/wav\r\n\r\n'.encode()+audio+f'\r\n--{boundary}--\r\n'.encode());content='multipart/form-data; boundary='+boundary
+            boundary=uuid4().hex;body=(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="utterance.{kind}"\r\nContent-Type: audio/{kind}\r\n\r\n'.encode()+audio+f'\r\n--{boundary}--\r\n'.encode());content='multipart/form-data; boundary='+boundary
         request=Request(self.url,data=body,headers={'Content-Type':content},method='POST')
         with build_opener(_NoRedirect).open(request,timeout=self.timeout) as response:
             payload=response.read(2*1024*1024+1)

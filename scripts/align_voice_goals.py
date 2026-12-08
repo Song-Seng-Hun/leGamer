@@ -16,13 +16,14 @@ def main():
     if bool(args.transcript_json)==bool(args.stt_url):parser.error('provide transcript JSON OR explicit STT URL')
     if args.stt_url and not args.wav:parser.error('--stt-url requires --wav')
     replay=ReplayEnv(args.dataset_root,args.episode_id);origin=replay.meta.start_ns;rel=None
-    audio=args.wav or args.dataset_root/'audio'/f'{args.episode_id}.wav'
+    flac=args.dataset_root/'audio'/f'{args.episode_id}.flac'
+    audio=args.wav or (flac if flac.is_file() else flac.with_suffix('.wav'))
     if audio.is_file():
         resolved=audio.resolve();base=args.dataset_root.resolve()
         if resolved.is_relative_to(base):rel=resolved.relative_to(base).as_posix()
         metadata=audio.with_suffix('.json')
         if metadata.is_file():origin=json.loads(metadata.read_text(encoding='utf8'))['audio_start_ns']
-        elif args.wav is None and args.episode_start_ns is None:parser.error('recorded WAV is missing clock metadata; provide verified --episode-start-ns')
+        elif args.wav is None and args.episode_start_ns is None:parser.error('recorded audio is missing clock metadata; provide verified --episode-start-ns')
     if args.episode_start_ns is not None:origin=args.episode_start_ns
     if args.transcript_json:data=json.loads(args.transcript_json.read_text(encoding='utf8'))
     else:

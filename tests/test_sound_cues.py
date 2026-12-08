@@ -84,12 +84,12 @@ def test_start_cue_before_mic_opens_and_stop_cue_after_everything_is_saved(tmp_p
     original=ctrl.sound_player;eid=[]
     def player(name):
         original(name)
-        if name=='stop':log.append(('mic WAV saved',(tmp_path/'audio'/f'{eid[0]}.wav').is_file(),'sidecar open',ctrl.audio_sidecar is not None))
+        if name=='stop':log.append(('mic FLAC saved',(tmp_path/'audio'/f'{eid[0]}.flac').is_file(),'sidecar open',ctrl.audio_sidecar is not None))
     ctrl.sound_player=player
     ctrl.start();ctrl.poll();eid.append(ctrl.session.segment.episode_id);c.t+=100_000_000;ctrl.poll()
     assert log[:2]==['cue start','mic open']
     ctrl.stop()
-    assert log[2:]==['mic closed','cue stop',('mic WAV saved',True,'sidecar open',False)]   # segment sealed, mic closed, then the chime
+    assert log[2:]==['mic closed','cue stop',('mic FLAC saved',True,'sidecar open',False)]   # segment sealed, mic closed, then the chime
 
 
 def test_idle_and_failed_stops_are_silent(tmp_path):

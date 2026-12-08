@@ -1,8 +1,8 @@
 # Local microphone STT batch
 
 Run after recording has finalized. Inputs are committed episode metadata and
-`audio/<episode>.wav` only: mono16kHz PCM16. `game_audio/` is never enumerated or
-mixed. One WAV at a time, one VAD and one STT model per batch, then resources
+`audio/<episode>.flac` (preferred) or legacy `audio/<episode>.wav`. New microphone clips are lossless mono16kHz PCM16 FLAC. `game_audio/` is never enumerated or
+mixed. One audio clip at a time, one VAD and one STT model per batch, then resources
 are released. VAD runs on CPU; STT `--device` selects auto/cuda/cpu.
 
 ```powershell
@@ -83,12 +83,12 @@ score maps[-60,0]dBFS to[0,1];0.38 means about-37.2dBFS, not a learned speech
 probability. Noise and quiet speech need operator validation. Sub-frame boundaries
 are quantized to20ms. VAD spans clamp to audio bounds and overlapping pads merge.
 Only those samples reach STT. Long spans split into sequential windows of at most
-30s. No transcription is attempted on zero-valued/empty WAVs or an empty VAD result.
+30s. No transcription is attempted on zero-valued/empty audio clips or an empty VAD result.
 
 `audio/<episode>.stt.json` is a temp+fsync+replace atomic sidecar:
 schema_version,episode_id,audio_relpath,audio_sha256,duration_ms,sample_rate,
 vad_backend,vad_config,stt_backend,model_name,language,status,speech_spans,segments.
-Speech spans use integer milliseconds; segments use full-WAV-relative seconds
+Speech spans use integer milliseconds; segments use full-clip-relative seconds
 after adding the actual sample offset. Out-of-clip model timestamps clamp to the
 clip; nonfinite/invalid outputs reject. SenseVoice reports the whole input window
 as a coarse span and retains its language/emotion/event tokens in tags, not word
@@ -102,7 +102,7 @@ It uses the manifest's original recipe even if requested flags changed. Changed
 audio hashes/corrupt manifests fail: use explicit `--overwrite` to transcribe
 again. Dry-run lists selected paths without validating audio contents or writing.
 Repeated `--episode` selects episodes; omission selects committed episodes with
-mic WAVs. Invalid commit markers or non16k PCM16 fail closed, without resampling.
+mic FLAC/WAV files. Each episode is processed once, preferring FLAC when both exist. Legacy WAV keeps its strict16kHz mono PCM16 validation; FLAC decodes through headless FFmpeg to16kHz mono float32. Invalid commit markers and decoder errors fail closed.
 
 `--write-goals --hold-ms 15000 --merge-gap-ms 1500` calls the existing
 `voice_goals.align_transcript_to_goals` and `write_episode_goals`; the existing
@@ -131,3 +131,34 @@ is in the STT manifest. Goal confidence remains the existing aligner's null valu
 API references: [faster-whisper](https://github.com/SYSTRAN/faster-whisper/blob/master/faster_whisper/transcribe.py),
 [Silero](https://github.com/snakers4/silero-vad),
 [SenseVoice](https://github.com/QwenAudio/SenseVoice).
+
+## Recording storage (FLAC)
+
+Mic commits write `audio/<episode>.flac`; process-only game capture writes
+`game_audio/<episode>.flac` with native sample rate/channels/PCM precision.
+Clock JSON formats stay `legamer-mic-v1` / `legamer-process-audio-v1`, adding
+`codec: flac` and `file`. Existing WAV data is not migrated or deleted.
+The capability-checked FFmpeg executable uses compression_level5 and hidden
+Windows subprocesses. Clips publish through temp+fsync+atomic replace; errors
+raise, clean temp files and never silently fall back to WAV. Missing FFmpeg
+prevents audio source startup with an unavailable-device notice; video capture can continue. Any failed microphone commit retains the PCM spool plus its origin/rate/channels/width JSON even after close. Game raw-session WAV is deleted only after every
+requested segment and its metadata commit; any error or segment with no sample coverage preserves that raw source.
+`raw_session` in JSON names the original spool for provenance, not a promised
+retained file after successful finalization.
+
+32-bit integer PCM explicitly uses `-strict experimental`: FFmpeg otherwise
+reduces precision to24bits despite bits_per_raw_sample32. Encoded STREAMINFO is
+checked for sample rate, channel count, bit depth and sample count before raw
+spool cleanup; CPU tests compare decoded bytes including low32-bit sample bits.
+See [FFmpeg FLAC encoder](https://ffmpeg.org/doxygen/8.0/libavcodec_2flacenc_8c_source.html).
+FLAC size savings depend on the signal; tiny/noisy clips may be larger.
+STT manifests and generated goals record the actual chosen `.flac`/`.wav` path.
+A previously generated WAV manifest is not silently rebound to a newly added
+FLAC: use explicit `--overwrite` if migrating such an episode.
+
+Game export currently finalizes synchronously on the I/O worker after capture
+stops. The stop cue is emitted only after saves finish; the Qt GUI is separate.
+A synthetic10-minute track (60x10s segments,48kHz stereo16-bit) took15.45s on this
+Windows host. This is a measured limitation, not a real-device throughput claim.
+A future asynchronous finalization lifecycle must retain ownership/error reporting
+and distinguish saving from fully stopped before changing that contract.

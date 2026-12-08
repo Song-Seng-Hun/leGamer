@@ -134,7 +134,8 @@ def test_tray_mic_preference_command_writes_wav_and_applies_next_start(tmp_path,
         state=ctrl.snapshot();assert not state['record_audio_next'] and state['audio_recording']
         shell.demo=False;shell.apply_state(state);assert '입력 캡처 켜짐' in shell.tray.toolTip() and '다음 녹화부터' in shell.tray.toolTip();shell.demo=True
         ctrl.stop();eid=list_episodes(root)[0]
-        with wave.open(str(root/'audio'/f'{eid}.wav')) as wav:assert wav.getnframes()>0
+        from legamer.tools.stt_batch import read_mic_audio
+        assert len(read_mic_audio(root/'audio'/f'{eid}.flac'))>0
         assert sources[0].stopped
         c.t+=1_000_000_000;ctrl.start();assert ctrl.audio_sidecar is None and len(sources)==1;ctrl.poll();ctrl.cancel()
         shell.cli_record_audio=True;shell.set_mode('mic','off');assert ctrl.record_audio

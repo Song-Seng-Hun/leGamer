@@ -6,8 +6,35 @@ A CPU worker spools across slow video seals; commit crops by the capture clock.
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
-import os,time,threading,wave,json
+import os,time,threading,json,subprocess
 from ..dataset.feedback import _episode_id
+
+
+def encode_pcm_flac(data,dest,*,sample_rate,channels,sample_width,ffmpeg):
+    """Publish one lossless PCM clip atomically; caller owns metadata/spool cleanup."""
+    from ..dataset.video import _NO_WINDOW
+    formats={1:'u8',2:'s16le',3:'s24le',4:'s32le'}
+    if sample_width not in formats:raise ValueError('unsupported PCM sample width')
+    temp=dest.parent/f'.{dest.stem}-{uuid4().hex}.tmp.flac'
+    args=[ffmpeg,'-hide_banner','-loglevel','error','-f',formats[sample_width],'-ar',str(sample_rate),'-ac',str(channels),'-i','pipe:0',
+          '-c:a','flac','-compression_level','5','-bits_per_raw_sample',str(sample_width*8),
+          *(['-strict','experimental'] if sample_width==4 else []),'-f','flac',str(temp)]
+    try:
+        result=subprocess.run(args,input=data,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=120,
+                              **_NO_WINDOW)
+        if result.returncode:raise RuntimeError('FLAC encoding failed: '+result.stderr.decode('utf-8',errors='replace')[-600:])
+        with temp.open('r+b') as out:
+            header=out.read(42)
+            if len(header)!=42 or header[:4]!=b'fLaC' or header[4]&127 or header[5:8]!=b'\x00\x00\x22':raise RuntimeError('FLAC encoding produced invalid STREAMINFO')
+            stream=int.from_bytes(header[18:26],'big')
+            actual=(stream>>44,((stream>>41)&7)+1,((stream>>36)&31)+1,stream&((1<<36)-1))
+            if actual[0]!=sample_rate or actual[1]!=channels or actual[2]<sample_width*8 or actual[3]!=len(data)//(channels*sample_width):
+                raise RuntimeError('FLAC encoding changed PCM format or sample count')
+            os.fsync(out.fileno())
+        os.replace(temp,dest)
+    except (OSError,subprocess.TimeoutExpired) as error:raise RuntimeError('FLAC encoding failed') from error
+    finally:
+        if temp.exists():temp.unlink()
 
 
 class AudioFrameSource(Protocol):
@@ -17,16 +44,28 @@ class AudioFrameSource(Protocol):
 
 
 class RecordingAudioSidecar:
-    def __init__(self,source,*,spool_dir,clock=time.monotonic_ns,background=True):
-        self.source=source;self.clock=clock;self.lock=threading.Lock();self.stop_event=threading.Event();self.error=None;self.closed=False;self.thread=None;self.frames=0
+    def __init__(self,source,*,spool_dir,clock=time.monotonic_ns,background=True,ffmpeg=None):
+        from ..dataset.video import ffmpeg_path
+        try:self.ffmpeg=ffmpeg_path(ffmpeg)
+        except RuntimeError as error:raise OSError('microphone FLAC encoder unavailable: '+str(error)) from error
+        self.source=source;self.clock=clock;self.lock=threading.Lock();self.stop_event=threading.Event();self.error=None;self.commit_failed=False;self.closed=False;self.thread=None;self.frames=0
         self.rms_db=-120.;self.peak=0.;self.last_loud_ns=time.monotonic_ns()
-        self.folder=Path(spool_dir);self.folder.mkdir(parents=True,exist_ok=True);self.path=self.folder/(uuid4().hex+'.pcm');self.fp=self.path.open('x+b')
+        self.folder=Path(spool_dir);self.folder.mkdir(parents=True,exist_ok=True);self.path=self.folder/(uuid4().hex+'.pcm');self.fp=self.path.open('x+b');self.meta_path=self.path.with_suffix('.json')
         try:
             self.source.start();self.origin_ns=clock()
+            temp_meta=self.meta_path.with_suffix('.json.tmp')
+            try:
+                with temp_meta.open('x',encoding='utf8') as out:
+                    json.dump(dict(format='legamer-mic-spool-v1',origin_ns=self.origin_ns,sample_rate=16000,channels=1,sample_width=2),out);out.flush();os.fsync(out.fileno())
+                os.replace(temp_meta,self.meta_path)
+            finally:
+                if temp_meta.exists():temp_meta.unlink()
             if background:self.thread=threading.Thread(target=self._run,name='legamer-mic-spool',daemon=True);self.thread.start()
         except BaseException:
             try:self.source.stop()
-            finally:self.fp.close();self.path.unlink()
+            finally:
+                self.fp.close();self.path.unlink()
+                if self.meta_path.exists():self.meta_path.unlink()
             raise
     def pump(self):
         if self.error is not None:raise RuntimeError('microphone spool failed') from self.error
@@ -53,38 +92,41 @@ class RecordingAudioSidecar:
                 if self.error is None:self.pump()
             except Exception as error:self.error=error
     def commit(self,dataset_root,episode_id,*,start_ns=None,end_ns=None):
-        if self.closed:raise RuntimeError('audio sidecar is closed')
-        root=Path(dataset_root);eid=_episode_id(episode_id);marker=root/'meta/episodes'/f'{eid}.parquet'
-        if not marker.is_file():raise ValueError('audio requires a committed episode')
-        if start_ns is None or end_ns is None:
-            import pyarrow.parquet as pq
-            meta=json.loads(pq.read_table(marker).to_pylist()[0]['meta_json']);start_ns=meta['start_ns'];end_ns=meta['end_ns']
-        if type(start_ns) is not int or type(end_ns) is not int or not 0<=start_ns<=end_ns:raise ValueError('invalid audio crop clock')
-        # Wait for at most one native 100ms capture buffer, without polling a model.
-        needed=max(0,(end_ns-self.origin_ns)*16000//1_000_000_000);deadline=time.monotonic()+.25
-        while self.thread and self.frames<needed and self.error is None and time.monotonic()<deadline:time.sleep(.01)
-        if self.error is not None:raise RuntimeError('microphone spool failed') from self.error
-        first=max(0,(start_ns-self.origin_ns)*16000//1_000_000_000)
-        folder=root/'audio';folder.mkdir(exist_ok=True);dest=folder/f'{eid}.wav';metadata=folder/f'{eid}.json';temp=folder/f'.{eid}-{uuid4().hex}.tmp'
-        if dest.exists() or metadata.exists():raise ValueError('audio already committed')
-        with self.lock:
-            stop=min(self.frames,needed);first=min(first,stop);self.fp.seek(first*2);data=self.fp.read((stop-first)*2)
-        if not data:raise ValueError('no microphone samples cover this episode')
         try:
-            with wave.open(str(temp),'wb') as wav:wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(16000);wav.writeframes(data)
-            with temp.open('r+b') as f:os.fsync(f.fileno())
-            os.replace(temp,dest)
-            # WAV starts at the actual cropped sample, which may be later than video.
-            info=dict(format='legamer-mic-v1',audio_start_ns=self.origin_ns+first*1_000_000_000//16000,video_start_ns=start_ns,video_end_ns=end_ns,sample_rate=16000,frames=len(data)//2,short_tail_samples=max(0,needed-stop))
-            tmp=folder/f'.{eid}-{uuid4().hex}.json.tmp'
+            if self.closed:raise RuntimeError('audio sidecar is closed')
+            root=Path(dataset_root);eid=_episode_id(episode_id);marker=root/'meta/episodes'/f'{eid}.parquet'
+            if not marker.is_file():raise ValueError('audio requires a committed episode')
+            if start_ns is None or end_ns is None:
+                import pyarrow.parquet as pq
+                meta=json.loads(pq.read_table(marker).to_pylist()[0]['meta_json']);start_ns=meta['start_ns'];end_ns=meta['end_ns']
+            if type(start_ns) is not int or type(end_ns) is not int or not 0<=start_ns<=end_ns:raise ValueError('invalid audio crop clock')
+            # Wait for at most one native 100ms capture buffer, without polling a model.
+            needed=max(0,(end_ns-self.origin_ns)*16000//1_000_000_000);deadline=time.monotonic()+.25
+            while self.thread and self.frames<needed and self.error is None and time.monotonic()<deadline:time.sleep(.01)
+            if self.error is not None:raise RuntimeError('microphone spool failed') from self.error
+            first=max(0,(start_ns-self.origin_ns)*16000//1_000_000_000)
+            folder=root/'audio';folder.mkdir(exist_ok=True);dest=folder/f'{eid}.flac';metadata=folder/f'{eid}.json'
+            if dest.exists() or (folder/f'{eid}.wav').exists() or metadata.exists():raise ValueError('audio already committed')
+            with self.lock:
+                stop=min(self.frames,needed);first=min(first,stop);self.fp.seek(first*2);data=self.fp.read((stop-first)*2)
+            if not data:raise ValueError('no microphone samples cover this episode')
             try:
-                with tmp.open('x',encoding='utf8') as f:json.dump(info,f);f.flush();os.fsync(f.fileno())
-                os.replace(tmp,metadata)
-            finally:
-                if tmp.exists():tmp.unlink()
-        finally:
-            if temp.exists():temp.unlink()
-        return dest
+                encode_pcm_flac(data,dest,sample_rate=16000,channels=1,sample_width=2,ffmpeg=self.ffmpeg)
+                # FLAC starts at the actual cropped sample, which may be later than video.
+                info=dict(format='legamer-mic-v1',codec='flac',file=dest.name,audio_start_ns=self.origin_ns+first*1_000_000_000//16000,video_start_ns=start_ns,video_end_ns=end_ns,sample_rate=16000,frames=len(data)//2,short_tail_samples=max(0,needed-stop))
+                tmp=folder/f'.{eid}-{uuid4().hex}.json.tmp'
+                try:
+                    with tmp.open('x',encoding='utf8') as f:json.dump(info,f);f.flush();os.fsync(f.fileno())
+                    os.replace(tmp,metadata)
+                finally:
+                    if tmp.exists():tmp.unlink()
+            except BaseException:
+                if dest.exists() and not metadata.exists():dest.unlink()
+                raise
+            return dest
+        except BaseException:
+            self.commit_failed=True
+            raise
     def discard(self):
         if self.closed:return
         self.stop_event.set()
@@ -92,7 +134,9 @@ class RecordingAudioSidecar:
             self.thread.join(2)
             if self.thread.is_alive():raise RuntimeError('audio source violated nonblocking read contract; spool retained')
         else:self.source.stop()
-        self.fp.close();self.path.unlink();self.closed=True
+        self.fp.close();self.closed=True
+        if not self.commit_failed:
+            self.path.unlink();self.meta_path.unlink()
         if self.folder.exists() and not any(self.folder.iterdir()):self.folder.rmdir()
     close=discard
 

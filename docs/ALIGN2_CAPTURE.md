@@ -78,13 +78,13 @@ WDA_EXCLUDEFROMCAPTURE. Failed protection hides it. Exclusive fullscreen may
 hide DWM overlays; the tray/audio warning is the fallback. A short fade does
 not trigger the sustained warning.
 
-Microphone and game audio are separate sources and files. Mic remains raw
-16kHz PCM16 in `audio/<episode>.wav`, with device name, RMS meter and sustained
+Microphone and game audio are separate sources and files. Mic stores lossless
+16kHz PCM16 FLAC in `audio/<episode>.flac`, with device name, RMS meter and sustained
 quiet warning while enabled. No online STT/GPU runs. Game audio uses INCLUDE
 process-tree WASAPI only, Windows build20348+ and a selected window PID;
 otherwise it reports disabled and never substitutes mixed desktop sound.
-`game_audio/raw-session-*.wav` preserves native audio, finalized at stop;
-per-segment WAV/JSON use the native rate/channels/width and clock crop. The
+`game_audio/raw-session-*.wav` preserves native audio, finalized at stop and removed only after all requested exports succeed;
+per-segment FLAC/JSON use the native rate/channels/width and clock crop. The
 marker exists before a sidecar can attach. A source-format/export failure
 leaves the raw session and reports an error. Mic audio is never mixed into it
 by leGamer. Preferences apply on next recording start. Action capture OFF
@@ -105,4 +105,4 @@ audible process/mic isolation. Live game/fullscreen/native injection require
 separate user-selected smoke validation and are not inferred from CPU tests.
 
 After recording, use the [local microphone STT batch](STT_BATCH.md) to create
-atomic transcripts and optional goal timelines from committed raw mic WAVs.
+atomic transcripts and optional goal timelines from committed mic FLAC or legacy WAV files.

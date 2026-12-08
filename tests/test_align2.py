@@ -152,7 +152,7 @@ def test_mic_meter_warns_silence_and_game_audio_keeps_separate_raw(tmp_path):
     game=ProcessGameAudio(42,tmp_path,lambda:0,capture_factory=Process)
     marker=tmp_path/'meta/episodes/e.parquet';marker.parent.mkdir(parents=True);marker.touch()
     game.finish([('e',0,50_000_000)])
-    assert game.path.exists() and (tmp_path/'game_audio/e.wav').is_file() and not (tmp_path/'audio/e.wav').exists()
+    assert not game.path.exists() and (tmp_path/'game_audio/e.flac').is_file() and not (tmp_path/'audio/e.flac').exists()
 
 def test_recorder_hides_action_hud_and_shows_only_enabled_mic(tmp_path,monkeypatch):
     from PySide6.QtWidgets import QApplication

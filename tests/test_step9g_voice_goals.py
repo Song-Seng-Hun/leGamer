@@ -45,16 +45,17 @@ class FakeAudioSource:
     def stop(self):self.stopped=True
 
 
-def test_audio_wav_commit_crop_discard_and_source_failure(tmp_path):
+def test_audio_flac_commit_crop_discard_and_source_failure(tmp_path):
     from test_step9f_quality_feedback import record
     root=tmp_path/'data';eid=record(root);source=FakeAudioSource()
     audio=RecordingAudioSidecar(source,spool_dir=tmp_path/'spool',clock=lambda:0,background=False);assert source.started
     audio.pump();path=audio.commit(root,eid,start_ns=500_000_000,end_ns=1_000_000_000)
-    with wave.open(str(path),'rb') as wav:assert wav.getframerate()==16000 and wav.getnchannels()==1 and wav.getsampwidth()==2 and wav.getnframes()==8000
+    from legamer.tools.stt_batch import read_mic_audio
+    assert path.suffix=='.flac' and len(read_mic_audio(path))==8000
     assert json.loads(path.with_suffix('.json').read_text())['audio_start_ns']==500_000_000
     before=hashlib.sha256(path.read_bytes()).hexdigest()
     with pytest.raises(ValueError):audio.commit(root,eid)
-    audio.discard();assert source.stopped and not (tmp_path/'spool').exists() and hashlib.sha256(path.read_bytes()).hexdigest()==before
+    audio.discard();assert source.stopped and audio.path.is_file() and audio.meta_path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()==before
     cancelled=RecordingAudioSidecar(FakeAudioSource(),spool_dir=tmp_path/'cancel',background=False);cancelled.pump();cancelled.discard();assert not (tmp_path/'cancel').exists()
     from legamer.runtime.voice_capture import WindowsMicSource
     from types import SimpleNamespace
@@ -76,10 +77,11 @@ def test_session_fake_mic_optin_commit_cancel_and_disabled(tmp_path):
     ctrl.select_target(123);ctrl.start();ctrl.poll();ctrl.stop();assert not sources
     ctrl=SessionController(tmp_path/'enabled',backend=b,clock_factory=lambda:c,record_audio=True,audio_source_factory=factory)
     ctrl.select_target(123);ctrl.start();ctrl.poll();eid=ctrl.session.segment.episode_id;c.t+=100_000_000;ctrl.poll();ctrl.stop()
-    path=tmp_path/'enabled/audio'/f'{eid}.wav';assert path.is_file() and sources[-1].stopped
-    with wave.open(str(path),'rb') as wav:assert wav.getframerate()==16000 and wav.getnframes()>0
+    path=tmp_path/'enabled/audio'/f'{eid}.flac';assert path.is_file() and sources[-1].stopped
+    from legamer.tools.stt_batch import read_mic_audio
+    assert len(read_mic_audio(path))>0
     assert not list((tmp_path/'enabled').glob('.audio-pending/*'))
-    ctrl.start();ctrl.poll();eid2=ctrl.session.segment.episode_id;ctrl.cancel();assert not (tmp_path/'enabled/audio'/f'{eid2}.wav').exists() and sources[-1].stopped
+    ctrl.start();ctrl.poll();eid2=ctrl.session.segment.episode_id;ctrl.cancel();assert not (tmp_path/'enabled/audio'/f'{eid2}.flac').exists() and sources[-1].stopped
     ctrl=SessionController(tmp_path/'unavailable',backend=b,clock_factory=lambda:c,record_audio=True,audio_source_factory=lambda:(_ for _ in ()).throw(OSError('no mic')))
     ctrl.select_target(123);ctrl.start();assert 'Microphone unavailable' in ctrl.notice;ctrl.poll();ctrl.stop()
 
