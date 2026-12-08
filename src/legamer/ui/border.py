@@ -1,4 +1,4 @@
-"""Capture-area preview: a thin blue frame around what would be recorded, shown while the tray icon is hovered or its menu is open."""
+"""Protected blue capture-area frame: always on during active recording/inference, with hover/menu preview while idle. Black-frame warnings turn it red."""
 from PySide6.QtCore import Qt,QRect,QRectF
 from PySide6.QtGui import QPainter,QPen,QColor
 from .hud import ProtectedOverlay
@@ -31,7 +31,8 @@ class CaptureBorder(ProtectedOverlay):
         self.area=area
         if self.isVisible():self.anchor()
     def anchor(self,screen=None):
-        if self.area:self.setGeometry(QRect(*self.area))
+        rect=QRect(*self.area) if self.area is not None else self.screen_rect(screen)
+        if rect is not None:self.setGeometry(rect)
     def paintEvent(self,event):
         p=QPainter(self);half=BORDER_PX/2
         p.setPen(QPen(QColor('#ff2525' if self.warning else BORDER_COLOR),BORDER_PX));p.setBrush(Qt.NoBrush);p.drawRect(QRectF(half,half,self.width()-BORDER_PX,self.height()-BORDER_PX))

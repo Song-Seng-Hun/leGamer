@@ -210,6 +210,7 @@ def test_border_shows_on_hover_or_menu_and_hides_after(app,tmp_path):
     from PySide6.QtWidgets import QApplication
     from legamer.ui.app import TrayApp
     shell=TrayApp(tmp_path/'out',demo=True);shell.demo_timer.stop();shell.preview_timer.stop()
+    shell.apply_state(dict(shell.state,active=False,status='idle'))  # Hover-only path while not recording.
     cursor=[QPoint(500,500)];icon=[QRect(480,480,32,32)]
     shell.icon_rect=lambda:icon[0];shell.cursor_pos=lambda:cursor[0]
     try:
@@ -219,8 +220,9 @@ def test_border_shows_on_hover_or_menu_and_hides_after(app,tmp_path):
         cursor[0]=QPoint(0,0);shell.border_tick();assert shell.border.isVisible()   # held for 0.5 s
         shell.hover.until=0;shell.border_tick();assert not shell.border.isVisible()
         icon[0]=QRect();cursor[0]=QPoint(0,0);shell.border_tick();assert not shell.border.isVisible()   # invalid geometry: no hover
-        shell.menu.popup(QPoint(10,10));QApplication.processEvents();shell.border_tick();assert shell.border.isVisible()
+        shell.menu.popup(QPoint(10,10));QApplication.processEvents();shell.border_tick();assert shell.border.isVisible(), (shell.menu.isVisible(),shell.state,shell.border_error,shell.hover.until)
         shell.menu.hide();shell.hover.until=0;shell.border_tick();assert not shell.border.isVisible()
+        shell.apply_state(dict(shell.state,active=True,status='recording'))
         shell.border_protection_error('test refusal');shell.menu.popup(QPoint(10,10));shell.border_tick()
         assert not shell.border.isVisible() and '캡처 영역 테두리 숨김' in shell.tray.toolTip()
         assert shell.input_hud.isVisible() and not shell.hud_failed   # only the border is withdrawn

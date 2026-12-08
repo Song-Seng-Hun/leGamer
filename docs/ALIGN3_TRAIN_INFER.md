@@ -102,10 +102,17 @@ Run `python -m legamer.runtime.async_pipeline --config runtime.json --seconds 60
 Set policy.kwargs.generate_talk=true to stream model subtitles (default false).
 The parent GUI receives instruction, text and confirmed actuator-state events;
 it renders the active source-tagged goal, streamed subtitle and bottom-right
-input overlay. Actions can be hidden via InferenceHUD(show_actions=False).
+input overlay and a blue frame around the inference target. The frame stays
+visible until stop/error/deadman/exit. Actions can be hidden via
+InferenceHUD(show_actions=False); show_border=False disables only the frame.
+Direct InferenceHUD(area=(x,y,width,height)) callers can supply an explicit area.
+The CLI converts actuator binding geometry (width,height,x,y), or reads the
+selected HWND client geometry when no binding is available. Without target
+geometry, it uses availableGeometry of the overlay's own Qt screen (taskbar
+excluded); WindowCaptureSource does not accept an area keyword.
 Telemetry is limited to20Hz; it never enters the model's input tensor.
 
-All three windows reuse ProtectedOverlay, including click-through, layered,
+All four windows reuse ProtectedOverlay, including click-through, layered,
 no-activate/topmost and WDA_EXCLUDEFROMCAPTURE readback. Any native protection
 failure hides all windows and refuses HUD startup. Headless/offscreen tests
 exercise state and failure behavior only; they do not prove desktop exclusion.

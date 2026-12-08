@@ -259,9 +259,10 @@ class TrayApp(QObject):
             rect=min((s.geometry() for s in screens),key=lambda r:(r.x(),r.y()));return (rect.x(),rect.y(),rect.width(),rect.height())
         return capture_area(self.state,self.preview.backend,self.monitor_preview.backend)
     def border_tick(self):
-        """Blue frame around the capture area while the icon is hovered or the menu is open, held 0.5 s after."""
+        """Active recording/execution keeps the frame on; otherwise hover/menu hold or black warning. Protection failure hides it."""
         warning=bool(self.state.get('black_frame_active'));self.border.warning=warning;self.border.update()
-        if (not warning and not self.hover.wanted(time.monotonic_ns(),self.icon_rect(),self.cursor_pos(),self.menu.isVisible())) or self.border_error:
+        active=bool(self.state.get('active')) and self.state.get('status') in ('recording','executing')
+        if (not (warning or active) and not self.hover.wanted(time.monotonic_ns(),self.icon_rect(),self.cursor_pos(),self.menu.isVisible())) or self.border_error:
             if self.border.isVisible():self.border.hide()
             return
         try:area=self.current_area()

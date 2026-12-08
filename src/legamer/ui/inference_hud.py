@@ -1,11 +1,12 @@
 """Live inference presentation, never a capture or executor owner."""
-import time
+import os,time
 from types import SimpleNamespace
 from PySide6.QtCore import QTimer,Qt
 from PySide6.QtGui import QPainter,QColor,QFont
 from PySide6.QtWidgets import QApplication
 from .hud import ProtectedOverlay,SubtitleOverlay
 from .input_hud import InputOverlay
+from .border import CaptureBorder
 from .state import InputHudState,TrayStatus
 from ..core.deployment import format_goal
 from ..core.codec import CHANNELS
@@ -22,17 +23,23 @@ class GoalOverlay(ProtectedOverlay):
         painter=QPainter(self);painter.setPen(QColor('white'));painter.setFont(QFont('Malgun Gothic',12));painter.drawText(self.rect(),Qt.AlignCenter,self.text)
 
 class InferenceHUD:
-    """GUI-thread event sink. One protected goal, existing subtitle and input overlays.
+    """GUI-thread event sink: protected goal, subtitle, input and blue target frame.
 
     Protection failure hides every window and refuses inference HUD startup.
     Offscreen tests assert state only; they never prove desktop exclusion.
     """
-    def __init__(self,*,protection=None,show_actions=True):
+    def __init__(self,*,protection=None,show_actions=True,show_border=True,area=None):
+        if area is not None:
+            if not isinstance(area,(tuple,list)) or len(area)!=4 or any(type(v) is not int for v in area) or area[2]<=0 or area[3]<=0:
+                raise ValueError('area must contain integer x,y and positive width,height')
+            area=tuple(area)
         self.subtitle=SimpleNamespace(text='',status='final',visible=False)
         self.inputs=InputHudState(status=TrayStatus.EXECUTING,focused=True)
         self.goal=GoalOverlay(protection);self.text=SubtitleOverlay(self.subtitle,protection)
         self.actions=InputOverlay(self.inputs,protection);self.show_actions=show_actions
-        self.overlays=(self.goal,self.text,self.actions);self.version=-1;self.text_ns=-1
+        self.border=CaptureBorder(protection)
+        if area is not None:self.border.set_area(area)
+        self.overlays=(self.goal,self.text,self.actions)+((self.border,) if show_border else ());self.version=-1;self.text_ns=-1
     def show(self):
         for overlay in self.overlays:
             if overlay is self.actions and not self.show_actions:continue
@@ -54,9 +61,30 @@ class InferenceHUD:
     def close(self):
         self.inputs.clear();self.subtitle.text='';self.subtitle.visible=False;self.goal.text=''
         for overlay in self.overlays:overlay.hide()
+        self.border.hide()
+
+def inference_area(runtime):
+    """Read target x,y,w,h; actuator binding geometry is w,h,x,y.
+
+    Missing/closed native targets use the overlay screen availableGeometry fallback. This reads
+    metadata only, never captures pixels or injects input.
+    """
+    specs=getattr(runtime,'specs',{})
+    capture=getattr(specs.get('capture'),'kwargs',{})
+    binding=getattr(specs.get('actuator'),'kwargs',{}).get('binding') or {}
+    if binding.get('geometry') is not None:
+        width,height,x,y=binding['geometry'];return (x,y,width,height)
+    hwnd=capture.get('hwnd',binding.get('hwnd'));pid=capture.get('pid',binding.get('pid'))
+    if os.name=='nt' and type(hwnd) is int and hwnd>0:
+        from ..capture.backend import Win32Backend
+        try:state=Win32Backend(max_long_side=None).status(hwnd)
+        except (OSError,ValueError):return None
+        if state.valid and state.width>0 and state.height>0 and (pid is None or state.pid==pid):
+            return (state.origin_x,state.origin_y,state.width,state.height)
+    return None
 
 def run_inference_hud(runtime,seconds):
-    app=QApplication.instance() or QApplication([]);hud=InferenceHUD();hud.show();prior=runtime.event_listener
+    app=QApplication.instance() or QApplication([]);hud=InferenceHUD(area=inference_area(runtime));hud.show();prior=runtime.event_listener
     def receive(event):
         hud.feed(event)
         if prior is not None:prior(event)
