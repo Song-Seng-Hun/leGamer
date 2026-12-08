@@ -167,3 +167,65 @@ def test_teacher_goals_protected_and_generated_goals_overwritable(tmp_path):
     assert result[0]['goals']=='skipped_protected' and (tmp_path/'goals/e.parquet').read_bytes()==before
     write_episode_goals(tmp_path,'e',[GoalSegment('e',0,1,'old','voice_whisper')])
     assert run_batch(tmp_path,write_goals=True,overwrite=True)[0]['goals']=='written' and read_episode_goals(tmp_path,'e')==[]
+
+def test_faster_whisper_preloads_native_before_arrow_in_cold_process(tmp_path):
+    episode(tmp_path,samples=np.full(8000,6000,dtype='<i2'))
+    code=r'''
+import builtins,sys,types
+from legamer.tools import stt_batch as mod
+events=[];original=builtins.__import__
+def checked(name,*args,**kwargs):
+    if name=='ctranslate2':
+        events.append('native');return types.ModuleType(name)
+    if name=='pyarrow' or name.startswith('pyarrow.'):
+        assert events and events[0]=='native','Arrow imported before CTranslate2'
+        events.append('arrow')
+    return original(name,*args,**kwargs)
+builtins.__import__=checked
+class Speech:
+    def __init__(self,*args):events.append('model')
+    def __call__(self,samples):return []
+    def close(self):pass
+mod.FasterWhisperSTT=Speech
+assert mod.main(['--dataset-root',sys.argv[1],'--device','cpu','--vad-backend','energy'])==0
+assert events[0]=='native' and 'arrow' in events and 'model' in events,events
+'''
+    p=subprocess.run([sys.executable,'-B','-c',code,str(tmp_path)],capture_output=True,text=True,timeout=30)
+    assert p.returncode==0,p.stdout+p.stderr
+
+@pytest.mark.parametrize('mode',['dry','injected','sensevoice','missing'])
+def test_native_preload_scope_and_missing_dependency(tmp_path,monkeypatch,mode):
+    import legamer.tools.stt_batch as mod
+    episode(tmp_path,samples=np.full(8000,6000,dtype='<i2'));imports=[];original=builtins.__import__
+    def checked(name,*args,**kwargs):
+        if name in ('ctranslate2','faster_whisper'):
+            imports.append(name)
+            if mode=='missing':raise ImportError(name)
+            raise AssertionError('unexpected native/model preload')
+        return original(name,*args,**kwargs)
+    monkeypatch.setattr(builtins,'__import__',checked)
+    if mode=='missing':
+        with pytest.raises(RuntimeError,match='faster-whisper missing: pip install'):
+            run_batch(tmp_path,vad_factory=VAD)
+        assert imports==['ctranslate2','faster_whisper']
+    else:
+        kwargs=dict(dry_run=True) if mode=='dry' else dict(vad_factory=VAD,stt_factory=lambda *a:STT()) if mode=='injected' else dict(stt_backend='sensevoice',vad_factory=VAD)
+        if mode=='sensevoice':monkeypatch.setattr(mod,'SenseVoiceSTT',lambda *a:STT())
+        run_batch(tmp_path,**kwargs)
+        assert imports==[]
+
+def test_dry_run_cold_process_blocks_all_native_imports(tmp_path):
+    episode(tmp_path);(tmp_path/'goals').mkdir();(tmp_path/'goals/e.parquet').touch()
+    code=r'''
+import builtins,sys
+original=builtins.__import__
+blocked={'numpy','pyarrow','ctranslate2','torch','faster_whisper','funasr','silero_vad'}
+def checked(name,*args,**kwargs):
+    assert name.split('.')[0] not in blocked,'dry-run imported '+name
+    return original(name,*args,**kwargs)
+builtins.__import__=checked
+from legamer.tools.stt_batch import main
+assert main(['--dataset-root',sys.argv[1],'--dry-run','--write-goals','--overwrite'])==0
+'''
+    p=subprocess.run([sys.executable,'-B','-c',code,str(tmp_path)],capture_output=True,text=True,timeout=30)
+    assert p.returncode==0,p.stdout+p.stderr

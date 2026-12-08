@@ -35,6 +35,26 @@ model.bin,config.json,tokenizer.json. A cached model alias resolves only inside
 fails before Whisper's tokenizer fallback can fetch files. This tool itself
 never provisions/downloads model weights.
 
+On Windows without symlink privileges, provision an explicit local directory
+instead of the Hugging Face cache-snapshot layout (which can fail with WinError1314):
+
+```powershell
+python -c "from faster_whisper.utils import download_model; download_model('large-v3-turbo', output_dir=r'E:\AI-Assets\stt_models\large-v3-turbo')"
+python -m legamer.tools.stt_batch --dataset-root E:\recordings\game --model E:\AI-Assets\stt_models\large-v3-turbo --device cpu
+```
+
+Provisioning is a separate online operation; batch inference remains offline.
+For the built-in faster-whisper backend, execution preloads `ctranslate2` before
+the first Arrow metadata/goal read. In this Windows environment, Arrow-first DLL
+loading crashed Whisper construction with STATUS_ACCESS_VIOLATION(0xC0000005).
+Run this CLI in a fresh process; preloading cannot repair Arrow already loaded
+by an embedding application. Custom `stt_factory` callers own their native load
+order. SenseVoice, module import and dry-run do not preload CTranslate2.
+Dry-run checks episode-ID/path safety and marker existence, but does not read
+Parquet contents or validate finalized metadata/goal provenance; execution does.
+Existing manifest reuse may preload the CTranslate2 native library, but does not
+instantiate a speech model.
+
 SenseVoice is optional:
 
 ```powershell

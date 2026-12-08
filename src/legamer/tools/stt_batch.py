@@ -144,11 +144,12 @@ def _segments(rows,start,end):
         if text.strip() and begin<finish:result.append(dict(start=begin,end=finish,text=text.strip(),confidence=confidence,tags=tags))
     return result
 
-def _marker(root,eid):
-    from ..dataset.feedback import _episode_id
-    import pyarrow.parquet as pq
-    eid=_episode_id(eid);path=root/'meta/episodes'/f'{eid}.parquet'
+def _marker(root,eid,*,dry_run=False):
+    if not isinstance(eid,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',eid):raise ValueError('unsafe episode ID')
+    path=root/'meta/episodes'/f'{eid}.parquet'
     if path.is_symlink() or not path.is_file():raise ValueError('committed episode metadata required')
+    if dry_run:return None  # Path planning only; native Parquet validation belongs to execution.
+    import pyarrow.parquet as pq
     rows=pq.read_table(path).to_pylist()
     if len(rows)!=1 or rows[0].get('episode_id')!=eid or rows[0].get('finalized') is not True:raise ValueError('invalid committed episode marker')
     meta=json.loads(rows[0]['meta_json']);start=meta['start_ns']
@@ -185,11 +186,16 @@ def run_batch(dataset_root,*,episodes=None,vad_backend='silero',stt_backend='fas
     if not root.is_dir():raise ValueError('dataset root must exist')
     audio=_safe_folder(root,'audio');goals=_safe_folder(root,'goals') if write_goals else root/'goals';model=model or ('large-v3-turbo' if stt_backend=='faster-whisper' else 'iic/SenseVoiceSmall')
     ids=list(dict.fromkeys(episodes)) if episodes is not None else [p.stem for p in sorted((root/'meta/episodes').glob('*.parquet')) if (audio/f'{p.stem}.wav').is_file()]
+    # Windows Arrow/CTranslate2 DLLs conflict when Arrow is loaded first.
+    # Keep module import, dry-run and injected backends free of this native preload.
+    if stt_backend=='faster-whisper' and not dry_run and stt_factory is None:
+        try:import ctranslate2
+        except ImportError:pass  # FasterWhisperSTT retains its actionable dependency error.
     planned=[]
     for eid in ids:
-        origin=_marker(root,eid);wav=audio/f'{eid}.wav';out=audio/f'{eid}.stt.json';goal=goals/f'{eid}.parquet'
+        origin=_marker(root,eid,dry_run=dry_run);wav=audio/f'{eid}.wav';out=audio/f'{eid}.stt.json';goal=goals/f'{eid}.parquet'
         if wav.is_symlink() or out.is_symlink() or (write_goals and goal.is_symlink()) or not wav.is_file():raise ValueError('regular raw microphone WAV and sidecar paths required')
-        protected=write_goals and overwrite and goal.exists() and _protected_goals(root,eid)
+        protected=not dry_run and write_goals and overwrite and goal.exists() and _protected_goals(root,eid)
         if write_goals and not protected and (overwrite or not goal.exists()) and not dry_run:
             clock=wav.with_suffix('.json')
             if clock.exists():
