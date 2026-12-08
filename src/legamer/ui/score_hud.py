@@ -24,9 +24,11 @@ def format_score(score):
     if float(score).is_integer():return f'{int(score):,}'
     return f'{score:,.2f}'.rstrip('0').rstrip('.')
 
-def format_reward(reward):return '0.0' if reward==0 else f'{reward:+.1f}'
+def format_reward(reward):
+    """Sign and zero follow the shown 1-decimal value: 0.04 and -0.04 both read '0.0'."""
+    shown=round(reward,1);return '0.0' if shown==0 else f'{shown:+.1f}'
 
-def reward_color(reward):return ACCENT if reward>0 else NEGATIVE if reward<0 else NEUTRAL
+def reward_color(reward):shown=round(reward,1);return ACCENT if shown>0 else NEGATIVE if shown<0 else NEUTRAL
 
 class ScoreOverlay(ProtectedOverlay):
     """`reading` is the controller's score_hud dict (score, reward, event_tag, outcome, last_event_ns, event_count).
@@ -54,11 +56,14 @@ class ScoreOverlay(ProtectedOverlay):
         runs=[] if score is None else [(format_score(score),QColor('#ffffff'))]
         return runs+[(format_reward(reward),QColor(reward_color(reward)))]
     def detail_runs(self):
+        """Tag is elided on the right by measured width so the whole line fits inside the window's padding."""
         tag=display_tag(self._reading.get('event_tag'));outcome=OUTCOMES.get(self._reading.get('outcome'))
-        runs=[(tag,QColor(MUTED))] if tag else []
-        if tag and outcome:runs.append(('  ·  ',QColor(MUTED)))
-        if outcome:runs.append((outcome[0],QColor(outcome[1])))
-        return runs
+        tail=[]
+        if tag and outcome:tail.append(('  ·  ',QColor(MUTED)))
+        if outcome:tail.append((outcome[0],QColor(outcome[1])))
+        if not tag:return tail
+        metrics=QFontMetricsF(self.small);room=self.width()-2*PAD-sum(metrics.horizontalAdvance(t) for t,_ in tail)
+        return [(metrics.elidedText(tag,Qt.ElideRight,room),QColor(MUTED))]+tail
     def paintEvent(self,event):
         if not self.has_signal():return
         p=QPainter(self);p.setRenderHint(QPainter.Antialiasing);live=self.live()

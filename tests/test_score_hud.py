@@ -58,6 +58,27 @@ def test_reward_colors_and_number_formats(app):
     assert format_score(1e20)=='1e+20' and [format_reward(v) for v in (1.,-1.,0.,2.25)]==['+1.0','-1.0','0.0','+2.2']
     hud.reading=dict(READING,score=125.,reward=0.5,event_count=3);assert [t for t,_ in hud.primary_runs()]==['125','+0.5']
 
+def test_reward_sign_and_colour_follow_the_shown_decimal(app):
+    from legamer.ui.score_hud import reward_color,NEUTRAL,NEGATIVE
+    from legamer.ui.icons import ACCENT
+    assert [format_reward(v) for v in (.04,-.04,.05,-.06,-0.)]==['0.0','0.0','+0.1','-0.1','0.0']
+    assert [reward_color(v) for v in (.04,-.04,.06,-.06)]==[NEUTRAL,NEUTRAL,ACCENT,NEGATIVE]
+    hud=ScoreOverlay(clock=lambda:0)
+    for i,reward in enumerate((.04,-.04),1):
+        hud.reading=dict(READING,score=None,reward=reward,event_count=i);(text,color),=hud.primary_runs()
+        assert text=='0.0' and color==QColor(NEUTRAL) and count(render(hud),red)==0
+
+def test_long_korean_tag_with_loss_fits_the_window(app):
+    from PySide6.QtGui import QFontMetricsF
+    from legamer.ui.score_hud import PAD
+    hud=ScoreOverlay(clock=lambda:0);tag='보스전마지막페이즈클리어보너스획득연속콤보대성공'[:TAG_MAX];assert len(tag)==TAG_MAX
+    metrics=QFontMetricsF(hud.small)
+    assert metrics.horizontalAdvance(tag+'  ·  LOSS')>hud.width()-2*PAD   # unelided it would clip
+    hud.reading=dict(READING,event_tag=tag,outcome='loss');runs=[t for t,_ in hud.detail_runs()]
+    assert runs[1:]==['  ·  ','LOSS'] and runs[0].endswith('…') and tag.startswith(runs[0][:-1])
+    assert sum(metrics.horizontalAdvance(t) for t in runs)<=hud.width()-2*PAD
+    hud.reading=dict(READING,event_tag='coin',outcome='loss',event_count=2);assert [t for t,_ in hud.detail_runs()]==['coin','  ·  ','LOSS']
+
 def test_untrusted_tag_is_one_short_line(app):
     assert display_tag('boss\x00\x1b[31m\nkill\x7f‮  now\t\t!')=='boss[31m kill now !'
     long=display_tag('x'*200);assert len(long)==TAG_MAX and long.endswith('…')
