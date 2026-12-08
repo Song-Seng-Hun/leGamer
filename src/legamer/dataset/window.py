@@ -203,6 +203,13 @@ class LeGamerWindowDataset:
                           width=latest.get('client_width',256) if latest else 256,height=latest.get('client_height',256) if latest else 256,held=held,owned=(False,)*112 if self.is_v2 else held,
                           supported=(False,)*112 if self.is_v2 else tuple(row['supported']) if replay_video else tuple(row['supported']) if known else (False,)*(112 if self.is_v2 else 63) if window else (True,)+(False,)*62,
                           kind='SOURCE_MISSING' if window and not known else 'STATE',last_executed=(0.,0.,0.),dt=self.tick_dt[eid,tick]/1e9)
+        committed=None
+        if self.is_v2 and tick>0:
+            prior=episode['signals'][tick-1]
+            if prior['loss_mask'] and prior['decision_ns']+FRAME_PERIOD_NS<=decision and prior.get('input_epoch')==row.get('input_epoch') and prior.get('control_source')==row.get('control_source'):
+                committed,_=decode_label(prior['action_json'])
+                from dataclasses import replace
+                state=replace(state,last_executed=(committed.dx,committed.dy,committed.wheel_y))
         sample=self.assembler.assemble(eid,decision,frames,lambda fid:self.frame_image(eid,fid),
             goal_text=episode['replay'].frames[0]['goal_text'],state=state)
         if self.deployment_contract is not None:
@@ -229,6 +236,8 @@ class LeGamerWindowDataset:
                 actuator_caps.append(carrier.actuator_capabilities if valid else None)
             steps.append(step); mask.append(valid)
         if self.is_v2:sample.update(action_format='action-v2',motion=self.motion,channel_table_hash=CHANNEL_TABLE_HASH,channel_label_mask=tuple(channel_masks),actuator_capabilities=tuple(actuator_caps),observation_supported=tuple(row['supported']),ownership_observed=False)
+        sample['committed_step']=committed
+        sample['observation_capture_ns']=sample['frame_capture_ns'][-1] if 'frame_capture_ns' in sample else decision
         sample.update(control_source=row.get('control_source','demo'),input_epoch=row.get('input_epoch',0),target_steps=tuple(steps),action_loss_mask=np.array(mask,dtype=bool),split=self.split)
         return sample
 

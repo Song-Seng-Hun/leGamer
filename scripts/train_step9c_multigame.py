@@ -27,22 +27,29 @@ def main():
     ap.add_argument('--use-quality-weights',action='store_true',help='Fine-tune using optional feedback sidecars; excludes negative ticks')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--seed', type=int, default=0)
-    ap.add_argument('--architecture',choices=('unified_haru','legacy'),default='unified_haru')
+    ap.add_argument('--architecture',choices=('unified_haru','unified_platon','legacy'),default='unified_haru')
     ap.add_argument('--action-format',choices=('action-v1','action-v2'),default='action-v1')
     ap.add_argument('--action-profile',choices=('ui_client_px','game_raw_counts'),default='ui_client_px')
     ap.add_argument('--raw-count-transform',help='Explicit raw-counts:<source> transform for action-v2 FPS')
     ap.add_argument('--training-capabilities',help='JSON deployment manifest; independent of recorded observer masks')
     ap.add_argument('--frame-stack',type=int,choices=(1,4),default=None)
     ap.add_argument('--tick-stride-range',type=int,nargs=2,default=(1,1))
+    ap.add_argument('--stateless',action='store_true',help='Independent shuffled windows, no episode memory')
+    ap.add_argument('--chunk-steps',type=int,default=4)
+    ap.add_argument('--burn-in',type=int,default=0)
+    ap.add_argument('--with-audio',action='store_true',help='Allocate Platon audio towers; synchronized audio_inputs required per sample')
+    ap.add_argument('--central-every-n-ticks',type=int,choices=(1,2,4),default=2)
     args = ap.parse_args()
+    if args.architecture=='unified_platon' and args.action_format!='action-v2':ap.error('unified_platon model action-v3 requires --action-format action-v2 wire')
+    if args.with_audio:ap.error('multi-game screen dataset has no synchronized mel/acoustic/noise inputs; use typed audio_inputs API')
 
     import torch
     from legamer.adapters.hnets import HNetBCPolicy
     from legamer.adapters.trainer import MixedGameTrainer
 
     torch.manual_seed(args.seed)
-    args.frame_stack=args.frame_stack or (4 if args.architecture=='unified_haru' else 1)
-    if (args.architecture=='unified_haru' or args.frame_stack==4) and args.vision_checkpoint is not None:ap.error('temporal4 uses VisionHiT weights; the legacy portable2D vision checkpoint is incompatible')
+    args.frame_stack=args.frame_stack or (4 if args.architecture in ('unified_haru','unified_platon') else 1)
+    if (args.architecture in ('unified_haru','unified_platon') or args.frame_stack==4) and args.vision_checkpoint is not None:ap.error('temporal4 uses VisionHiT weights; the legacy portable2D vision checkpoint is incompatible')
     motion=None
     training_capabilities=None
     if args.action_format=='action-v2':
@@ -55,7 +62,7 @@ def main():
         from hnets.action_v2 import MotionSpec
         if not args.raw_count_transform:ap.error('v2 FPS requires --raw-count-transform raw-counts:<source>')
         motion=MotionSpec('GAME_RAW_COUNTS','raw_count',coordinate_transform_id=args.raw_count_transform)
-    policy = HNetBCPolicy.from_checkpoint(args.checkpoint,device=args.device,architecture=args.architecture,action_format=args.action_format,action_profile=args.action_profile,motion=motion,**(dict(vision_backend='hit',vision_cfg=dict(t_patch=args.frame_stack)) if args.architecture=='unified_haru' or args.frame_stack==4 else {}))
+    policy = HNetBCPolicy.from_checkpoint(args.checkpoint,device=args.device,architecture=args.architecture,action_format=args.action_format,action_profile=args.action_profile,motion=motion,**(dict(vision_backend='hit',with_audio=False,central_every_n_ticks=args.central_every_n_ticks) if args.architecture=='unified_platon' else dict(vision_backend='hit',vision_cfg=dict(t_patch=args.frame_stack)) if args.architecture=='unified_haru' or args.frame_stack==4 else {}))
     if args.vision_checkpoint is not None:
         from legamer.adapters.vpt import load_vision_checkpoint
         load_vision_checkpoint(policy.vision, args.vision_checkpoint)
@@ -71,7 +78,7 @@ def main():
         seed=args.seed,
         use_quality_weights=args.use_quality_weights,
         use_voice_goals=args.use_voice_goals,
-        architecture=args.architecture,frame_stack=args.frame_stack,tick_stride_range=tuple(args.tick_stride_range),
+        stateful=not args.stateless,chunk_steps=args.chunk_steps,burn_in=args.burn_in,architecture=args.architecture,frame_stack=args.frame_stack,tick_stride_range=tuple(args.tick_stride_range),
         allowed_profiles=(args.action_profile,),
         training_capabilities=training_capabilities,
     )

@@ -31,7 +31,7 @@ class WindowCaptureSource:
 
 
 class HNetPolicyBackend:
-    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8,action_format='action-v1',action_profile='ui_client_px',motion=None,deployment_contract=None):
+    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8,action_format='action-v1',action_profile='ui_client_px',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2):
         import os,warnings,logging
         if str(device).startswith('cuda'):
             value=os.environ.get('CUDA_LAUNCH_BLOCKING')
@@ -39,13 +39,14 @@ class HNetPolicyBackend:
             if value=='1':warnings.warn('CUDA_LAUNCH_BLOCKING=1 diagnostic mode can violate realtime latency; caller debug choice retained',RuntimeWarning,stacklevel=2)
         import torch
         from ..adapters.hnets import HNetBCPolicy
-        config=dict(vision_config or {});config.setdefault('t_patch',4)
+        config=vision_config if architecture=='unified_platon' else dict(vision_config or {})
+        if architecture!='unified_platon':config.setdefault('t_patch',4)
         if motion is not None:
             from hnets.action_v2 import MotionSpec
             motion=MotionSpec(**dict(motion,axis_range=tuple(motion.get('axis_range',(256.,256.)))))
         self.action_format=action_format;self.action_profile=action_profile
         self.torch=torch;self.device=device;self.last_talk=None;self.generate_talk=generate_talk;self._talk_sample=None
-        self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=device,horizon=horizon,vision_cfg=config,vision_backend='hit',architecture=architecture,max_center_tokens=max_center_tokens,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,action_profile=action_profile,motion=motion,deployment_contract=deployment_contract).eval()
+        self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=device,horizon=horizon,vision_cfg=config,vision_backend='hit',architecture=architecture,max_center_tokens=max_center_tokens,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,action_profile=action_profile,motion=motion,deployment_contract=deployment_contract,with_audio=with_audio,central_every_n_ticks=central_every_n_ticks).eval()
         if self.policy.frame_stack!=4:raise ValueError('async backend requires temporal4 policy')
         if policy_checkpoint is not None:
             state=torch.load(policy_checkpoint,map_location='cpu',weights_only=True)
@@ -74,6 +75,8 @@ class HNetPolicyBackend:
         return ActionChunk(chunk.chunk_id,steps,chunk.commit_prefix,profile=sample['state'].profile)
     def after_plan_publish(self):
         """Run optional AR only after the model worker has published ready action."""
+        if self.policy.architecture=='unified_platon':
+            self.last_talk=self.policy.last_talk;return
         sample=self._talk_sample;self._talk_sample=None
         if sample is None:return
         with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):
@@ -122,12 +125,25 @@ class SafeActuatorBackend:
         if observed.rejection(c.binding.pid) or observed.geometry!=c.binding.geometry:raise ValueError('observed target/geometry changed')
         meta=observed.cursor_metadata()
         # Refresh observations; held/pending/owned remain the executor ledger.
-        return c.core.snapshot(cursor_uv=(meta['cursor_u'],meta['cursor_v']) if meta['cursor_valid'] else (0.,0.),width=w,height=h,cursor_position_valid=meta['cursor_valid'],cursor_visible=meta['cursor_visible'])
+        completed=self.confirmed_step(time.monotonic_ns())
+        return c.core.snapshot(last_executed=(completed.dx,completed.dy,completed.wheel_y) if c.is_v2 and completed is not None else (0.,0.,0.),cursor_uv=(meta['cursor_u'],meta['cursor_v']) if meta['cursor_valid'] else (0.,0.),width=w,height=h,cursor_position_valid=meta['cursor_valid'],cursor_visible=meta['cursor_visible'])
+    def submit_plan(self,plan,*,anchor_ms,start_index):
+        """Enqueue the whole future suffix once; controller owns50ms execution."""
+        if type(start_index) is not int or not 0<=start_index<plan.commit_prefix or type(anchor_ms) is not int:raise ValueError('phase-bound suffix required')
+        origin=plan.steps[start_index].offset_ms;binding=self.controller.binding
+        steps=tuple(replace(s,offset_ms=s.offset_ms-origin) for s in plan.steps[start_index:plan.commit_prefix])
+        start_ms=anchor_ms+origin
+        chunk=replace(plan,chunk_id=f'{plan.chunk_id}:{start_ms}',steps=steps,commit_prefix=len(steps),source=binding.source,target=binding.target,
+            obs_id=binding.obs_id,start_ms=start_ms,available_at_ms=min(start_ms,self.controller.clock.now_ns()//1_000_000),lease_until_ms=binding.lease_until_ms)
+        return self.controller.submit(chunk)
+
     def execute_step(self,step,plan,*,start_ms):
         # Model supplies action intent only. Binding/lease remain host-owned.
         s=replace(step,offset_ms=0)
-        chunk=replace(plan,chunk_id=f'{plan.chunk_id}:{step.step_id}:{start_ms}',steps=(s,),commit_prefix=1,source=self.binding.source,target=self.binding.target,obs_id=self.binding.obs_id,start_ms=start_ms,available_at_ms=min(start_ms,time.monotonic_ns()//1_000_000),lease_until_ms=self.binding.lease_until_ms)
+        chunk=replace(plan,chunk_id=f'{plan.chunk_id}:{step.step_id}:{start_ms}',steps=(s,),commit_prefix=1,source=self.binding.source,target=self.binding.target,obs_id=self.binding.obs_id,start_ms=start_ms,available_at_ms=min(start_ms,self.controller.clock.now_ns()//1_000_000),lease_until_ms=self.binding.lease_until_ms)
         return self.controller.submit(chunk)
+    def confirmed_step(self,now_ns):return self.controller.confirmed_step(now_ns)
+    def complete_plan(self,reason):return self.controller.complete_plan(reason)
     def tick(self):return self.controller.tick()
     def stop(self,reason):self.controller.stop(reason)
     def request_stop(self,reason='stopped'):self.controller.request_stop(reason)

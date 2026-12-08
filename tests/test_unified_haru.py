@@ -92,7 +92,7 @@ def test_real_spawn_publishes_action_before_blocked_talk(tmp_path,stop_during_ta
     from legamer.runtime.async_pipeline import AsyncPipeline,AsyncConfig,BackendSpec
     from test_temporal_runtime import _start_ready,_assert_clean
     context=mp.get_context('spawn');act_ready=context.Event();held=context.Event();started=context.Event();finish=context.Event();audit=tmp_path/'audit.json'
-    runtime=AsyncPipeline(BackendSpec(FakeCapture),BackendSpec(HeldTalkPolicy,dict(actuator_ready=act_ready,talk_started=started,talk_finish=finish)),BackendSpec(ReadyActuator,dict(audit=str(audit),ready=act_ready,held=held)),config=AsyncConfig(width=8,height=8,join_timeout_s=2.))
+    runtime=AsyncPipeline(BackendSpec(FakeCapture),BackendSpec(HeldTalkPolicy,dict(actuator_ready=act_ready,talk_started=started,talk_finish=finish)),BackendSpec(ReadyActuator,dict(audit=str(audit),ready=act_ready,held=held)),config=AsyncConfig(width=8,height=8,horizon=8,join_timeout_s=2.))
     try:
         _start_ready(runtime);assert started.wait(5)
         assert held.wait(.25),'action was withheld until talk completed'

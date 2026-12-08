@@ -29,6 +29,7 @@ class AlignActuator:
         time.sleep(.12);self.audit=audit;Path(audit).write_text('constructed')
     def state(self):return ActionStateV2(width=1920,height=1080,cursor_uv=(100/1919,100/1079),supported=DeploymentContract().capability_limits)
     def execute_step(self,*a,**kw):return True
+    def submit_plan(self,*a,**kw):return True
     def tick(self):return True
     def stop(self,reason):pass
     def close(self):return True
@@ -44,7 +45,12 @@ def test_spawn_slow112_state_before_prewarm_and_invalid_artifact_before_actuator
         folder=tmp_path/str(armed);folder.mkdir();c,cap,model,act=specs(folder,armed=armed,valid=valid)
         runtime=AsyncPipeline(cap,model,act,config=AsyncConfig(deployment_contract=c.to_dict()))
         try:
-            runtime.start();runtime.wait(1.8)
+            runtime.start()
+            if valid:
+                assert runtime.ready.wait(10),'prewarm readiness timeout'
+                runtime.wait(.3)
+            else:
+                assert runtime.stop_event.wait(10),'invalid artifact was not rejected'
         finally:result=runtime.stop()
         if valid:
             proof=json.loads((folder/'model').read_text());assert proof['sampled_ns']<=proof['prewarmed_ns']

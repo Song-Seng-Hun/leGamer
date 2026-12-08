@@ -69,11 +69,22 @@ class ActuatorSnapshot:
     state:object
     sampled_ns:int
     valid:bool=True
+    committed_step:object=None
     def __post_init__(self):
         ns(self.sampled_ns)
         if type(self.valid) is not bool:raise ValueError('state validity must be explicit bool')
-    def to_dict(self):return dict(state=asdict(self.state),sampled_ns=self.sampled_ns,state_valid=self.valid)
+        if self.committed_step is not None:
+            from .action_v2 import ActionStepV2
+            if type(self.committed_step) is not ActionStepV2 or getattr(self.state,'action_format','action-v1')!='action-v2':raise ValueError('confirmed microstep requires typed v2 state')
+    def to_dict(self):
+        value=dict(state=asdict(self.state),sampled_ns=self.sampled_ns,state_valid=self.valid)
+        if self.committed_step is not None:value['committed_step']=asdict(self.committed_step)
+        return value
     @classmethod
     def from_dict(cls,value):
-        if set(value)!={'state','sampled_ns','state_valid'}:raise ValueError('timestamped typed actuator snapshot required')
-        return cls(state_from_dict(value['state']),value['sampled_ns'],value['state_valid'])
+        if set(value) not in ({'state','sampled_ns','state_valid'},{'state','sampled_ns','state_valid','committed_step'}):raise ValueError('timestamped typed actuator snapshot required')
+        step=value.get('committed_step')
+        if step is not None:
+            from .action_v2 import ActionStepV2
+            step=dict(step);step['commands']=tuple(step['commands']);step=ActionStepV2(**step)
+        return cls(state_from_dict(value['state']),value['sampled_ns'],value['state_valid'],step)

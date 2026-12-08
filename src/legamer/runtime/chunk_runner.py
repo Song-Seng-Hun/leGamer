@@ -106,3 +106,17 @@ def rollout_chunked(env,predict_chunk,*,max_steps=16,commit_prefix=4,episode_id=
         cleanup=tuple(ex.history[history:])
         if cleanup:env.apply_events(cleanup)
     return dict(success=success,false_clicks=false,stuck_holds=sum(ex.held),rejected=rejected,trace=trace,latencies_ms=timings,**controller.stats())
+
+
+def plan_phase(proposal,observation_capture_ns,now_ns,*,deadman_ms=400,lead_ns=35_000_000):
+    """Return future suffix index/deadline; never move t0 to dispatch time.
+
+    A skipped button/wheel edge could alter later legality, so stop rather than
+    replay or invent that history. Expired motion-only prefixes can be discarded.
+    """
+    if any(type(v) is not int or v<0 for v in (observation_capture_ns,now_ns,lead_ns)) or now_ns<observation_capture_ns:raise ValueError('invalid plan clock')
+    if now_ns-observation_capture_ns>=deadman_ms*1_000_000:raise ValueError('stale_observation')
+    offset=max(0,(now_ns+lead_ns-observation_capture_ns+49_999_999)//50_000_000)
+    if offset>=proposal.commit_prefix:raise ValueError('expired_horizon')
+    if any(any(s.commands) or s.wheel_y or s.text for s in proposal.steps[:offset]):raise ValueError('expired_action_edge')
+    return offset,observation_capture_ns+offset*50_000_000

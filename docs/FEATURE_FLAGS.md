@@ -145,3 +145,17 @@ an alias is saved. Prefer the8 recent-name choices for ROM/emulator switching.
 --game-name supplies a session-only initial name; --no-auto-game-dir still wins.
 Unicode safe folder normalization is the default, with unchanged root containment.
 See [GAME_NAMING.md](GAME_NAMING.md) for priority, next-start behavior and limits.
+
+
+## ALIGN-3 stateful training and unified Platon
+
+Ordered episode-chunk training is the normal temporal-policy path; --stateless
+is an explicit independent-window ablation. --chunk-steps4 and --burn-in0 are
+bounded defaults; increase burn-in for a measured context need, at added cost.
+unified_platon is a separately trained architecture choice (action-v3 model,
+action-v2 wire), not a speed toggle for old weights. Native448x768 recipe,
+central cadence2 and positive validated updates are required for arming.
+with_audio=False for screen datasets; enable the API's with_audio=True only
+with synchronized typed audio features. --hud enables the protected inference
+presentation on a local desktop with capture-exclusion support. See
+[ALIGN3_TRAIN_INFER.md](ALIGN3_TRAIN_INFER.md) for stop policy and migration limits.

@@ -155,6 +155,7 @@ class CaptureSession:
             self.info.update(schema_version='0.5',profile=self.motion.profile,action_format='action-v2',labeler_version=config['version'],compiler_config=config,compiler_config_id=hashlib.sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest())
         if getattr(backend,'spatial_recipe',None):self.info.update(spatial_recipe=backend.spatial_recipe,canvas_hw=[448,768])
         if self.deployment_contract is not None:self.info['deployment_contract']=self.deployment_contract.to_dict()
+        self.info=json.loads(json.dumps(self.info))  # Compare persisted JSON lists, including MotionSpec axis ranges.
         info=self.root/'meta'/'info.json'
         if info.exists() and json.loads(info.read_text(encoding='utf-8'))!=self.info:raise ValueError('dataset schema/config mismatch')
         self.hwnd=hwnd;self.pid=state.pid;self.backend=backend;self.clock=clock

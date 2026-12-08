@@ -19,7 +19,8 @@ class ActiveInstruction:
     expires_ns: int | None = None
 
     def formatted(self):
-        return f"{SOURCE_TAG[self.source]} {self.text}"
+        from ..core.deployment import format_goal
+        return format_goal(self.text,self.source)[0]
 
 
 class InstructionSlot:
@@ -30,6 +31,7 @@ class InstructionSlot:
             raise ValueError('default_ttl_ns must be None or a positive integer')
         self.default_ttl_ns = default_ttl_ns
         self._active: ActiveInstruction | None = None
+        self.version=0
 
     @property
     def active(self):
@@ -54,7 +56,10 @@ class InstructionSlot:
         if effective_ttl is not None and (type(effective_ttl) is not int or effective_ttl <= 0):
             raise ValueError('ttl_ns must be None or a positive integer')
         expires = None if effective_ttl is None else now_ns + effective_ttl
-        self._active = ActiveInstruction(text=text.strip(), source=source, issued_ns=now_ns, expires_ns=expires)
+        from ..core.deployment import format_goal
+        formatted,_=format_goal(text,source)
+        self._active = ActiveInstruction(text=formatted.split("]",1)[1].strip(), source=source, issued_ns=now_ns, expires_ns=expires)
+        self.version+=1
         return True
 
     def set_user(self,text,*,ttl_s=15.,now_ns=None):
@@ -67,6 +72,7 @@ class InstructionSlot:
         """Release the current instruction and return to autonomous IDLE mode."""
         was_active = self._active is not None
         self._active = None
+        if was_active:self.version+=1
         return was_active
 
     def poll(self, now_ns):
@@ -75,4 +81,10 @@ class InstructionSlot:
             raise ValueError('now_ns must be a non-negative integer')
         if self._active is not None and self._active.expires_ns is not None and now_ns >= self._active.expires_ns:
             self._active = None
+            self.version+=1
         return '' if self._active is None else self._active.formatted()
+
+    def snapshot(self,now_ns):
+        text=self.poll(now_ns)
+        return dict(goal_text=text,goal_source=self._active.source if self._active else None,
+                    instruction_version=self.version,instruction_expires_ns=self._active.expires_ns if self._active else None)

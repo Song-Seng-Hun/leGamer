@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from uuid import uuid4
 import copy,math,queue,threading
+from collections import deque
 from ..core.codec import VirtualExecutor,ActionState,ActionChunk,ActionConflict,CHANNELS,MOTION,PROFILE
 from ..core.schema import ExecutionReceipt
 from .driver import TAG
@@ -30,7 +31,7 @@ class SafeExecutionController:
         if type(max_lateness_ms) is not int or max_lateness_ms<0:raise ValueError('invalid lateness budget')
         if binding.action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
         self.is_v2=binding.action_format=='action-v2';self.channels=CHANNELS_V2 if self.is_v2 else CHANNELS
-        self.carry=(0.,0.);self.motion=None
+        self.carry=(0.,0.);self.motion=None;self.completed_steps=deque(maxlen=4)
         if self.is_v2:
             game=binding.profile=='game_raw_counts'
             self.motion=MotionSpec('GAME_RAW_COUNTS' if game else 'UI_PIXEL','raw_count' if game else 'physical_px',tuple(binding.axis_range),binding.coordinate_transform_id)
@@ -100,11 +101,15 @@ class SafeExecutionController:
             if chunk.start_ms<self._now():return 'late_chunk'
             if any(chunk.start_ms+s.offset_ms>=chunk.lease_until_ms for s in chunk.steps[:chunk.commit_prefix]):return 'lease_expired'
         return None
-    def _cancel(self,reason):
+    def _cancel(self,reason,*,terminal=True):
         self.carry=(0.,0.)
         first=self.reason is None
-        if first:self.reason=reason
-        self.stop_event.set();self.core.hard_cancel(reason)
+        if terminal:
+            if first:self.reason=reason
+            self.stop_event.set();self.core.hard_cancel(reason)
+        else:
+            self.core._queue=[];self.core._release_all_owned()
+        self.completed_steps.clear()
         result=self.driver.release_channels(tuple(self.driver.owned),foreign=tuple(self.foreign))
         owners={self.channel_owners.get(call['channel'],self.active_id) for call in result.calls}
         for owner in owners:
@@ -116,8 +121,21 @@ class SafeExecutionController:
         for channel in tuple(self.channel_owners):
             if channel not in self.driver.owned:self.channel_owners.pop(channel)
         if first and self.active_id:self._record('dropped',self.active_id,accepted=True,reason=reason)
-        self.stopped.set()
+        if not terminal and (result.pending or result.errors or result.transferred):
+            self.reason='cleanup_incomplete';self.stop_event.set();self.core._closed=True;terminal=True
+        if terminal:self.stopped.set()
         return result
+    def complete_plan(self,reason='instruction_changed'):
+        """Release this plan's owned effects without clearing any STOP latch."""
+        with self.lock:
+            if self.closed or self.stop_event.is_set():return False
+            self._cancel(reason,terminal=False)
+            return not self.stop_event.is_set() and not self.driver.owned
+
+    def confirmed_step(self,now_ns):
+        with self.lock:
+            return next((s for at,s in reversed(self.completed_steps) if at+50_000_000<=now_ns<at+100_000_000),None)
+
     @property
     def pending_cleanup(self):return tuple(sorted(self.driver.owned))
     def request_stop(self,reason='stopped'):
@@ -221,6 +239,7 @@ class SafeExecutionController:
                 due=min(policy,cleanup)
                 if due>now:break
                 if policy<now-self.max_lateness_ms:self._cancel('late_chunk');return False
+                completed=self.core._queue[0][2] if policy==due else None
                 before=len(self.core.history);next_carry=self.carry;attempted_motion=None;driver_attempted=False;motion_attempted=False
                 try:
                     self.core.advance(int(due))
@@ -266,6 +285,7 @@ class SafeExecutionController:
                         reason=self._gate()
                         if reason:raise ActionConflict(reason)
                         self.carry=next_carry
+                    if completed is not None:self.completed_steps.append((int(due)*1_000_000,completed))
                 except (OSError,ActionConflict) as e:
                     if self.is_v2 and attempted_motion is not None:self._record('effect',self.active_id,accepted=True,reason='uncertain_or_partial_submission' if driver_attempted else 'canceled_before_submission',effect=dict(motion=attempted_motion,driver_submission_attempted=driver_attempted))
                     self._cancel(str(e));return False

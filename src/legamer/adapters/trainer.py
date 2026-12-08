@@ -29,8 +29,8 @@ def apply_condition_dropout(goal_text, *, stage='instruct', drop_prob=0.25, sour
     if text.startswith(('[USER]', '[SYS2]', '[SELF]')):
         if stage!='thinking':return text
         text=text.split(']',1)[1].lstrip()  # Thinking curriculum explicitly changes speaker to SELF.
-    tag = SOURCE_TAG['self'] if stage == 'thinking' else SOURCE_TAG.get(source, SOURCE_TAG['sys2'])
-    return f'{tag} {text}'
+    from ..core.deployment import format_goal
+    return format_goal(text, 'self' if stage=='thinking' else source)[0]
 
 
 def compute_joint_step_loss(policy, sample, *, recon_weight=0.1, quality_weight=1.0):
@@ -51,7 +51,7 @@ def compute_joint_step_loss(policy, sample, *, recon_weight=0.1, quality_weight=
         recon_out = policy.vision.reconstruction_loss(latest, weight=float(recon_weight))
         recon_loss = recon_out['loss']
     total = policy_loss + recon_loss if quality_weight == 1.0 else quality_weight * policy_loss + recon_loss
-    result=dict(loss=total,action_loss=action_loss,recon_loss=recon_loss,action_out=action_out)
+    result=dict(loss=total,action_loss=action_loss,recon_loss=recon_loss,weighted_policy_loss=quality_weight*policy_loss,action_out=action_out)
     if 'talk_loss' in action_out:result['talk_loss']=action_out['talk_loss']
     return result
 
@@ -85,9 +85,14 @@ class MixedGameTrainer:
         architecture=None,
         tick_stride_range=(1,1),
         training_capabilities=None,
+        stateful=True,
+        chunk_steps=4,
+        burn_in=0,
     ):
         if stage not in CURRICULUM_STAGES:
             raise ValueError(f'stage must be one of {CURRICULUM_STAGES}')
+        if type(stateful) is not bool or type(chunk_steps) is not int or chunk_steps<1 or type(burn_in) is not int or burn_in<0:raise ValueError("stateful/chunk_steps/burn_in contract required")
+        self.stateful=stateful;self.chunk_steps=chunk_steps;self.burn_in=burn_in
         self.policy = policy
         actual_architecture=getattr(policy,'architecture','legacy')
         if architecture is not None and architecture!=actual_architecture:raise ValueError('trainer/policy architecture mismatch')
@@ -125,7 +130,7 @@ class MixedGameTrainer:
             ds = LeGamerWindowDataset(
                 self.mixed.games[game][0].root,
                 split=split,
-                horizon=policy.action.cfg.horizon,
+                horizon=policy.horizon if hasattr(policy,'horizon') else policy.action.cfg.horizon,
                 cache_bytes=cache_bytes,
                 ffmpeg=ffmpeg,
                 frame_stack=frame_stack,tick_stride_range=tick_stride_range,seed=seed,
@@ -172,7 +177,7 @@ class MixedGameTrainer:
         self.use_cuda = next(self.policy.parameters()).is_cuda
         self.scaler = torch.amp.GradScaler('cuda', init_scale=32) if self.use_cuda else None
 
-    def _next_sample(self,reference=None):
+    def _next_sample(self,reference=None,*,drop_override=None):
         ref = self.mixed.sample(self.rng) if reference is None else reference
         ds = self.datasets[ref.game]
         idx = self.lookup[ref.game][(ref.episode_id, ref.tick_index)]
@@ -191,13 +196,30 @@ class MixedGameTrainer:
         sample['goal_text'] = apply_condition_dropout(
             sample.get('goal_text', ''),
             stage=self.stage,
-            drop_prob=self.drop_prob,
+            drop_prob=self.drop_prob if drop_override is None else float(drop_override),
             rng=self.rng,source=sample.get('goal_source','sys2'),
         )
-        if sample.get('deployment_contract') is not None and sample['goal_text']:
+        if sample['goal_text']:
             from ..core.deployment import format_goal
             sample['goal_text'],sample['goal_source']=format_goal(sample['goal_text'])
         return ref.game, sample
+
+    def _ordered_samples(self):
+        first=self.mixed.sample(self.rng)
+        if not self.stateful:return [self._next_sample(first)],0
+        drop=bool(self.drop_prob>0 and self.rng.random()<self.drop_prob)
+        ds=self.datasets[first.game];eid=first.episode_id
+        # Sample a supervised start; retain every preceding causal observation for burn-in.
+        index=self.lookup[first.game][eid,first.tick_index]
+        lo=max(0,index-self.burn_in)
+        indices=[j for j in range(lo,min(len(ds),index+self.chunk_steps)) if ds.index[j][0]==eid]
+        rows=[]
+        from dataclasses import replace
+        for j in indices:
+            _,tick=ds.index[j]
+            if (eid,tick) not in self.lookup[first.game]:continue
+            rows.append(self._next_sample(replace(first,tick_index=tick,decision_ns=ds.episodes[eid]['signals'][tick]['decision_ns']),drop_override=drop))
+        return rows,sum(1 for j in indices if j<index)
 
     def train_step(self):
         import torch
@@ -205,12 +227,26 @@ class MixedGameTrainer:
         self.policy.lm.eval()
         self.policy.reset_memory('episode_start')
         self.optimizer.zero_grad(set_to_none=True)
-        game, sample = self._next_sample()
+        rows,warm_count=self._ordered_samples()
+        game,sample=next((g,s) for g,s in reversed(rows) if s.get('quality_weight',1.)>0 and s['action_loss_mask'].any())
+        def chunk_loss():
+            losses=[]
+            # memory_chunk owns TBPTT; lifecycle still resets source/epoch discontinuities.
+            from contextlib import nullcontext
+            with self.policy.memory_chunk() if hasattr(self.policy,'memory_chunk') else nullcontext():
+                for i,(_,item) in enumerate(rows):
+                    if i<warm_count or item.get('quality_weight',1.)<=0 or not item['action_loss_mask'].any():
+                        with torch.no_grad():self.policy.features(item)
+                        self.policy.detach_memory()
+                    else:losses.append(compute_joint_step_loss(self.policy,item,recon_weight=self.recon_weight,quality_weight=item.get('quality_weight',1.0)))
+            if not losses:raise ValueError('ordered chunk has no supervised step')
+            return {key:torch.stack([v[key] for v in losses]).mean() for key in ('loss','action_loss','recon_loss','weighted_policy_loss')+ (('talk_loss',) if all('talk_loss' in v for v in losses) else ())}
+
         trainable = [p for p in self.policy.parameters() if p.requires_grad]
 
         if self.use_cuda:
             with torch.autocast('cuda', dtype=torch.float16):
-                out = compute_joint_step_loss(self.policy, sample, recon_weight=self.recon_weight,quality_weight=sample.get('quality_weight',1.0))
+                out = chunk_loss()
             self.scaler.scale(out['loss']).backward()
             self.scaler.unscale_(self.optimizer)
             grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, self.grad_clip))
@@ -219,7 +255,7 @@ class MixedGameTrainer:
             self.scaler.update()
             skipped = int(self.scaler.get_scale() < before)
         else:
-            out = compute_joint_step_loss(self.policy, sample, recon_weight=self.recon_weight,quality_weight=sample.get('quality_weight',1.0))
+            out = chunk_loss()
             out['loss'].backward()
             grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, self.grad_clip))
             self.optimizer.step()
@@ -233,10 +269,11 @@ class MixedGameTrainer:
             loss=float(out['loss'].detach()),
             action_loss=float(out['action_loss'].detach()),
             recon_loss=float(out['recon_loss'].detach()),
+            weighted_policy_loss=float(out['weighted_policy_loss'].detach()),
             grad_norm=grad_norm,
             skipped=skipped,
             **({'talk_loss':float(out['talk_loss'].detach())} if 'talk_loss' in out else {}),
-            **({'quality_weight':sample['quality_weight']} if self.use_quality_weights else {}),
+            **({'quality_weight':float(np.mean([s['quality_weight'] for i,(_,s) in enumerate(rows) if i>=warm_count and s['quality_weight']>0 and s['action_loss_mask'].any()]))} if self.use_quality_weights else {}),
         )
 
     def train_steps(self, num_steps):

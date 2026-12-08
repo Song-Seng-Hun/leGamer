@@ -35,7 +35,9 @@ class FakePolicy:
         if self.stall_after and self.calls>=self.stall_after:time.sleep(.8)
         time.sleep(self.delay);self.calls+=1
         commands=[0]*63;commands[CHANNELS.index('LMB')]=1
-        steps=tuple(ActionStep(f'{self.calls}:{i}',i*50,commands=tuple(commands) if i==0 else (0,)*63) for i in range(commit_prefix))
+        # A valid forecast puts its edge in a still-future slot after simulated compute.
+        edge=min(commit_prefix-1,(time.monotonic_ns()-sample['frame_capture_ns'][-1]+49_999_999+75_000_000)//50_000_000)
+        steps=tuple(ActionStep(f'{self.calls}:{i}',i*50,commands=tuple(commands) if i==edge else (0,)*63) for i in range(commit_prefix))
         return ActionChunk(f'plan{self.calls}',steps,commit_prefix,profile=sample['state'].profile)
     def close(self):pass
 
@@ -56,6 +58,10 @@ class FakeActuator:
         self.driver=RecordingFakeDriver();foreign=tuple(i==CHANNELS.index('A') for i in range(63))
         self.controller=SafeExecutionController(IntentBinding(123,42,(256,256,0,0),'host',time.monotonic_ns()//1_000_000+10_000),backend=Backend(),clock=MonotonicClock(),driver=self.driver,state=ActionState(held=foreign))
     def state(self):return self.controller.core.snapshot()
+    def complete_plan(self,reason):return self.controller.complete_plan(reason)
+    def submit_plan(self,plan,**kwargs):
+        from legamer.runtime.async_backends import SafeActuatorBackend
+        return SafeActuatorBackend.submit_plan(self,plan,**kwargs)
     def execute_step(self,step,plan,*,start_ms):
         from dataclasses import replace
         s=replace(step,offset_ms=0)
@@ -152,7 +158,7 @@ print('TEMPORAL_ADAPTER_PREWARM_PASS')
 
 def _runtime(tmp_path,**policy):
     audit=tmp_path/'audit.json'
-    runtime=AsyncPipeline(BackendSpec(FakeCapture),BackendSpec(FakePolicy,policy),BackendSpec(FakeActuator,dict(audit=str(audit))),config=AsyncConfig(width=8,height=8,join_timeout_s=2.))
+    runtime=AsyncPipeline(BackendSpec(FakeCapture),BackendSpec(FakePolicy,policy),BackendSpec(FakeActuator,dict(audit=str(audit))),config=AsyncConfig(width=8,height=8,horizon=8,join_timeout_s=2.))
     return runtime,audit
 
 
@@ -181,7 +187,8 @@ def test_real_spawn_shm_latest_replace_continuation_and_cleanup(tmp_path):
     assert any(b-a>1 for a,b in zip(plans,plans[1:]))
     steps=[e for e in result['events'] if e['kind']=='step']
     assert any(e['index']>0 for e in steps)
-    assert sum(e['index']==0 for e in steps)>=2
+    assert all(e['scheduled_ns']==e['observation_capture_ns']+e['index']*50_000_000 for e in steps)
+    assert all(e['index']>0 for e in steps)  # Expired t0 is never shifted to dispatch time.
     latest=None
     for event in result['events']:
         if event['role']=='actuator' and event['kind']=='replace':latest=event['chunk_id']
@@ -249,7 +256,7 @@ def test_real_spawn_fresh_plan_cannot_refresh_stale_capture(tmp_path):
 
 def _hardkill_host(connection,audit,held):
     # All grandchildren are fake-backend processes owned by this test host.
-    runtime=AsyncPipeline(BackendSpec(FakeCapture),BackendSpec(FakePolicy,dict(delay=.08)),BackendSpec(FakeActuator,dict(audit=audit,held=held)),config=AsyncConfig(width=8,height=8,join_timeout_s=2.))
+    runtime=AsyncPipeline(BackendSpec(FakeCapture),BackendSpec(FakePolicy,dict(delay=.13)),BackendSpec(FakeActuator,dict(audit=audit,held=held)),config=AsyncConfig(width=8,height=8,horizon=8,join_timeout_s=2.))
     try:
         runtime.start()
         connection.send(dict(pids={role:p.pid for role,p in runtime.processes.items()},shared_names=runtime.shared_names))

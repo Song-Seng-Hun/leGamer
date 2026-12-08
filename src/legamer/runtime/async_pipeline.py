@@ -11,7 +11,7 @@ from typing import Protocol
 import numpy as np
 from ..core.frame_stack import RecentFrameStack,FRAME_PERIOD_NS
 from ..core.codec import ActionState,ActionChunk,encode_chunk,decode_chunk
-from .chunk_runner import ChunkExecutionController
+from .chunk_runner import plan_phase
 
 
 class CaptureSource(Protocol):
@@ -25,7 +25,7 @@ class PolicyBackend(Protocol):
 
 class ActuatorBackend(Protocol):
     def state(self): ...
-    def execute_step(self,step,plan,*,start_ms): ...
+    def submit_plan(self,plan,*,anchor_ms,start_index): ...
     def tick(self): ...
     def stop(self,reason): ...
     def close(self): ...
@@ -57,10 +57,17 @@ class AsyncConfig:
     episode_id:str='runtime'
     deployment_contract:dict|None=None
     goal_source:str|None=None
+    instruction_ttl_ns:int|None=None
+    instruction_version:int=0
     def __post_init__(self):
         if any(type(x) is not int or x<1 for x in (self.width,self.height,self.horizon,self.deadman_ms)) or self.frame_stack!=4 or self.period_ns!=FRAME_PERIOD_NS or self.horizon>8:
             raise ValueError('4-frame20Hz contract and positive dimensions/horizon/deadman required')
         if not 0<self.join_timeout_s<=30:raise ValueError('bounded positive join timeout required')
+        from ..core.deployment import format_goal
+        goal,source=format_goal(self.goal_text,self.goal_source)
+        if len(goal.encode('utf8'))>4096:raise ValueError('instruction exceeds bounded mailbox')
+        object.__setattr__(self,'goal_text',goal);object.__setattr__(self,'goal_source',source)
+        if type(self.instruction_version) is not int or self.instruction_version<0 or (self.instruction_ttl_ns is not None and (type(self.instruction_ttl_ns) is not int or self.instruction_ttl_ns<1)):raise ValueError('invalid instruction TTL/version')
         if self.deployment_contract is not None:
             from ..core.deployment import DeploymentContract
             c=DeploymentContract.from_dict(self.deployment_contract)
@@ -135,6 +142,15 @@ def _unpack_frame(payload,config):
     return info
 
 
+def _actuator_snapshot(backend):
+    from ..core.deployment import ActuatorSnapshot
+    state=backend.state();now=time.monotonic_ns();step=None
+    if getattr(state,'action_format','action-v1')=='action-v2':
+        read=getattr(backend,'confirmed_step',None)
+        step=read(now) if read is not None else None
+        state=replace(state,last_executed=(step.dx,step.dy,step.wheel_y) if step is not None else (0.,0.,0.))
+    return ActuatorSnapshot(state,now,state.cursor_position_valid or state.profile=='game_raw_counts',step)
+
 def _read_state(slot):
     item=slot.read()
     if item is None:return None
@@ -144,6 +160,16 @@ def _read_state(slot):
     return snapshot
 
 
+def _instruction(slots,config,now,started):
+    if len(slots)>3:
+        item=slots[3].read()
+        if item is None:raise RuntimeError('instruction snapshot unavailable')
+        value=json.loads(item[1])
+        expires=value['instruction_expires_ns']
+        if expires is not None and now>=expires:value=dict(value,goal_text='',goal_source=None)
+        return value
+    return dict(goal_text=config.goal_text if config.instruction_ttl_ns is None or now-started<config.instruction_ttl_ns else '',goal_source=config.goal_source,instruction_version=config.instruction_version)
+
 def _running(stop):
     parent=mp.parent_process()
     if parent is not None and not parent.is_alive():stop.set()
@@ -151,7 +177,7 @@ def _running(stop):
 
 
 def _capture_loop(backend,config,slots,stop,ready,events,counters):
-    frames,_,_=slots;ring=RecentFrameStack(config.frame_stack,frame_size=(config.height,config.width));deadline=time.monotonic_ns();seq=0
+    frames,_,_=slots[:3];ring=RecentFrameStack(config.frame_stack,frame_size=(config.height,config.width));deadline=time.monotonic_ns();seq=0
     while _running(stop):
         now=time.monotonic_ns()
         if now<deadline:
@@ -167,7 +193,7 @@ def _capture_loop(backend,config,slots,stop,ready,events,counters):
 
 
 def _model_loop(backend,config,slots,stop,ready,events,counters):
-    frames,plans,states=slots;seen=0;previous=None
+    frames,plans,states=slots[:3];seen=0;previous=None;instruction_started=time.monotonic_ns();last_instruction=None
     first=None
     while first is None and _running(stop):
         first=frames.read();stop.wait(.002 if first is None else 0)
@@ -186,6 +212,7 @@ def _model_loop(backend,config,slots,stop,ready,events,counters):
         if getattr(snapshot.state,'action_format','action-v1')!=c.action_format or snapshot.state.profile!=c.action_profile:raise ValueError('initial actuator state format/profile mismatch')
         if any(a and not b for a,b in zip(snapshot.state.supported,c.capability_limits)):raise ValueError('actuator state exceeds deployment capabilities')
     template=_unpack_frame(first[1],config)
+    template['capture_decision_ns']=template['decision_ns'];template['decision_ns']=time.monotonic_ns();template['model_started_ns']=template['decision_ns'];template['committed_step']=snapshot.committed_step
     template.update(state=snapshot.state,state_sampled_ns=snapshot.sampled_ns,state_valid=snapshot.valid,goal_text=config.goal_text,goal_source=config.goal_source,episode_id=config.episode_id)
     backend.prewarm(template)
     if not _running(stop):return
@@ -194,19 +221,26 @@ def _model_loop(backend,config,slots,stop,ready,events,counters):
         item=frames.read(seen)
         if item is None:stop.wait(.002);continue
         seq,payload=item;sample=_unpack_frame(payload,config)
-        started=time.monotonic_ns();decision=sample['decision_ns']
-        dt=.05 if previous is None else max(0.,(decision-previous)/1e9)
+        sample['capture_decision_ns']=sample['decision_ns']
         snapshot=_read_state(states)
         if snapshot is None:
             stop.wait(.003);continue  # Transient SHM contention retries; existing STOP/deadman bounds it.
         if not snapshot.valid:raise ValueError('actuator state invalid')
+        started=time.monotonic_ns();decision=started;sample['decision_ns']=decision
+        dt=.05 if previous is None else max(0.,(decision-previous)/1e9)
         if config.deployment_contract is not None and (getattr(snapshot.state,'action_format','action-v1')!=c.action_format or snapshot.state.profile!=c.action_profile or any(a and not b for a,b in zip(snapshot.state.supported,c.capability_limits))):raise ValueError('actuator state deployment mismatch')
-        sample.update(state=replace(snapshot.state,dt=dt),state_sampled_ns=snapshot.sampled_ns,state_valid=snapshot.valid,dt_ms=dt*1000,goal_text=config.goal_text,goal_source=config.goal_source,episode_id=config.episode_id,model_started_ns=started)
+        if started-snapshot.sampled_ns>=config.deadman_ms*1_000_000:raise ValueError('stale actuator state')
+        instruction=_instruction(slots,config,started,instruction_started)
+        goal=instruction['goal_text']
+        sample.update(observation_capture_ns=sample['frame_capture_ns'][-1],instruction_version=instruction['instruction_version'],committed_step=snapshot.committed_step)
+        sample.update(state=replace(snapshot.state,dt=dt),state_sampled_ns=snapshot.sampled_ns,state_valid=snapshot.valid,dt_ms=dt*1000,goal_text=goal,goal_source=instruction['goal_source'],episode_id=config.episode_id,model_started_ns=started)
+        changed=(goal,instruction['goal_source'],instruction['instruction_version'])
+        if changed!=last_instruction:_emit(events,'model','instruction',**instruction);last_instruction=changed
         proposal=backend.predict_chunk(sample,commit_prefix=config.horizon)
         if not _running(stop):break
         if not isinstance(proposal,ActionChunk):raise ValueError('policy must return ActionChunk')
         produced=time.monotonic_ns()
-        plans.write(json.dumps(dict(chunk=encode_chunk(proposal),produced_ns=produced,state_sampled_ns=sample['state_sampled_ns'],state_valid=sample['state_valid'],deployment_contract=config.deployment_contract,observation_capture_ns=sample['frame_capture_ns'][-1],frame_seq=sample['frame_seq'],target_version=config.target_version),allow_nan=False).encode())
+        plans.write(json.dumps(dict(chunk=encode_chunk(proposal),instruction_version=instruction['instruction_version'],goal_text=goal,produced_ns=produced,state_sampled_ns=sample['state_sampled_ns'],state_valid=sample['state_valid'],deployment_contract=config.deployment_contract,observation_capture_ns=sample['frame_capture_ns'][-1],frame_seq=sample['frame_seq'],target_version=config.target_version),allow_nan=False).encode())
         counters[1]+=1;seen=seq;previous=decision
         _emit(events,'model','plan',frame_seq=sample['frame_seq'],produced_ns=produced)
         after_publish=getattr(backend,'after_plan_publish',None)
@@ -217,14 +251,18 @@ def _model_loop(backend,config,slots,stop,ready,events,counters):
 
 
 def _actuator_loop(backend,config,slots,stop,ready,events,counters):
-    _,plans,states=slots
-    runner=ChunkExecutionController(lambda *a,**k:None,commit_prefix=config.horizon)
-    from ..core.deployment import ActuatorSnapshot
-    initial=backend.state()
-    states.write(json.dumps(ActuatorSnapshot(initial,time.monotonic_ns(),initial.cursor_position_valid or initial.profile=='game_raw_counts').to_dict(),allow_nan=False).encode())
-    seen=0;current=None;last_plan=None;deadline=time.monotonic_ns()
+    _,plans,states=slots[:3]
+    states.write(json.dumps(_actuator_snapshot(backend).to_dict(),allow_nan=False).encode())
+    seen=0;current=None;current_goal='';last_plan=None;next_hud_ns=time.monotonic_ns()
     while _running(stop):
         now=time.monotonic_ns()
+        live_instruction=_instruction(slots,config,now,now)
+        if current is not None and (live_instruction['goal_text']!=current_goal or live_instruction['instruction_version']!=current_instruction):
+            finish=getattr(backend,'complete_plan',None)
+            if finish is None or finish('instruction_changed') is not True:
+                backend.stop('instruction_cleanup_failed');stop.set();break
+            current=None;last_plan=now
+            _emit(events,'actuator','instruction_cleared',**live_instruction)
         item=plans.read(seen)
         if item is not None:
             seq,payload=item;data=json.loads(payload);proposal=decode_chunk(data['chunk'])
@@ -234,25 +272,28 @@ def _actuator_loop(backend,config,slots,stop,ready,events,counters):
             if now-data['observation_capture_ns']>=config.deadman_ms*1_000_000:
                 _emit(events,'actuator','stale_observation',capture_age_ms=(now-data['observation_capture_ns'])/1e6,produced_age_ms=(now-data['produced_ns'])/1e6)
                 backend.stop('stale_observation');stop.set();break
-            runner.replace_chunk(proposal,dict(state=backend.state(),goal_text=config.goal_text))
-            current=proposal;seen=seq;last_plan=min(data['produced_ns'],data['observation_capture_ns']);counters[2]+=1
+            live_instruction=_instruction(slots,config,now,now)
+            if len(slots)>3 and (data['instruction_version']!=live_instruction['instruction_version'] or data['goal_text']!=live_instruction['goal_text']):
+                seen=seq;_emit(events,'actuator','stale_instruction');continue
+            try:phase,phase_ns=plan_phase(proposal,data['observation_capture_ns'],now,deadman_ms=config.deadman_ms)
+            except ValueError as error:
+                _emit(events,'actuator',str(error));backend.stop(str(error));stop.set();break
+            if not backend.submit_plan(proposal,anchor_ms=(data['observation_capture_ns']+999_999)//1_000_000,start_index=phase):raise RuntimeError('actuator rejected plan')
+            current_goal=data['goal_text']
+            _emit(events,'actuator','phase',skipped=phase,anchor_ns=data['observation_capture_ns'],next_ns=phase_ns)
+            current=proposal;current_instruction=data['instruction_version'];seen=seq;last_plan=min(data['produced_ns'],data['observation_capture_ns']);counters[2]+=1
             _emit(events,'actuator','replace',plan_seq=seq,frame_seq=data['frame_seq'],chunk_id=proposal.chunk_id)
+            for index in range(phase,proposal.commit_prefix):
+                counters[3]+=1;_emit(events,'actuator','step',status='scheduled',chunk_id=proposal.chunk_id,step_id=proposal.steps[index].step_id,index=index,scheduled_ns=data['observation_capture_ns']+index*config.period_ns,observation_capture_ns=data['observation_capture_ns'])
         if ready.is_set() and last_plan is None:last_plan=now
         if last_plan is not None and now-last_plan>=config.deadman_ms*1_000_000:
             _emit(events,'actuator','deadman');backend.stop('deadman');stop.set();break
-        if now>=deadline:
-            if runner.pending:
-                step,info=runner.next_step(dict(state=backend.state(),goal_text=config.goal_text))
-                # Schedule from dispatch time, after SHM/decode work. The small
-                # host lead lets controller validation finish before the microstep.
-                if not backend.execute_step(step,current,start_ms=(time.monotonic_ns()+999_999)//1_000_000+5):
-                    runner.reject_last_step();raise RuntimeError('actuator rejected step')
-                counters[3]+=1;_emit(events,'actuator','step',chunk_id=current.chunk_id,step_id=step.step_id,index=info['chunk_step_index'])
-            deadline+=config.period_ns
-            if deadline<now-config.period_ns:deadline=now+config.period_ns
         if backend.tick() is False:raise RuntimeError('actuator safety gate stopped')
         snapshot=backend.state()
-        states.write(json.dumps(ActuatorSnapshot(snapshot,time.monotonic_ns(),snapshot.cursor_position_valid or snapshot.profile=='game_raw_counts').to_dict(),allow_nan=False).encode())
+        if now>=next_hud_ns:
+            _emit(events,'actuator','snapshot',held=list(snapshot.held),motion=list(snapshot.last_executed[:2]),sampled_ns=time.monotonic_ns(),action_format=getattr(snapshot,'action_format','action-v1'))
+            next_hud_ns=now+config.period_ns
+        states.write(json.dumps(_actuator_snapshot(backend).to_dict(),allow_nan=False).encode())
         stop.wait(.003)
 
 
@@ -288,7 +329,8 @@ def _child(role,spec,config,slots,stop,ready,cleanup_ack,events,counters,policy_
 
 class AsyncPipeline:
     """Real three-process entrypoint; caller explicitly supplies backend factories."""
-    def __init__(self,capture,policy,actuator,*,config=None):
+    def __init__(self,capture,policy,actuator,*,config=None,event_listener=None):
+        self.event_listener=event_listener
         self.config=config or AsyncConfig();self.context=mp.get_context('spawn')
         from pathlib import Path
         from ..core.deployment import DeploymentContract
@@ -322,11 +364,23 @@ class AsyncPipeline:
         self.counters=self.context.Array('Q',4,lock=False);self.history=deque(maxlen=256)
         self.slots=[];self.processes={};self.closed=False
         try:
-            for capacity in (self.config.frame_stack*3*self.config.width*self.config.height+16384,65536,16384):self.slots.append(SharedLatest(capacity,self.context))
+            for capacity in (self.config.frame_stack*3*self.config.width*self.config.height+16384,65536,16384,16384):self.slots.append(SharedLatest(capacity,self.context))
         except BaseException:
             for slot in self.slots:slot.close(unlink=True)
             raise
+        from .instruction_slot import InstructionSlot
+        self.instructions=InstructionSlot(default_ttl_ns=self.config.instruction_ttl_ns)
+        self.instructions.version=self.config.instruction_version
+        self.set_instruction(self.config.goal_text,source=self.config.goal_source)
         self.shared_names=tuple(slot.name for slot in self.slots)
+    def set_instruction(self,text,*,source='user',ttl_ns='default',now_ns=None):
+        now=time.monotonic_ns() if now_ns is None else now_ns
+        if not isinstance(text,str) or len(text.encode('utf8'))>4096:raise ValueError('bounded instruction text required')
+        if text:self.instructions.inject(text,source=source,now_ns=now,ttl_ns=ttl_ns)
+        else:self.instructions.complete()
+        self.slots[3].write(json.dumps(self.instructions.snapshot(now),allow_nan=False).encode())
+        return self.instructions.version
+
     def start(self):
         if self.closed or self.processes:raise RuntimeError('pipeline already started or closed')
         try:
@@ -337,7 +391,9 @@ class AsyncPipeline:
         return self
     def _drain(self):
         while True:
-            try:self.history.append(self.events.get_nowait())
+            try:
+                event=self.events.get_nowait();self.history.append(event)
+                if self.event_listener is not None:self.event_listener(event)
             except queue.Empty:break
     def wait(self,timeout):
         deadline=time.monotonic()+timeout
@@ -372,12 +428,18 @@ class AsyncPipeline:
 def main():
     import argparse
     from pathlib import Path
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--config',required=True);parser.add_argument('--seconds',type=float,default=10.)
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--config',required=True);parser.add_argument('--seconds',type=float,default=10.);parser.add_argument('--hud',action='store_true',help='Capture-excluded inference goal/text/input overlay')
     args=parser.parse_args();data=json.loads(Path(args.config).read_text(encoding='utf8'))
     if not 0<args.seconds<=3600:parser.error('seconds must be in(0,3600]')
     specs=[BackendSpec(**data[name]) for name in ('capture','policy','actuator')]
     runtime=AsyncPipeline(*specs,config=AsyncConfig(**data.get('runtime',{})))
-    try:runtime.start();print(json.dumps(runtime.wait(args.seconds),indent=2))
+    try:
+        runtime.start()
+        if args.hud:
+            from ..ui.inference_hud import run_inference_hud
+            result=run_inference_hud(runtime,args.seconds)
+        else:result=runtime.wait(args.seconds)
+        print(json.dumps(result,indent=2))
     finally:runtime.stop()
 
 if __name__=='__main__':main()

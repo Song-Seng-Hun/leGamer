@@ -178,6 +178,11 @@ class HNetBCPolicy(nn.Module):
     Frozen text LM stays FP32/eval. Caller uses CUDA FP16 autocast. Synthetic UI
     exposes LMB only; profile conversion is an explicit old-H-nets boundary.
     """
+    def __new__(cls,*args,**kwargs):
+        if cls is HNetBCPolicy and kwargs.get('architecture')=='unified_platon':
+            return object.__new__(UnifiedPlatonPolicy)
+        return super().__new__(cls)
+
     def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None,deployment_contract=None):
         super().__init__()
         if action_profile not in ("ui_client_px","game_raw_counts"):raise ValueError("unknown action profile")
@@ -187,7 +192,7 @@ class HNetBCPolicy(nn.Module):
         if action_format=='action-v2' and architecture!='unified_haru':raise ValueError('action-v2 requires unified_haru')
         from ..core.deployment import DeploymentContract
         self.deployment_contract=DeploymentContract.from_dict(deployment_contract) if deployment_contract is not None else None
-        self.successful_updates=0;self.artifact_verified=False
+        self.successful_updates=0;self.artifact_verified=False;self.state_recipe='confirmed-prior-step-v1'
         self.action_format=action_format
         if action_format=='action-v2':
             if motion is None and action_profile=='ui_client_px':motion=HMotionSpec()
@@ -306,13 +311,13 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None,deployment_contract=None):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2):
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,architecture=architecture,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel,action_profile=action_profile,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,motion=motion,deployment_contract=deployment_contract).to(device)  # No half conversion: lattice weights must stay FP32.
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,architecture=architecture,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel,action_profile=action_profile,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,motion=motion,deployment_contract=deployment_contract,**({'with_audio':with_audio,'central_every_n_ticks':central_every_n_ticks} if architecture=='unified_platon' else {})).to(device)  # No half conversion: lattice weights must stay FP32.
         model.reset_memory();model.source_step=checkpoint['step']
         return model
 
@@ -352,6 +357,7 @@ class HNetBCPolicy(nn.Module):
         return out['hidden'],state
 
     def features(self,sample):
+        if self.state_recipe=='legacy-zero-v0':sample=dict(sample,state=replace(sample['state'],last_executed=(0.,0.,0.)))
         if self.deployment_contract is not None:
             from ..core.deployment import format_goal
             self.deployment_contract.match(sample.get('deployment_contract'))
@@ -533,7 +539,7 @@ class HNetBCPolicy(nn.Module):
         if not isinstance(training_capabilities,(tuple,list)) or len(training_capabilities)!=112 or any(type(v) is not bool for v in training_capabilities):raise ValueError('v2 checkpoint requires declared training capabilities')
         if self.deployment_contract is not None and tuple(training_capabilities)!=self.deployment_contract.capability_limits:raise ValueError('training capabilities must equal deployment capability limits')
         return json.loads(json.dumps(dict(action_format='action-v2',action_profile=self.input_profile,motion=asdict(self.motion),
-            channel_table_id=CHANNEL_TABLE_ID,channel_table_hash=CHANNEL_TABLE_HASH,architecture=self.architecture,
+            channel_table_id=CHANNEL_TABLE_ID,channel_table_hash=CHANNEL_TABLE_HASH,architecture=self.architecture,state_recipe=self.state_recipe,
             action_config=asdict(self.action.cfg),vision_config=asdict(self.vision.cfg),frame_stack=self.frame_stack,
             deployment_contract=self.deployment_contract.to_dict() if self.deployment_contract else None,successful_updates=self.successful_updates,
             training_capabilities=list(training_capabilities),ownership_assumption='unknown-conservative-false')))
@@ -551,6 +557,9 @@ class HNetBCPolicy(nn.Module):
         metadata=payload['metadata']
         if not isinstance(metadata,dict):raise ValueError('v2 checkpoint metadata required')
         expected=self.checkpoint_metadata(metadata.get('training_capabilities'))
+        if 'state_recipe' not in metadata:expected.pop('state_recipe')
+        elif metadata['state_recipe'] in ('legacy-zero-v0','confirmed-prior-step-v1'):expected['state_recipe']=metadata['state_recipe']
+        else:raise ValueError('unknown state conditioning recipe')
         legacy='deployment_contract' not in metadata
         if legacy:
             if self.deployment_contract is not None:raise ValueError('legacy v2 recipe unverified; explicit migration/retraining required')
@@ -571,8 +580,9 @@ class HNetBCPolicy(nn.Module):
         self.load_state_dict(learned,strict=False)
         if self.action_format=='action-v2':self.training_capabilities=tuple(payload['metadata']['training_capabilities'])
         if self.action_format=='action-v2':
+            self.state_recipe=payload['metadata'].get('state_recipe','legacy-zero-v0')
             self.successful_updates=payload['metadata'].get('successful_updates',0)
-            self.artifact_verified=self.deployment_contract is not None and self.successful_updates>0
+            self.artifact_verified=self.deployment_contract is not None and self.successful_updates>0 and self.state_recipe=='confirmed-prior-step-v1'
         self.invalidate_policy_runtime()
 
     def invalidate_policy_runtime(self):
@@ -1171,3 +1181,179 @@ class LearnedHiTPrecisionBridge(HiTPrecisionBridge):
         want=((target-coords[batch,nearest])/spacing).clamp(-1,1)
         offset=F.smooth_l1_loss(offsets[batch,nearest],want)
         return dict(loss=heat+2*offset,heat=heat,offset=offset,entropy=entropy,kl=kl,sanity_loss=kl+2*offset)
+
+
+# Unified architecture shares the one explicit torch import boundary.
+import hashlib,codecs
+from hnets.action_v2 import ActionStateV2 as HState,ActionStepV2 as HStep,MotionSpec as HMotion
+from ..core.action_v2 import MotionSpec,ActionStateV2,ActionStepV2,ActionChunkV2,create_executor
+from ..core.deployment import DeploymentContract,format_goal
+
+class UnifiedPlatonPolicy(HNetBCPolicy):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,architecture='unified_platon',with_audio=False,central_every_n_ticks=2,
+                 action_format='action-v2',action_profile='ui_client_px',motion=None,deployment_contract=None,
+                 realtime_accel='auto',generate_talk=False,max_talk_bytes=8,max_center_tokens=256,vision_backend=None,
+                 num_mem_tokens=0,mem_placement='pre_center',mem_write_mode='broadcast'):
+        from hnets.platon_unified import UnifiedPlatonModel
+        from hnets.action_hnet_v3 import ActionHNetV3Config
+        nn.Module.__init__(self)
+        if architecture!='unified_platon' or action_format!='action-v2' or type(horizon) is not int or not 1<=horizon<=4 or num_mem_tokens or vision_backend not in (None,'hit'):raise ValueError('unified_platon requires action-v2 wire, horizon1..4, direct HiT, no extra MEM')
+        if realtime_accel not in ('auto','off'):raise ValueError('invalid acceleration mode')
+        self.architecture=architecture;self.action_format=action_format;self.model_variant='action-v3'
+        self.input_profile=action_profile;self.motion=HMotion(**vars(motion)) if motion else HMotion()
+        if self.motion.profile!=action_profile or self.motion.axis_range!=(256.,256.):raise ValueError('action-v3 requires matching explicit +/-256 MotionSpec')
+        self.realtime_accel=realtime_accel;self.horizon=horizon;self.frame_stack=4
+        if type(generate_talk) is not bool or type(max_talk_bytes) is not int or not 0<=max_talk_bytes<=256:raise ValueError('explicit talk toggle and byte budget required')
+        self.generate_talk=generate_talk;self.max_talk_bytes=max_talk_bytes
+        dims=(lm.cfg.stages[0].dim,lm.cfg.stages[1].dim,lm.cfg.center.dim)
+        ac=ActionHNetV3Config(d_lv1=dims[0],d_lv2=dims[1],d_lv3=dims[2],head_dim=lm.cfg.stages[0].head_dim)
+        self.core=UnifiedPlatonModel(lm.requires_grad_(False).eval(),vision_cfg=vision_cfg,action_cfg=ac,with_audio=with_audio,
+            central_every_n_ticks=central_every_n_ticks,action_chunk_horizon=4,max_center_tokens=max_center_tokens,use_cuda_graph=False)
+        self.frame_size=self.vision.cfg.img_hw;self.deployment_contract=None
+        self.state_recipe='confirmed-prior-step-v1'
+        self.successful_updates=0;self.artifact_verified=False;self.training_capabilities=None;self._in_chunk=False
+        if deployment_contract is not None:self.bind_deployment_contract(deployment_contract)
+        self.reset_count=0;self.reset_memory()
+    @property
+    def lm(self):return self.core.lm
+    @property
+    def vision(self):return self.core.vision
+    @property
+    def action(self):return self.core.action
+    @property
+    def session(self):return self.core.session
+    def _apply(self,fn):
+        result=nn.Module._apply(self,fn)
+        if hasattr(self,'core'):self.core.clear_cuda_graphs();self.reset_memory('device_change')
+        return result
+    def train(self,mode=True):
+        changed=self.training!=mode;nn.Module.train(self,mode);self.lm.eval()
+        if changed:self.core.clear_cuda_graphs();self.reset_memory('execution_mode')
+        return self
+    def reset_memory(self,reason='episode_start'):
+        self.core.session.reset();self._state_bundle=None;self._binding=None;self._decision=None;self._goal=None;self._goal_bytes=[]
+        self._talk_decoder=codecs.getincrementaldecoder('utf8')(errors='replace');self._talk_text=''
+        self.last_talk=None;self.last_timings={};self._last_out=None;self._last_shared_hidden=None;self._accel_active=False;self.reset_count+=1
+    def detach_memory(self):
+        self._state_bundle=detached(self._state_bundle)
+        self.session.center_state=detached(self.session.center_state)
+    def bind_deployment_contract(self,value):
+        c=value if isinstance(value,DeploymentContract) else DeploymentContract.from_dict(value)
+        if c.action_profile!=self.input_profile or vars(c.motion)!=vars(self.motion) or c.frame_size!=self.frame_size:raise ValueError('Platon deployment mismatch')
+        if c.frame_size!=(448,768) or c.spatial_recipe!='aspect-letterbox-448x768-v1':raise ValueError('Platon native recipe requires448x768 letterbox')
+        self.deployment_contract=c;self.artifact_verified=False
+    def features(self,sample):
+        if self.deployment_contract is not None:self.deployment_contract.match(sample.get('deployment_contract'))
+        goal,source=format_goal(sample.get('goal_text',''),sample.get('goal_source'))
+        binding=(sample.get('episode_id'),sample.get('target_version'),sample.get('control_source'),sample.get('input_epoch'))
+        decision=sample['decision_ns']
+        if self._binding!=binding or self._decision is not None and decision<=self._decision or sample.get('discontinuity'):self.reset_memory('boundary')
+        if self._state_bundle is not None and not self._in_chunk:self.detach_memory()
+        self._binding=binding;self._decision=decision
+        if max(sample['frame_available_ns'])>decision:raise ValueError('future observation')
+        if sample.get('state_sampled_ns',decision)>sample.get('model_started_ns',decision):raise ValueError('future actuator state')
+        if goal!=self._goal:self._goal_bytes=list(goal.encode('utf8'));self._goal=goal
+        dev=self.lm.embed.weight.device;has_text=bool(self._goal_bytes)
+        token=self._goal_bytes.pop(0) if has_text else self.lm.cfg.bos_id
+        state=HState(**vars(sample['state']))
+        past=sample.get('committed_step');has_action=past is not None
+        past=HStep(**vars(past)) if has_action else HStep('no-confirmed-action',0,kind='PAD')
+        if not has_action:state=replace(state,kind='SOURCE_MISSING')
+        images=torch.as_tensor(sample['images'],device=dev).permute(1,0,2,3).unsqueeze(0)
+        enabled=self.realtime_accel=='auto' and dev.type=='cuda' and not self.training and not torch.is_grad_enabled()
+        if enabled!=self._accel_active:
+            self.core.clear_cuda_graphs();self.session.graph_runner=None
+            self._accel_active=enabled
+        self.session._auto_cuda_graph=enabled
+        self.core.use_cuda_graph=None if enabled else False
+        if self.core.with_audio and set(sample.get('audio_inputs',{}))!={'mel','acoustic','audio_valid','audio_noise'}:raise ValueError('with_audio requires synchronized typed audio_inputs')
+        out=self.core.step(images,torch.tensor([[token]],device=dev),state,past,self._state_bundle,text_valid=has_text,
+            action_valid=True,emit_text=self.generate_talk and self.max_talk_bytes>0,**sample.get('audio_inputs',{}))
+        self._state_bundle=out['state'];self._last_out=out;self._last_shared_hidden=out['memory']
+        ids=out['text_ids'].detach().cpu().flatten().tolist()
+        if ids:self._talk_text=(self._talk_text+self._talk_decoder.decode(bytes(ids),final=False))[-512:]
+        self.last_talk=dict(ids=ids,text=self._talk_text) if ids else None
+        return out['memory'],state
+    def _forecast(self,state,count):
+        # Readouts branch from actual input state; speculative output never commits itself.
+        out=self._last_out;hand=out['state']['action'];prediction=out['action'];rows=[];states=[];steps=[]
+        local=ActionStateV2(**vars(state));motion=MotionSpec(**vars(self.motion))
+        pending=local.pending_tap;sample_supported=local.supported
+        executor=create_executor(motion=motion,state=replace(local,pending_tap=(False,)*112),allowed=tuple(a and not b for a,b in zip(local.supported,pending)),lease_until_ms=1000)
+        for i in range(count):
+            rows.append(prediction);states.append(state)
+            step=self.action.materialize(prediction,[state],motion=self.motion)[0].steps[0]
+            steps.append(replace(ActionStepV2(**vars(step)),step_id=str(i),offset_ms=i*50))
+            if i+1==count:break
+            now=executor.now_ms
+            chunk=ActionChunkV2('preview', (replace(steps[-1],offset_ms=0),),1,profile=local.profile,motion=motion,capabilities=local.supported,start_ms=now,available_at_ms=now)
+            executor.submit(chunk);executor.advance(now+50)
+            uv=local.cursor_uv
+            if local.profile=='ui_client_px' and local.cursor_position_valid:
+                uv=(max(0.,min(1.,uv[0]+step.dx/max(1,local.width-1))),max(0.,min(1.,uv[1]+step.dy/max(1,local.height-1))))
+            local=executor.snapshot(cursor_uv=uv,cursor_visible=local.cursor_visible,cursor_position_valid=local.cursor_position_valid,width=local.width,height=local.height,cursor_kind='predicted',last_executed=(step.dx,step.dy,step.wheel_y))
+            local=replace(local,pending_tap=tuple(a or b for a,b in zip(local.pending_tap,pending)),supported=sample_supported)
+            state=HState(**vars(local))
+            prediction=self.action(out['readout_memory'],[state],[HStep(**vars(step))],hand,use_cuda_graph=self.core.use_cuda_graph)
+            hand=prediction['state']
+        return rows,states,tuple(steps)
+    def loss(self,sample):
+        self.features(sample);targets=sample['target_steps'];rows,_,_=self._forecast(HState(**vars(sample['state'])),min(self.horizon,len(targets)))
+        caps=sample.get('training_capabilities')
+        if not isinstance(caps,tuple) or len(caps)!=112 or any(type(v) is not bool for v in caps):raise ValueError('explicit training capabilities required')
+        if sample.get('motion') is None or vars(sample['motion'])!=vars(self.motion):raise ValueError('training MotionSpec mismatch')
+        losses=[]
+        for i,row in enumerate(rows):
+            if not sample['action_loss_mask'][i]:continue
+            target=targets[i];dev=row['motion'].device
+            if target.text is not None or abs(target.dx)>256 or abs(target.dy)>256:raise ValueError('action-v3 target outside supported motion/text contract')
+            xy=torch.tensor([[target.dx,target.dy]],device=dev)
+            anchor=(xy[:,None]-self.action.anchors[None]).square().sum(-1).argmin(-1)
+            hidden=row['hidden'][:,0];residual=self.action.residual_head(torch.cat((hidden,self.action.anchor_embedding(anchor)),-1))
+            loss=F.cross_entropy(row['coarse_logits'][:,0],anchor)+F.smooth_l1_loss(residual/32,(xy-self.action.anchors[anchor])/32)
+            labels=torch.tensor(target.commands,device=dev).view(1,112)
+            mask=torch.tensor(sample['channel_label_mask'][i],device=dev)&torch.tensor(caps,device=dev)
+            ce=F.cross_entropy(row['raw_channel_logits'].reshape(-1,4),labels.flatten(),reduction='none')
+            loss=loss+(ce*mask).sum()/mask.sum().clamp_min(1)+F.cross_entropy(row['wheel_logits'][:,0],torch.tensor([target.wheel_y+1],device=dev))
+            losses.append(loss)
+        loss=torch.stack(losses).mean() if losses else self._last_out['action']['raw_channel_logits'].sum()*0
+        return dict(loss=loss,action_loss=loss,central_hidden=self._last_out['memory'])
+    @torch.no_grad()
+    def predict_chunk(self,sample,*,commit_prefix=None,generate_talk=None,**kwargs):
+        count=self.horizon if commit_prefix is None else commit_prefix
+        if type(count) is not int or not 1<=count<=self.horizon:raise ValueError('invalid prefix')
+        self.features(sample);_,_,steps=self._forecast(HState(**vars(sample['state'])),count)
+        return ActionChunkV2('platon-'+str(sample['decision_ns']),steps,count,profile=self.input_profile,motion=MotionSpec(**vars(self.motion)),capabilities=sample['state'].supported)
+    @torch.no_grad()
+    def prewarm(self,sample,*,steps=2):
+        if self.training:raise ValueError('eval prewarm required')
+        from hnets.multimodal_session import MultimodalSession
+        if type(steps) is not int or steps<1:raise ValueError('positive warmup budget required')
+        names=('_state_bundle','_binding','_decision','_goal','_goal_bytes','_last_out','_last_shared_hidden','last_talk','last_timings','_talk_text')
+        saved={name:getattr(self,name) for name in names};decoder=self._talk_decoder.getstate();original=self.core.session
+        self.core.session=MultimodalSession(self.lm,vision_adapter=nn.Identity(),action_model=self.action,enable_platon=False,rolling_window=True,max_center_tokens=original.max_center_tokens,use_cuda_graph=False)
+        self._state_bundle=None;self._binding=None;self._decision=None;self._goal=None;self._goal_bytes=[]
+        try:
+            for i in range(steps):self.predict_chunk(dict(sample,decision_ns=sample['decision_ns']+i*50_000_000))
+        finally:
+            if self._accel_active:
+                original.graph_runner=self.core.session.graph_runner;original._auto_cuda_graph=True
+            self.core.session=original
+            for name,value in saved.items():setattr(self,name,value)
+            self._talk_decoder.setstate(decoder)
+    def learned_state_dict(self):return {k:v.detach().cpu() for k,v in self.state_dict().items() if not k.startswith('core.lm.')}
+    def checkpoint_metadata(self,training_capabilities):
+        value=super().checkpoint_metadata(training_capabilities)
+        recipe=dict(version='platon-runtime-v1',geometry=self.frame_size,spatial='aspect-letterbox-448x768-v1',goal='source-tags-v1',instruction='ttl-version-v1',state='confirmed-prior-step-v1',phase='observation-future-suffix-v1',submission_lead_ns=35_000_000)
+        value.update(model_variant='action-v3',horizon=self.horizon,central_every_n_ticks=self.core.central_every_n_ticks,with_audio=self.core.with_audio,recipe=recipe,
+                     recipe_hash=hashlib.sha256(json.dumps(recipe,sort_keys=True,separators=(',',':')).encode()).hexdigest())
+        return json.loads(json.dumps(value))
+    def load_policy_checkpoint(self,payload):
+        if payload.get('metadata',{}).get('state_recipe')!='confirmed-prior-step-v1':raise ValueError('Platon confirmed-state recipe required')
+        learned=self.unpack_policy_checkpoint(payload)
+        expected={k:v for k,v in self.state_dict().items() if not k.startswith('core.lm.')}
+        if not isinstance(learned,dict) or set(learned)!=set(expected) or any(not torch.is_tensor(v) or v.shape!=expected[k].shape or v.dtype!=expected[k].dtype or not torch.isfinite(v).all() for k,v in learned.items()):raise ValueError('Platon checkpoint tensor mismatch')
+        self.load_state_dict(learned,strict=False);meta=payload['metadata'];self.training_capabilities=tuple(meta['training_capabilities'])
+        self.successful_updates=meta['successful_updates'];self.artifact_verified=self.deployment_contract is not None and self.successful_updates>0
+        self.invalidate_policy_runtime()
+    def invalidate_policy_runtime(self):self.core.clear_cuda_graphs();self.reset_memory('artifact_change')
