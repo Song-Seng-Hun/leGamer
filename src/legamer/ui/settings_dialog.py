@@ -2,11 +2,12 @@
 A view only: every change goes out as a signal; TrayApp applies it, saves prefs and calls refresh()."""
 from dataclasses import dataclass
 from PySide6.QtCore import Qt,QRectF,Signal
-from PySide6.QtGui import QPainter,QColor,QPen,QFont,QFontMetrics
+from PySide6.QtGui import QPainter,QColor,QPen,QFont,QFontMetrics,QGuiApplication
 from PySide6.QtWidgets import (QDialog,QWidget,QFrame,QLabel,QPushButton,QComboBox,QScrollArea,QButtonGroup,
     QHBoxLayout,QVBoxLayout,QSizePolicy)
 from .icons import UI_FONT
 from .prefs import FIELDS,MODES,MODE_TITLES,SIDE_BUTTON_MODES,record_key_name
+from .qr import qr_matrix
 
 BG,SURF,LINE,DIVIDER='#151a22','#1c2330','#2c3646','#232b38'
 TEXT,MUTED,FAINT='#e8ecf3','#9aa4b5','#6b7586'
@@ -19,6 +20,9 @@ FIXED_HOTKEYS=((1,'재개','Ctrl+Shift+F9','긴급 정지 뒤에만'),(3,'지금
     (4,'긴급 정지','Ctrl+Shift+F12','AI 실행도 멈춤'))
 HOTKEY_FAILED='등록 실패 · 다른 앱이 사용 중'
 KILL_NOTE='AI가 실행 중일 때는 녹화 키({key})가 긴급 정지로 동작합니다.'
+PHONE_NOTE=("한 번 QR을 찍고 브라우저에서 '홈 화면에 추가'를 해 두면 다음부터 아이콘으로 바로 열려요. "
+    "처음 켤 때 Windows 방화벽 창이 뜨면 '개인 네트워크'만 허용하세요. PC 주소(IP)가 바뀌면 QR을 다시 찍으세요. "
+    "토큰을 재발급하면 예전 QR과 아이콘은 더 이상 동작하지 않아요.")
 STYLE=f"""
 QDialog#settings,QWidget#page{{background:{BG};}}
 QLabel{{color:{TEXT};background:transparent;}}
@@ -61,6 +65,9 @@ class SettingsInfo:
     game_name_override:str|None
     feedback_keys:tuple          # ((hotkey id, label, 'Ctrl+Alt+F9', note), ...)
     failed_hotkeys:frozenset     # GlobalHotkeys ids RegisterHotKey refused
+    phone_allowed:bool           # False in --demo-hud: the phone remote never starts there
+    phone_url:str                # pairing URL with the token fragment while the server runs, else ''
+    phone_error:str              # why the server could not start, '' when fine
 
 def font(size,bold=False,mono=False):
     f=QFont(MONO if mono else UI_FONT);f.setPointSizeF(size);f.setBold(bold);return f
@@ -112,6 +119,21 @@ class PathLabel(QLabel):
     def resizeEvent(self,event):super().resizeEvent(event);self.fit()
     def fit(self):self.setText(self.fontMetrics().elidedText(self.full,Qt.ElideMiddle,max(60,self.width())))
 
+class QrView(QWidget):
+    """The pairing QR on a white card: whole-pixel modules, 4-module quiet zone. Encodes only when the text changes."""
+    def __init__(self,side=188):super().__init__();self.text='';self.matrix=None;self.setFixedSize(side,side)
+    def set_text(self,text):
+        if text==self.text:return
+        self.text=text;self.matrix=qr_matrix(text) if text else None;self.update()
+    def paintEvent(self,event):
+        if not self.matrix:return
+        p=QPainter(self);p.setRenderHint(QPainter.Antialiasing);p.setPen(Qt.NoPen);p.setBrush(QColor('#ffffff'))
+        p.drawRoundedRect(QRectF(0,0,self.width(),self.height()),8,8);p.setRenderHint(QPainter.Antialiasing,False)
+        n=len(self.matrix);cell=self.width()//(n+8);x0=y0=(self.width()-cell*n)//2;ink=QColor('#11161d')
+        for y,row in enumerate(self.matrix):
+            for x,dark in enumerate(row):
+                if dark:p.fillRect(x0+x*cell,y0+y*cell,cell,cell,ink)
+
 class Choice(QFrame):
     """Segmented exclusive choice; `picked` fires only on a user click that changes the value."""
     picked=Signal(str)
@@ -133,6 +155,8 @@ class SettingsDialog(QDialog):
     game_name_chosen=Signal(object)  # name, or None for automatic
     exe_alias_removed=Signal(str)
     folder_requested=Signal()
+    phone_remote_chosen=Signal(bool)
+    phone_token_requested=Signal()
     def __init__(self,parent=None):
         super().__init__(parent);self.setObjectName('settings');self.setWindowTitle(TITLE);self.setModal(False)
         self.setStyleSheet(STYLE);self.setFont(font(10));self.resize(640,700);self.setMinimumWidth(560)
@@ -140,7 +164,7 @@ class SettingsDialog(QDialog):
         outer=QVBoxLayout(self);outer.setContentsMargins(0,0,0,0);outer.setSpacing(0)
         self.scroll=QScrollArea();self.scroll.setWidgetResizable(True);self.scroll.setFrameShape(QFrame.NoFrame)
         page=QWidget();page.setObjectName('page');self.body=QVBoxLayout(page);self.body.setContentsMargins(32,26,30,28);self.body.setSpacing(0)
-        self.build_summary();self.build_record();self.build_input();self.build_storage();self.build_info();self.body.addStretch()
+        self.build_summary();self.build_record();self.build_input();self.build_phone();self.build_storage();self.build_info();self.body.addStretch()
         self.scroll.setWidget(page);outer.addWidget(self.scroll,1)
         footer=QFrame();footer.setObjectName('footer');footer.setStyleSheet(f'#footer{{background:{BG};border-top:1px solid {DIVIDER};}}')
         bar=QHBoxLayout(footer);bar.setContentsMargins(32,10,30,12)
@@ -193,6 +217,20 @@ class SettingsDialog(QDialog):
             else:line.addWidget(label(note,9,'faint'))
             line.addStretch();line.addWidget(keys_row(combo))
             self.hotkey_box.addWidget(w)
+    def build_phone(self):
+        self.heading('폰 리모컨','폰 브라우저에 큰 녹화 버튼 하나를 띄웁니다. PC와 같은 와이파이에서만 열립니다.')
+        self.phone_choice=Choice({'off':'끔','on':'켬'});self.phone_choice.picked.connect(lambda value:self.phone_remote_chosen.emit(value=='on'))
+        self.row('폰 리모컨',self.phone_choice,first=True)
+        line=QHBoxLayout();line.setSpacing(9);self.phone_dot=Dot();self.phone_status=label('',9.5,'muted',wrap=True)
+        line.addWidget(self.phone_dot,0,Qt.AlignVCenter);line.addWidget(self.phone_status,1);self.body.addSpacing(8);self.body.addLayout(line)
+        self.pairing=QWidget();pair=QHBoxLayout(self.pairing);pair.setContentsMargins(0,16,0,0);pair.setSpacing(20)
+        self.qr=QrView();pair.addWidget(self.qr,0,Qt.AlignTop)
+        side=QVBoxLayout();side.setSpacing(8);self.phone_url=PathLabel()
+        copy=button('주소 복사');copy.clicked.connect(lambda:QGuiApplication.clipboard().setText(self.phone_url.full))
+        rotate=button('토큰 재발급');rotate.clicked.connect(self.phone_token_requested.emit);self.rotate_token=rotate
+        buttons=QHBoxLayout();buttons.setSpacing(8);buttons.addWidget(copy);buttons.addWidget(rotate);buttons.addStretch()
+        side.addWidget(self.phone_url);side.addLayout(buttons);side.addSpacing(4);side.addWidget(label(PHONE_NOTE,9,'faint',wrap=True));side.addStretch()
+        pair.addLayout(side,1);self.body.addWidget(self.pairing)
     def build_storage(self):
         self.heading('저장·폴더')
         names=QWidget();line=QHBoxLayout(names);line.setContentsMargins(0,0,0,0);line.setSpacing(8)
@@ -223,7 +261,16 @@ class SettingsDialog(QDialog):
         key=record_key_name(prefs.record_key);self.record_keycap.set_text(key)
         self.help['record_key'].setText('다른 앱이 이 키를 쓰고 있어 등록하지 못했어요. 다른 키로 바꿔 주세요.' if info.record_key_failed else '게임에서 쓰지 않는 키 하나로 녹화를 시작하고, 다시 누르면 저장합니다.')
         self.set_hotkeys(tuple((name,combo,note,id_ in info.failed_hotkeys) for id_,name,combo,note in FIXED_HOTKEYS+tuple(info.feedback_keys)));self.kill_note.setText(KILL_NOTE.format(key=key))
-        self.refresh_storage(prefs,info);self.refresh_info(info,key)
+        self.refresh_phone(prefs,info);self.refresh_storage(prefs,info);self.refresh_info(info,key)
+    def refresh_phone(self,prefs,info):
+        self.phone_choice.set_value('on' if prefs.phone_remote else 'off');self.phone_choice.setEnabled(info.phone_allowed)
+        if not info.phone_allowed:ok,text=None,'데모 · 폰 리모컨을 켜지 않습니다'
+        elif info.phone_error:ok,text=False,info.phone_error
+        elif info.phone_url:ok,text=True,'실행 중 · '+info.phone_url.split('/#')[0]
+        else:ok,text=None,'꺼짐'
+        self.phone_dot.set_ok(ok);self.phone_status.setText(text)
+        self.pairing.setVisible(bool(info.phone_url));self.qr.set_text(info.phone_url)
+        if self.phone_url.full!=info.phone_url:self.phone_url.set_path(info.phone_url)
     def refresh_storage(self,prefs,info):
         key=(tuple(prefs.recent_game_names),info.game_name_override,info.auto_game_dir,tuple(sorted(prefs.exe_aliases.items())),info.output_dir)
         if key==self.storage_key:return   # refresh runs on every tray state; rebuilding would close an open combo popup

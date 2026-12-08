@@ -73,6 +73,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
 
 class TrayApp(QObject):
     command=Signal(str,object);ffmpeg_found=Signal(bool,str)
+    phone_toggle=Signal()   # emitted from phone-remote handler threads; queued onto the GUI thread's toggle_record
     def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=True,observer_factory=None,game_name=None,action_format='action-v1',motion=None):
         super().__init__();self.application=QApplication.instance();self.application.setQuitOnLastWindowClosed(False)
         # The Windows offscreen plugin has no system font database. Register
@@ -86,6 +87,7 @@ class TrayApp(QObject):
         self.output_dir=output_dir;self.demo=demo;self.controller=None;self.thread=None;self.hotkeys=None;self.preview=None;self.side_button=None;self.capture=None;self.closing=False;self.hud_failed=False;self.io_shutdown_complete=False
         self.feedback_bridge=feedback_bridge;self.cli_record_audio=bool(record_audio);self.game_name_dialog=None;self.capture_input=bool(capture_input)
         self.settings=None;self.ffmpeg_status=None;self.ffmpeg_probe=None;self.ffmpeg_found.connect(self.ffmpeg_done);self.action_format=action_format;self.motion=motion;self.max_long_side=max_long_side
+        self.phone=None;self.phone_error='';self.phone_host='0.0.0.0';self.phone_toggle.connect(self.toggle_record,Qt.QueuedConnection)
         self.feedback_keys=tuple(row for row in ((6,'좋은 플레이 표시',good_hotkey,'피드백 +1'),(7,'실수 표시',mistake_hotkey,'피드백 -1')) if row[2])  # GlobalHotkeys ids
         from ..dataset.mixed import sanitize_game_name
         self.game_name_override=sanitize_game_name(game_name) if game_name and game_name.strip() else None
@@ -131,7 +133,7 @@ class TrayApp(QObject):
             self.hotkeys=GlobalHotkeys(int(self.hotkey_window.winId()),record_vk=self.prefs.record_key,good_hotkey=good_hotkey,mistake_hotkey=mistake_hotkey);self.hotkeys.register()
             self.hotkey_filter=HotkeyFilter(self.hotkeys,self.hotkey_command);self.application.installNativeEventFilter(self.hotkey_filter)
         self.menu.set_record_key(self.prefs.record_key,self.record_key_failed())
-        self.apply_state(self.state);self.application.aboutToQuit.connect(self.cleanup)
+        self.sync_phone_remote();self.apply_state(self.state);self.application.aboutToQuit.connect(self.cleanup)
     def set_game_name(self,name,*,remember_exe=False,exe_key=None):
         from ..dataset.mixed import sanitize_game_name
         value=sanitize_game_name(name) if name is not None and name.strip() else None
@@ -157,6 +159,8 @@ class TrayApp(QObject):
             dialog.mode_chosen.connect(self.set_mode);dialog.record_key_requested.connect(self.ask_record_key)
             dialog.game_name_requested.connect(self.ask_game_name);dialog.game_name_chosen.connect(self.set_game_name)
             dialog.exe_alias_removed.connect(self.remove_exe_alias);dialog.folder_requested.connect(lambda:self.action('folder'))
+            dialog.phone_remote_chosen.connect(self.set_phone_remote);dialog.phone_token_requested.connect(self.rotate_phone_token)
+        if self.phone is not None:self.phone.refresh_ip()   # the PC may have changed networks since the server started
         if self.ffmpeg_probe is None:   # ffmpeg -version/-encoders can take seconds; never block hotkeys on it
             self.ffmpeg_probe=threading.Thread(target=lambda:self.ffmpeg_found.emit(*self.find_ffmpeg()),name='ffmpeg-probe',daemon=True);self.ffmpeg_probe.start()
         self.refresh_settings()
@@ -176,7 +180,8 @@ class TrayApp(QObject):
             ffmpeg=ffmpeg,ffmpeg_ok=ok,ffmpeg_from_env='LEGAMER_FFMPEG' in os.environ,action_format=self.action_format,
             capture=f'긴 변 {self.max_long_side} px' if self.max_long_side else '원본 크기',motion=motion,record_key_failed=self.record_key_failed(),
             cli_record_audio=self.cli_record_audio,auto_game_dir=self.state.get('auto_game_dir',True),game_name_override=self.game_name_override,feedback_keys=self.feedback_keys,
-            failed_hotkeys=frozenset(self.hotkeys.errors if self.hotkeys else ()))
+            failed_hotkeys=frozenset(self.hotkeys.errors if self.hotkeys else ()),
+            phone_allowed=not self.demo,phone_url=self.phone.url() if self.phone is not None else '',phone_error=self.phone_error)
     def refresh_settings(self):
         if self.settings is not None:self.settings.refresh(self.prefs,self.settings_info())
     def ask_game_name(self):
@@ -199,6 +204,23 @@ class TrayApp(QObject):
         if not self.prefs_path:return
         try:self.prefs.save(self.prefs_path);self.prefs_error=''
         except OSError as error:self.prefs_error=f'기록 설정 저장 실패: {error}'
+    def sync_phone_remote(self):
+        """Run the LAN phone remote exactly when prefs say so, never in --demo-hud. A bind failure is shown, not raised."""
+        if not self.prefs.phone_remote or self.demo:
+            if self.phone is not None:self.phone.stop();self.phone=None
+            self.phone_error='';return
+        if not self.prefs.phone_remote_token:self.prefs.rotate_phone_token();self.save_prefs()
+        if self.phone is not None:self.phone.set_token(self.prefs.phone_remote_token);return
+        from .phone_remote import PhoneRemote
+        phone=PhoneRemote(self.prefs.phone_remote_token,self.phone_toggle.emit,host=self.phone_host,port=self.prefs.phone_remote_port)
+        try:phone.start()
+        except OSError as error:self.phone_error=f'폰 리모컨을 켜지 못했어요 (포트 {self.prefs.phone_remote_port}): {error}';return
+        self.phone=phone;self.phone_error='';phone.set_status(self.state)
+    def set_phone_remote(self,on):
+        self.prefs.set_phone_remote(on);self.save_prefs();self.sync_phone_remote();self.apply_state(self.state)
+    def rotate_phone_token(self):
+        """Old QR codes and home-screen icons stop working at once."""
+        self.prefs.rotate_phone_token();self.save_prefs();self.sync_phone_remote();self.apply_state(self.state)
     def record_key_failed(self):return bool(self.hotkeys and self.hotkeys.record_key_failed)
     def ask_record_key(self):
         """Open the capture prompt. The key is released meanwhile, or Windows would deliver it to the hotkey instead."""
@@ -263,6 +285,8 @@ class TrayApp(QObject):
             next_name=desired or self.prefs.exe_aliases.get(state.get('active_exe_key')) or state.get('active_exe_key') or ('monitor_capture' if state.get('target_kind','monitor')=='monitor' else 'unknown_game')
             if state.get('active') and folder and folder!=next_name:tip+=f' · 다음: {next_name} · 폴더 변경은 다음 녹화부터'
         if self.prefs_error:tip+=' · '+self.prefs_error
+        if self.phone is not None:self.phone.set_status(self.state);tip+=' · 폰 리모컨 켜짐'
+        if self.phone_error:tip+=' · '+self.phone_error
         if self.border_error:tip+=' · 캡처 영역 테두리 숨김 · 캡처 제외 미확인: '+self.border_error
         if state.get('capture_fallback'):tip+=' · GDI 대체: '+state['capture_fallback']
         if state.get('black_frame_active'):
@@ -337,6 +361,7 @@ class TrayApp(QObject):
     def cleanup(self):
         if self.game_name_dialog is not None:self.game_name_dialog.reject()
         if self.settings is not None:self.settings.close()
+        if self.phone is not None:self.phone.stop();self.phone=None
         self.preview_timer.stop();self.menu.hide();self.tray.hide()
         if self.feedback_bridge:self.feedback_bridge.close()
         for overlay in self.overlays:overlay.timer.stop();overlay.hide()

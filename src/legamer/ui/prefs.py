@@ -2,7 +2,7 @@
 from dataclasses import dataclass,field
 from enum import Enum
 from pathlib import Path
-import json,os
+import json,os,secrets
 from ..dataset.mixed import sanitize_game_name
 
 class SystemAudioMode(str,Enum):
@@ -56,6 +56,10 @@ def record_key_problem(vk):
 
 def record_key_name(vk):return _KEY_NAMES.get(vk,f'키 0x{vk:02X}')
 
+PHONE_REMOTE_PORT=18765   # LAN phone remote; off unless the user turns it on in settings
+
+def new_phone_token():return secrets.token_urlsafe(24)
+
 def default_prefs_path():
     base=os.environ.get('LOCALAPPDATA') or str(Path.home()/'AppData'/'Local')
     return Path(base)/'legamer'/'recording_prefs.json'
@@ -69,8 +73,13 @@ class RecordingPrefs:
     record_key:int=VK_PAUSE
     recent_game_names:tuple[str,...]=()
     exe_aliases:dict[str,str]=field(default_factory=dict)
+    phone_remote:bool=False
+    phone_remote_token:str=''
+    phone_remote_port:int=PHONE_REMOTE_PORT
     def __post_init__(self):
         recent=self.recent_game_names;aliases=self.exe_aliases
+        if not isinstance(self.phone_remote,bool) or not isinstance(self.phone_remote_token,str):raise ValueError('phone remote needs a bool switch and a text token')
+        if isinstance(self.phone_remote_port,bool) or not isinstance(self.phone_remote_port,int) or not 1024<=self.phone_remote_port<=65535:raise ValueError('phone remote port must be 1024..65535')
         if not isinstance(recent,(tuple,list)) or any(not isinstance(n,str) or not n.strip() for n in recent):raise ValueError('recent names must be nonempty strings')
         if not isinstance(aliases,dict) or any(not isinstance(k,str) or not k.strip() or not isinstance(v,str) or not v.strip() for k,v in aliases.items()):raise ValueError('exe aliases require nonempty string names')
         self.recent_game_names=tuple(dict.fromkeys(sanitize_game_name(n) for n in recent))[:8]
@@ -93,16 +102,24 @@ class RecordingPrefs:
         problem=record_key_problem(vk)
         if problem:raise ValueError(problem)
         self.record_key=vk;return vk
+    def set_phone_remote(self,on):
+        """Turning it on makes a token when there is none yet."""
+        if not isinstance(on,bool):raise ValueError('phone remote switch must be bool')
+        self.phone_remote=on
+        if on and not self.phone_remote_token:self.phone_remote_token=new_phone_token()
+    def rotate_phone_token(self):self.phone_remote_token=new_phone_token();return self.phone_remote_token
     def choose(self,name,value):
         """Set one mode; unknown field -> KeyError, unknown value -> ValueError."""
         if name=='record_key':return self.set_record_key(value)
         mode=ALL_FIELDS[name](value);setattr(self,name,mode);return mode
-    def to_dict(self):return {'version':PREFS_VERSION,**{name:getattr(self,name).value for name in ALL_FIELDS},'record_key':self.record_key,'recent_game_names':list(self.recent_game_names),'exe_aliases':dict(self.exe_aliases)}
+    def to_dict(self):return {'version':PREFS_VERSION,**{name:getattr(self,name).value for name in ALL_FIELDS},'record_key':self.record_key,'recent_game_names':list(self.recent_game_names),'exe_aliases':dict(self.exe_aliases),
+        'phone_remote':self.phone_remote,'phone_remote_token':self.phone_remote_token,'phone_remote_port':self.phone_remote_port}
     @classmethod
     def from_dict(cls,data):
         """Missing fields keep their defaults (older files); unknown values raise ValueError."""
         if data.get('version')!=PREFS_VERSION:raise ValueError(f"unsupported recording prefs version {data.get('version')!r}")
-        prefs=cls(**{name:kind(data[name]) for name,kind in ALL_FIELDS.items() if name in data},recent_game_names=data.get('recent_game_names',()),exe_aliases=data.get('exe_aliases',{}))
+        prefs=cls(**{name:kind(data[name]) for name,kind in ALL_FIELDS.items() if name in data},recent_game_names=data.get('recent_game_names',()),exe_aliases=data.get('exe_aliases',{}),
+            phone_remote=data.get('phone_remote',False),phone_remote_token=data.get('phone_remote_token',''),phone_remote_port=data.get('phone_remote_port',PHONE_REMOTE_PORT))
         if 'record_key' in data:prefs.set_record_key(data['record_key'])
         return prefs
     @classmethod
