@@ -21,7 +21,6 @@ FIELDS={'system_audio':SystemAudioMode,'mic':MicMode,'webcam':WebcamMode}   # me
 ALL_FIELDS={**FIELDS,'side_button_record':SideButtonMode}
 PREFS_VERSION=1
 # Mouse side button that toggles 녹화 / 정지하고 저장. Polling only (no hook), so the click also reaches the app in front.
-SIDE_BUTTON_TITLE='옆 버튼으로 녹화'
 SIDE_BUTTON_MODES={'upper':('위','마우스 옆 버튼 중 위쪽(앞으로, X2)으로 녹화 시작 / 정지하고 저장. 클릭이 앞에 있는 앱에도 전달됩니다(예: 앞으로 가기).'),
     'lower':('아래','마우스 옆 버튼 중 아래쪽(뒤로, X1)으로 녹화 시작 / 정지하고 저장. 클릭이 앞에 있는 앱에도 전달됩니다(예: 뒤로 가기).'),
     'off':('끔','옆 버튼으로 녹화하지 않습니다.')}
@@ -35,7 +34,6 @@ MODES={
     'webcam':{'off':('끔','웹캠을 쓰지 않습니다.'),
         'face_rig_only':('얼굴 리그만','현재는 설정만 저장합니다. 얼굴 리그 추출은 아직 연결되지 않았습니다.'),
         'video_and_face_rig':('영상+리그','현재는 설정만 저장합니다. 웹캠 영상·리그 캡처는 아직 연결되지 않았습니다.')}}
-NOT_CONNECTED='마이크·게임 소리: 다음 녹화부터 별도 WAV · 웹캠: 설정만 저장'
 
 # One keyboard key (no modifiers) that toggles record / save through RegisterHotKey, so only leGamer gets it.
 VK_PAUSE=0x13

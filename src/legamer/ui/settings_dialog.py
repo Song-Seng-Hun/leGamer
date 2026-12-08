@@ -14,9 +14,10 @@ BLUE,GREEN,AMBER='#2f80ff','#46d39a','#ffb238'
 MONO='Consolas'
 TITLE='leGamer 설정'
 AUTO_NAME='자동 (exe 이름)'
-# Fixed shortcuts registered by native.GlobalHotkeys (Ctrl+Shift+F9/F11/F12); feedback keys come from SettingsInfo.
-FIXED_HOTKEYS=(('재개','Ctrl+Shift+F9','긴급 정지 뒤에만'),('지금 구간 버리기','Ctrl+Shift+F11','저장하지 않음'),
-    ('긴급 정지','Ctrl+Shift+F12','AI 실행도 멈춤'))
+# Fixed shortcuts registered by native.GlobalHotkeys, keyed by its hotkey id; feedback keys (ids 6/7) come from SettingsInfo.
+FIXED_HOTKEYS=((1,'재개','Ctrl+Shift+F9','긴급 정지 뒤에만'),(3,'지금 구간 버리기','Ctrl+Shift+F11','저장하지 않음'),
+    (4,'긴급 정지','Ctrl+Shift+F12','AI 실행도 멈춤'))
+HOTKEY_FAILED='등록 실패 · 다른 앱이 사용 중'
 KILL_NOTE='AI가 실행 중일 때는 녹화 키({key})가 긴급 정지로 동작합니다.'
 STYLE=f"""
 QDialog#settings,QWidget#page{{background:{BG};}}
@@ -49,7 +50,7 @@ class SettingsInfo:
     prefs_error:str              # last save/load failure, '' when fine
     output_dir:str
     ffmpeg:str                   # resolved executable, or why none was accepted
-    ffmpeg_ok:bool
+    ffmpeg_ok:bool|None          # None: the background probe has not answered yet
     ffmpeg_from_env:bool         # LEGAMER_FFMPEG chose it
     action_format:str
     capture:str
@@ -58,7 +59,8 @@ class SettingsInfo:
     cli_record_audio:bool
     auto_game_dir:bool
     game_name_override:str|None
-    feedback_keys:tuple          # ((label, 'Ctrl+Alt+F9', note), ...) actually registered
+    feedback_keys:tuple          # ((hotkey id, label, 'Ctrl+Alt+F9', note), ...)
+    failed_hotkeys:frozenset     # GlobalHotkeys ids RegisterHotKey refused
 
 def font(size,bold=False,mono=False):
     f=QFont(MONO if mono else UI_FONT);f.setPointSizeF(size);f.setBold(bold);return f
@@ -75,11 +77,11 @@ def divider():
     f=QFrame();f.setFixedHeight(1);f.setProperty('role','divider');return f
 
 class Dot(QWidget):
-    """Small status dot: green when fine, amber when something needs a look."""
+    """Small status dot: green when fine, amber when something needs a look, faint while still checking (None)."""
     def __init__(self):super().__init__();self.setFixedSize(8,8);self.ok=True
     def set_ok(self,ok):self.ok=ok;self.update()
     def paintEvent(self,event):
-        p=QPainter(self);p.setRenderHint(QPainter.Antialiasing);p.setPen(Qt.NoPen);p.setBrush(QColor(GREEN if self.ok else AMBER));p.drawEllipse(QRectF(0,0,8,8))
+        p=QPainter(self);p.setRenderHint(QPainter.Antialiasing);p.setPen(Qt.NoPen);p.setBrush(QColor(FAINT if self.ok is None else GREEN if self.ok else AMBER));p.drawEllipse(QRectF(0,0,8,8))
 
 class Keycap(QWidget):
     """A drawn key: neutral face over a darker skirt."""
@@ -134,7 +136,7 @@ class SettingsDialog(QDialog):
     def __init__(self,parent=None):
         super().__init__(parent);self.setObjectName('settings');self.setWindowTitle(TITLE);self.setModal(False)
         self.setStyleSheet(STYLE);self.setFont(font(10));self.resize(640,700);self.setMinimumWidth(560)
-        self.choices={};self.help={};self.alias_rows=[]
+        self.choices={};self.help={};self.alias_rows=[];self.storage_key=None
         outer=QVBoxLayout(self);outer.setContentsMargins(0,0,0,0);outer.setSpacing(0)
         self.scroll=QScrollArea();self.scroll.setWidgetResizable(True);self.scroll.setFrameShape(QFrame.NoFrame)
         page=QWidget();page.setObjectName('page');self.body=QVBoxLayout(page);self.body.setContentsMargins(32,26,30,28);self.body.setSpacing(0)
@@ -185,9 +187,11 @@ class SettingsDialog(QDialog):
         while self.hotkey_box.count():
             item=self.hotkey_box.takeAt(0)
             if item.widget():item.widget().deleteLater()
-        for name,combo,note in rows:
-            w=QWidget();line=QHBoxLayout(w);line.setContentsMargins(0,7,0,7);line.setSpacing(10)
-            line.addWidget(label(name,10));line.addWidget(label(note,9,'faint'));line.addStretch();line.addWidget(keys_row(combo))
+        for name,combo,note,failed in rows:
+            w=QWidget();line=QHBoxLayout(w);line.setContentsMargins(0,7,0,7);line.setSpacing(10);line.addWidget(label(name,10))
+            if failed:dot=Dot();dot.set_ok(False);line.addWidget(dot,0,Qt.AlignVCenter);line.addWidget(label(HOTKEY_FAILED,9,'muted'))
+            else:line.addWidget(label(note,9,'faint'))
+            line.addStretch();line.addWidget(keys_row(combo))
             self.hotkey_box.addWidget(w)
     def build_storage(self):
         self.heading('저장·폴더')
@@ -218,9 +222,12 @@ class SettingsDialog(QDialog):
         self.help['side_button_record'].setText(SIDE_BUTTON_MODES[prefs.side_button_record.value][1])
         key=record_key_name(prefs.record_key);self.record_keycap.set_text(key)
         self.help['record_key'].setText('다른 앱이 이 키를 쓰고 있어 등록하지 못했어요. 다른 키로 바꿔 주세요.' if info.record_key_failed else '게임에서 쓰지 않는 키 하나로 녹화를 시작하고, 다시 누르면 저장합니다.')
-        self.set_hotkeys(FIXED_HOTKEYS+tuple(info.feedback_keys));self.kill_note.setText(KILL_NOTE.format(key=key))
+        self.set_hotkeys(tuple((name,combo,note,id_ in info.failed_hotkeys) for id_,name,combo,note in FIXED_HOTKEYS+tuple(info.feedback_keys)));self.kill_note.setText(KILL_NOTE.format(key=key))
         self.refresh_storage(prefs,info);self.refresh_info(info,key)
     def refresh_storage(self,prefs,info):
+        key=(tuple(prefs.recent_game_names),info.game_name_override,info.auto_game_dir,tuple(sorted(prefs.exe_aliases.items())),info.output_dir)
+        if key==self.storage_key:return   # refresh runs on every tray state; rebuilding would close an open combo popup
+        self.storage_key=key
         self.game_names.clear();self.game_names.addItem(AUTO_NAME,None)
         for name in prefs.recent_game_names:self.game_names.addItem(name,name)
         self.game_names.setCurrentIndex(max(0,self.game_names.findData(info.game_name_override)) if info.game_name_override else 0)
@@ -241,7 +248,7 @@ class SettingsDialog(QDialog):
         self.info['prefs'].set_path(info.prefs_path or '데모 · 파일에 저장하지 않음')
         self.info['ffmpeg'].set_path(info.ffmpeg+('  (LEGAMER_FFMPEG)' if info.ffmpeg_from_env else ''))
         self.info['action_format'].set_path(info.action_format);self.info['motion'].set_path(info.motion or '없음 (action-v1)');self.info['capture'].set_path(info.capture)
-        states={'ffmpeg':(info.ffmpeg_ok,'ffmpeg 찾음' if info.ffmpeg_ok else 'ffmpeg를 찾지 못함 · 아래 환경·정보를 확인하세요'),
+        states={'ffmpeg':(info.ffmpeg_ok,'ffmpeg 확인 중' if info.ffmpeg_ok is None else 'ffmpeg 찾음' if info.ffmpeg_ok else 'ffmpeg를 찾지 못함 · 아래 환경·정보를 확인하세요'),
             'record_key':(not info.record_key_failed,f'녹화 키 {key} 등록됨' if not info.record_key_failed else f'녹화 키 {key} 등록 실패 · 다른 앱이 사용 중'),
             'prefs':(bool(info.prefs_path) and not info.prefs_error,info.prefs_error or ('설정 파일에 저장됨' if info.prefs_path else '데모 · 설정을 파일에 저장하지 않음'))}
         for name,(ok,text) in states.items():dot,line=self.status[name];dot.set_ok(ok);line.setText(text)

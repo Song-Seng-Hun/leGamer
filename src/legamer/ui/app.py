@@ -1,5 +1,5 @@
 """PySide6 shell. Capture/encoding runs on a separate single I/O owner thread."""
-import ctypes as C,os,math,time
+import ctypes as C,os,math,threading,time
 from ctypes import wintypes as W
 from PySide6.QtCore import Qt,QObject,QThread,QTimer,Signal,Slot,QAbstractNativeEventFilter,QUrl,QMetaObject
 from PySide6.QtGui import QDesktopServices,QFontDatabase,QCursor
@@ -72,7 +72,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
         return False,0
 
 class TrayApp(QObject):
-    command=Signal(str,object)
+    command=Signal(str,object);ffmpeg_found=Signal(bool,str)
     def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.5,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=True,observer_factory=None,game_name=None,action_format='action-v1',motion=None):
         super().__init__();self.application=QApplication.instance();self.application.setQuitOnLastWindowClosed(False)
         # The Windows offscreen plugin has no system font database. Register
@@ -85,8 +85,8 @@ class TrayApp(QObject):
         self.application.setWindowIcon(app_icon())
         self.output_dir=output_dir;self.demo=demo;self.controller=None;self.thread=None;self.hotkeys=None;self.preview=None;self.side_button=None;self.capture=None;self.closing=False;self.hud_failed=False;self.io_shutdown_complete=False
         self.feedback_bridge=feedback_bridge;self.cli_record_audio=bool(record_audio);self.game_name_dialog=None;self.capture_input=bool(capture_input)
-        self.settings=None;self.ffmpeg_status=None;self.action_format=action_format;self.motion=motion;self.max_long_side=max_long_side
-        self.feedback_keys=tuple((name,keys,note) for name,keys,note in (('좋은 플레이 표시',good_hotkey,'피드백 +1'),('실수 표시',mistake_hotkey,'피드백 -1')) if keys)
+        self.settings=None;self.ffmpeg_status=None;self.ffmpeg_probe=None;self.ffmpeg_found.connect(self.ffmpeg_done);self.action_format=action_format;self.motion=motion;self.max_long_side=max_long_side
+        self.feedback_keys=tuple(row for row in ((6,'좋은 플레이 표시',good_hotkey,'피드백 +1'),(7,'실수 표시',mistake_hotkey,'피드백 -1')) if row[2])  # GlobalHotkeys ids
         from ..dataset.mixed import sanitize_game_name
         self.game_name_override=sanitize_game_name(game_name) if game_name and game_name.strip() else None
         from .native import parse_feedback_hotkey
@@ -144,34 +144,39 @@ class TrayApp(QObject):
         if self.controller is not None:
             self.command.emit('set_game_name',value)
             if remember_exe:self.command.emit('set_exe_aliases',dict(self.prefs.exe_aliases))
-        self.refresh_settings();self.apply_state(self.state)
+        self.apply_state(self.state)
     def remove_exe_alias(self,exe_key):
         self.prefs.remove_exe_alias(exe_key);self.save_prefs()
         if self.controller is not None:self.command.emit('set_exe_aliases',dict(self.prefs.exe_aliases))
-        self.refresh_settings();self.apply_state(self.state)
+        self.apply_state(self.state)
     def open_settings(self):
-        """One settings window, shown without blocking; a second open brings it to the front. ffmpeg is re-checked per open."""
+        """One settings window, shown without blocking; a second open brings it to the front. ffmpeg is probed once per run, off the GUI thread."""
         from .settings_dialog import SettingsDialog
         if self.settings is None:
             dialog=SettingsDialog();self.settings=dialog
             dialog.mode_chosen.connect(self.set_mode);dialog.record_key_requested.connect(self.ask_record_key)
             dialog.game_name_requested.connect(self.ask_game_name);dialog.game_name_chosen.connect(self.set_game_name)
             dialog.exe_alias_removed.connect(self.remove_exe_alias);dialog.folder_requested.connect(lambda:self.action('folder'))
-        self.ffmpeg_status=self.find_ffmpeg();self.refresh_settings()
+        if self.ffmpeg_probe is None:   # ffmpeg -version/-encoders can take seconds; never block hotkeys on it
+            self.ffmpeg_probe=threading.Thread(target=lambda:self.ffmpeg_found.emit(*self.find_ffmpeg()),name='ffmpeg-probe',daemon=True);self.ffmpeg_probe.start()
+        self.refresh_settings()
         self.settings.show();self.settings.raise_();self.settings.activateWindow()
     def find_ffmpeg(self):
         """(ok, path or reason). The refusal text is shown in the window, so it is caught here at the UI edge."""
         from ..dataset.video import ffmpeg_path
         try:return True,ffmpeg_path()
         except RuntimeError as error:return False,str(error)
+    @Slot(bool,str)
+    def ffmpeg_done(self,ok,text):self.ffmpeg_status=(ok,text);self.refresh_settings()
     def settings_info(self):
         from .settings_dialog import SettingsInfo
-        ok,ffmpeg=self.ffmpeg_status
+        ok,ffmpeg=self.ffmpeg_status or (None,'확인 중…')
         motion='' if self.motion is None else f'{self.motion.motion_profile} · ±{self.motion.axis_range[0]:g} {self.motion.motion_unit}'
         return SettingsInfo(prefs_path=str(self.prefs_path) if self.prefs_path else None,prefs_error=self.prefs_error,output_dir=str(self.output_dir),
             ffmpeg=ffmpeg,ffmpeg_ok=ok,ffmpeg_from_env='LEGAMER_FFMPEG' in os.environ,action_format=self.action_format,
             capture=f'긴 변 {self.max_long_side} px' if self.max_long_side else '원본 크기',motion=motion,record_key_failed=self.record_key_failed(),
-            cli_record_audio=self.cli_record_audio,auto_game_dir=self.state.get('auto_game_dir',True),game_name_override=self.game_name_override,feedback_keys=self.feedback_keys)
+            cli_record_audio=self.cli_record_audio,auto_game_dir=self.state.get('auto_game_dir',True),game_name_override=self.game_name_override,feedback_keys=self.feedback_keys,
+            failed_hotkeys=frozenset(self.hotkeys.errors if self.hotkeys else ()))
     def refresh_settings(self):
         if self.settings is not None:self.settings.refresh(self.prefs,self.settings_info())
     def ask_game_name(self):
@@ -188,7 +193,7 @@ class TrayApp(QObject):
         self.prefs.choose(name,value);self.save_prefs()
         if name=='mic' and self.controller is not None:self.command.emit('record_audio',self.cli_record_audio or self.prefs.mic!=MicMode.OFF)
         if name=='system_audio' and self.controller is not None:self.command.emit('record_game_audio',self.prefs.system_audio==SystemAudioMode.ON)
-        self.refresh_settings();self.apply_state(self.state)
+        self.apply_state(self.state)
     def save_prefs(self):
         """A failed save keeps the in-memory choice and shows in the tooltip; the next good save clears it."""
         if not self.prefs_path:return
@@ -208,7 +213,7 @@ class TrayApp(QObject):
         self.prefs.set_record_key(vk)
         if self.hotkeys:self.hotkeys.set_record_key(vk)
         self.save_prefs()
-        self.menu.set_record_key(vk,self.record_key_failed());self.refresh_settings();self.apply_state(self.state)
+        self.menu.set_record_key(vk,self.record_key_failed());self.apply_state(self.state)
     def toggle_record(self):
         """Left tray click, menu, side button and record key: record without a session, save while recording/paused,
         and act as the kill switch (emergency stop) while the AI is executing."""
@@ -274,6 +279,7 @@ class TrayApp(QObject):
         else:
             self.inputs.clear();self.subtitle.clear()
             for overlay in self.overlays:overlay.hide()
+        self.refresh_settings()
     def protection_error(self,message):
         self.hud_failed=True
         for overlay in self.overlays:overlay.hide()
