@@ -7,8 +7,8 @@ from PySide6.QtWidgets import QApplication,QDialog,QSystemTrayIcon,QWidget
 from .state import SessionController,TrayStatus,InputHudState,SubtitleState,overlays_wanted
 from .icons import tray_icon,app_icon
 from .tray_menu import TrayMenu
-from .border import CaptureBorder,HoverHold,capture_area
-from .hud import SubtitleOverlay
+from .border import CaptureBorder,HoverHold,capture_area,border_label
+from .hud import SubtitleOverlay,dodge_toward
 from .input_hud import InputOverlay
 from .prefs import RecordingPrefs,SystemAudioMode,MicMode,WebcamMode,default_prefs_path,record_key_name
 from .key_capture import KeyCaptureDialog
@@ -105,6 +105,7 @@ class TrayApp(QObject):
         self.mic_hud=MicOverlay();self.score_hud=ScoreOverlay();self.overlays=(*self.overlays,self.mic_hud,self.score_hud)
         for overlay in self.overlays:overlay.protection_failed.connect(self.protection_error)
         self.border=CaptureBorder();self.border.protection_failed.connect(self.border_protection_error);self.border_error='';self.hover=HoverHold()
+        self.dodge={overlay:1. for overlay in self.overlays}   # recording hover-dodge opacity per overlay window
         self.state=dict(status='idle',target=None,target_pid=None,target_kind='monitor',capture=None,active=False,error='',drop_count=0,segment_count=0)
         # Demo never writes preferences to disk; normal mode keeps them outside the dataset root.
         self.prefs_path=None if demo else (prefs_path or default_prefs_path());self.prefs_error=''
@@ -273,8 +274,8 @@ class TrayApp(QObject):
         if name in ('monitor','active_window','select') and self.state.get('active'):return
         if self.demo:
             if name=='pick':self.menu.set_windows([dict(hwnd=1,title='데모 창 · 실제 녹화 없음',pid=0)],self.state['target'])
-            elif name=='select':self.state.update(target=value,target_kind='window')
-            elif name=='monitor':self.state.update(target=None,target_kind='monitor')
+            elif name=='select':self.state.update(target=value,target_kind='window',tracked_target_label=None)
+            elif name=='monitor':self.state.update(target=None,target_kind='monitor',tracked_target_label=None)
             elif name=='active_window':self.state.update(target=None,target_kind='active_window',tracked_target_label='활성 창 대기 중')
             elif name=='record':self.state.update(status='recording',active=True,emergency=False)
             elif name in ('save','cancel'):self.state.update(status='idle',active=False,emergency=False);self.inputs.clear();self.subtitle.clear()
@@ -348,7 +349,7 @@ class TrayApp(QObject):
         return capture_area(self.state,self.preview.backend,self.monitor_preview.backend)
     def border_tick(self):
         """Active recording/execution keeps the frame on; otherwise hover/menu hold or black warning. Protection failure hides it."""
-        warning=bool(self.state.get('black_frame_active'));self.border.warning=warning;self.border.update()
+        warning=bool(self.state.get('black_frame_active'));self.border.warning=warning;self.border.set_label(border_label(self.state,self.menu.titles));self.border.update()
         active=bool(self.state.get('active')) and self.state.get('status') in ('recording','executing')
         if (not (warning or active) and not self.hover.wanted(time.monotonic_ns(),self.icon_rect(),self.cursor_pos(),self.menu.isVisible())) or self.border_error:
             if self.border.isVisible():self.border.hide()
@@ -358,11 +359,21 @@ class TrayApp(QObject):
         if area is None:self.border.hide();return
         if area!=self.border.area:self.border.set_area(area)
         if not self.border.isVisible():self.border.show_protected()
+    def dodge_tick(self):
+        """Recording only: overlays and the border badge fade to a faint trace near the cursor so the game HUD under them stays readable.
+        AI execution (and idle) eases them back to full so the AI's thoughts stay clear. The frame itself never fades.
+        The overlays are click-through, so the cursor is polled here rather than read from mouse events."""
+        enabled=overlays_wanted(self.state);cursor=self.cursor_pos()
+        for overlay in self.overlays:
+            value=dodge_toward(self.dodge[overlay],overlay.geometry() if overlay.isVisible() else None,cursor,enabled)
+            if value!=self.dodge[overlay]:self.dodge[overlay]=value;overlay.setWindowOpacity(value)
+        badge=self.border.badge_rect() if self.border.isVisible() else None
+        self.border.set_badge_opacity(dodge_toward(self.border.badge_opacity,badge.translated(self.border.geometry().topLeft()) if badge else None,cursor,enabled))
     def side_button_tick(self):
         if self.side_button is None:return
         if self.side_button.poll(self.prefs.side_button_record.value):self.toggle_record()
     def preview_tick(self):
-        self.side_button_tick();self.border_tick()
+        self.side_button_tick();self.border_tick();self.dodge_tick()
         if self.demo or self.preview is None:return
         if not self.capture_input or not self.state.get('active') or self.state.get('status')!='recording' or not self.state.get('capture'):self.inputs.clear();return
         try:

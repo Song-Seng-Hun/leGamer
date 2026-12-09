@@ -2,7 +2,7 @@
 Native protection (capture exclusion + click-through) is verified before an overlay is displayed.
 The input overlay lives in input_hud.py."""
 import os
-from PySide6.QtCore import Qt,QEvent,Signal,QTimer
+from PySide6.QtCore import Qt,QEvent,Signal,QTimer,QRectF,QPointF
 from PySide6.QtGui import QPainter,QColor,QPen,QFont,QPainterPath,QFontMetricsF
 from PySide6.QtWidgets import QWidget,QApplication
 from .state import SubtitleState
@@ -37,6 +37,17 @@ class ProtectedOverlay(QWidget):
     def screen_rect(self,screen=None):
         screen=screen or self.screen() or QApplication.primaryScreen()
         return screen.availableGeometry() if screen else None
+
+DODGE_MARGIN=30     # px around an overlay rect that counts as "cursor near"
+DODGE_OPACITY=.12   # faint trace left while dodging
+DODGE_STEP=.1       # opacity change per 20 ms tick: ~180 ms for a full fade
+
+def dodge_toward(current,rect,cursor,enabled):
+    """One easing tick toward the hover-dodge opacity: faint while the cursor is near `rect` (global QRect/QRectF), else fully shown.
+    Disabled (AI executing, idle) or no rect eases back to 1."""
+    near=enabled and rect is not None and QRectF(rect).adjusted(-DODGE_MARGIN,-DODGE_MARGIN,DODGE_MARGIN,DODGE_MARGIN).contains(QPointF(cursor))
+    target=DODGE_OPACITY if near else 1.
+    return max(target,current-DODGE_STEP) if current>target else min(target,current+DODGE_STEP)
 
 def wrap_lines(metrics,text,width,limit=2):
     """Greedy wrap on spaces (falls back to characters for long CJK runs); keeps the newest `limit` lines."""

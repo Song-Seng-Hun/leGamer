@@ -28,7 +28,7 @@ class InferenceHUD:
     Protection failure hides every window and refuses inference HUD startup.
     Offscreen tests assert state only; they never prove desktop exclusion.
     """
-    def __init__(self,*,protection=None,show_actions=True,show_border=True,area=None):
+    def __init__(self,*,protection=None,show_actions=True,show_border=True,area=None,label=''):
         if area is not None:
             if not isinstance(area,(tuple,list)) or len(area)!=4 or any(type(v) is not int for v in area) or area[2]<=0 or area[3]<=0:
                 raise ValueError('area must contain integer x,y and positive width,height')
@@ -37,7 +37,7 @@ class InferenceHUD:
         self.inputs=InputHudState(status=TrayStatus.EXECUTING,focused=True)
         self.goal=GoalOverlay(protection);self.text=SubtitleOverlay(self.subtitle,protection)
         self.actions=InputOverlay(self.inputs,protection);self.show_actions=show_actions
-        self.border=CaptureBorder(protection)
+        self.border=CaptureBorder(protection);self.border.set_label(label)   # no hover-dodge here: AI output stays fully visible
         if area is not None:self.border.set_area(area)
         self.overlays=(self.goal,self.text,self.actions)+((self.border,) if show_border else ());self.version=-1;self.text_ns=-1
     def show(self):
@@ -83,8 +83,22 @@ def inference_area(runtime):
             return (state.origin_x,state.origin_y,state.width,state.height)
     return None
 
+def inference_label(runtime,area):
+    """Border badge text: '<window title> · 추론' for a resolved game window, else the screen fallback's '모니터 전체 · 추론'."""
+    if area is None:return '모니터 전체 · 추론'
+    specs=getattr(runtime,'specs',{})
+    capture=getattr(specs.get('capture'),'kwargs',{})
+    binding=getattr(specs.get('actuator'),'kwargs',{}).get('binding') or {}
+    hwnd=capture.get('hwnd',binding.get('hwnd'));title=''
+    if os.name=='nt' and type(hwnd) is int and hwnd>0:
+        from ..capture.backend import Win32Backend
+        try:title=next((row['title'] for row in Win32Backend(max_long_side=None).list_windows() if row['hwnd']==hwnd),'')
+        except OSError:title=''
+    return f'{title} · 추론' if title else '게임 창 · 추론'
+
 def run_inference_hud(runtime,seconds):
-    app=QApplication.instance() or QApplication([]);hud=InferenceHUD(area=inference_area(runtime));hud.show();prior=runtime.event_listener
+    app=QApplication.instance() or QApplication([]);area=inference_area(runtime)
+    hud=InferenceHUD(area=area,label=inference_label(runtime,area));hud.show();prior=runtime.event_listener
     def receive(event):
         hud.feed(event)
         if prior is not None:prior(event)
