@@ -45,7 +45,7 @@ class CaptureBorder(ProtectedOverlay):
     """Frame only, no fill, plus the target badge; click-through and excluded from capture like the other overlays.
     badge_opacity fades only the badge (recording hover-dodge); the frame always stays solid."""
     def __init__(self,protection=None):
-        super().__init__(protection);self.timer.stop();self.area=None;self.warning=False;self.label='';self.badge_opacity=1.   # static paint: no animation timer
+        super().__init__(protection);self.timer.stop();self.area=None;self.warning=False;self.label='';self.badge_opacity=1.;self.badge_cache=(None,None)   # static paint: no animation timer
         self.font=QFont(UI_FONT);self.font.setPixelSize(12);self.font.setWeight(QFont.DemiBold)
     def set_area(self,area):
         self.area=area
@@ -59,7 +59,12 @@ class CaptureBorder(ProtectedOverlay):
         rect=QRect(*self.area) if self.area is not None else self.screen_rect(screen)
         if rect is not None:self.setGeometry(rect)
     def badge_text(self):
-        """(elided text, badge rect) in widget coordinates; None when there is no label or no room."""
+        """(elided text, badge rect) in widget coordinates; None when there is no label or no room.
+        Cached per (label, width): paint and the dodge tick both ask every 20 ms."""
+        key=(self.label,self.width())
+        if self.badge_cache[0]!=key:self.badge_cache=(key,self.layout_badge())
+        return self.badge_cache[1]
+    def layout_badge(self):
         if not self.label:return None
         room=min(BADGE_MAX_W,self.width()-2*BADGE_X)-2*BADGE_PAD-BADGE_DOT-6
         if room<=0:return None

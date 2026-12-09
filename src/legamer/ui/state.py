@@ -446,8 +446,10 @@ class SessionController:
             if self.session is not None:self.stop()
     def snapshot(self):
         self._collect_audio_finalizers()
-        name=(self.active_game_name if self.auto_game_dir else None) or self.game_name_override or self.exe_aliases.get(self.active_exe_key) or self.active_exe_key or ''
-        label='모니터 전체' if self.target_kind=='monitor' else ('활성 창 대기 중' if self.target is None else f'{name or self.tracked_window_title} · 창')
+        # The last session's folder name only names the target while that session runs; an idle re-pick must not show the old game.
+        name=(self.active_game_name if self.auto_game_dir and self.session is not None else None) or self.game_name_override or self.exe_aliases.get(self.active_exe_key) or self.active_exe_key or ''
+        shown=name or self.tracked_window_title
+        label='모니터 전체' if self.target_kind=='monitor' else ('활성 창 대기 중' if self.target is None else (f'{shown} · 창' if shown else '선택한 창'))
         return dict(tracked_window_title=self.tracked_window_title,tracked_game_name=name,tracked_target_label=label,pending_audio_jobs=self.pending_audio_jobs,audio_finalize_errors=list(self.audio_finalize_errors),audio_finalize_notice=self.audio_finalize_notice,game_name_override=self.game_name_override,active_game_name=self.active_game_name if self.session is not None else None,active_exe_key=self.active_exe_key,auto_game_dir=self.auto_game_dir,status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
             capture=(self.session.hwnd,self.session.pid) if self.session is not None else None,error=self.error,drop_count=self.last_drop_count,
             segment_count=self.last_segments,active=self.session is not None or self._follow_requested,emergency=self.emergency.is_set(),notice=self.notice,score_hud=dict(self.score_hud) if self.score_hud else None,audio_recording=self.audio_sidecar is not None,record_audio_next=self.record_audio,mic_meter=self.audio_sidecar.meter() if self.audio_sidecar is not None else (dict(device='마이크 연결 오류',error=self.mic_error,rms_db=-120.,too_quiet=True) if self.mic_error else None),mic_error=self.mic_error,game_audio_recording=self.game_audio is not None,

@@ -134,3 +134,36 @@ def test_inference_hud_shows_label_without_dodge(app):
         for overlay in (*hud.overlays,hud.border):overlay.timer.stop();overlay.close()
     runtime=SimpleNamespace(specs=dict(actuator=SimpleNamespace(kwargs=dict(binding=dict(geometry=(640,480,0,0))))))
     assert inference_label(runtime,None)=='모니터 전체 · 추론' and inference_label(runtime,(0,0,640,480))=='게임 창 · 추론'
+
+def test_idle_repick_drops_last_sessions_game_name(tmp_path):
+    from test_active_window_target import setup,frames,finish
+    ctrl,clock,backend,cues,clocks=setup(tmp_path)
+    try:
+        ctrl.select_target(123);ctrl.start();frames(ctrl,clock)
+        assert ctrl.snapshot()['tracked_target_label']=='game-a · 창'
+    finally:finish(ctrl)
+    ctrl.select_target(456);assert ctrl.snapshot()['tracked_target_label']=='game-b · 창'
+    backend.process_name=lambda pid:''
+    ctrl.select_target(456);assert ctrl.snapshot()['tracked_target_label']=='선택한 창'   # no exe name, no title: never a bare '· 창'
+
+
+def near(rect,gap):
+    """Cursor `gap` px left of the overlay, vertically centred."""
+    return QPoint(rect.left()-gap,rect.center().y())
+
+
+def test_preview_tick_drives_dodge_for_input_overlay_in_paused_focus(tray):
+    from legamer.ui.hud import DODGE_OPACITY
+    tray.apply_state(dict(tray.state,status='paused_focus',active=True,emergency=False,black_frame_active=False))
+    overlay=tray.input_hud;assert overlay.isVisible()
+    tray.cursor_pos=lambda:overlay.geometry().center()
+    for _ in range(12):tray.preview_tick()   # the real 20 ms tick, not dodge_tick directly
+    assert tray.dodge[overlay]==pytest.approx(DODGE_OPACITY) and overlay.windowOpacity()==pytest.approx(DODGE_OPACITY,abs=.01)
+
+
+def test_cursor_beyond_margin_does_not_dodge(tray):
+    from legamer.ui.hud import DODGE_MARGIN
+    visible_recording(tray);subtitle=tray.subtitle_hud
+    tray.cursor_pos=lambda:near(subtitle.geometry(),DODGE_MARGIN+5)   # ~35 px outside
+    for _ in range(5):tray.preview_tick()
+    assert tray.dodge[subtitle]==1 and subtitle.windowOpacity()==1
