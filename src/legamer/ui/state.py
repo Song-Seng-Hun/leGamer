@@ -1,6 +1,7 @@
 """Qt-free state and single-I/O-owner recording bridge."""
 from dataclasses import dataclass,field
 from enum import Enum
+from collections import deque
 import math,threading,time,unicodedata
 from pathlib import Path
 from ..dataset.feedback import FeedbackEvent,RecordingFeedback
@@ -102,6 +103,7 @@ class SessionController:
         if action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
         self.sound_player=sound_player
         self.action_format=action_format;self.motion=motion;self.record_game_audio=bool(record_game_audio);self.game_audio_factory=game_audio_factory;self.game_audio=None
+        self._audio_executor=None;self._audio_jobs=[];self._audio_waiting=deque();self.audio_finalize_errors=[];self.audio_finalize_notice=''
         self.output_dir=output_dir;self.backend=backend;self.monitor_backend=monitor_backend;self.clock_factory=clock_factory;self.session_factory=session_factory
         self.executor=executor;self.auto_game_dir=auto_game_dir;self.auto_game_delay_s=float(auto_game_delay_s);self.sleep_fn=sleep_fn
         self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
@@ -191,8 +193,9 @@ class SessionController:
             self._feedback_start(capture_root)
             self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.score_hud=None;self.status=TrayStatus.RECORDING
             if cue_error:self.notice=cue_error
-            self._audio_start(clock)   # the start chime has already finished: it never reaches the mic WAV
+            self._audio_start(clock)   # the start chime has already finished: it never reaches the mic track
             self._game_audio_start(clock)
+            self.audio_finalize_errors.clear();self.audio_finalize_notice=''
         except BaseException as error:
             try:self.stop(cue=False)
             finally:self.status=TrayStatus.ERROR;self.error=str(error)
@@ -272,8 +275,50 @@ class SessionController:
         from ..capture.monitor import BLACK_REASON
         if self.session.discontinuity==BLACK_REASON:self.notice=BLACK_NOTICE   # kept until the next start: one plain line, not a flood
         self.last_drop_count=self.session.drop_count;self.last_segments=getattr(self.session,'committed_count',self.session.segment_index)
+    @property
+    def pending_audio_jobs(self):
+        return len(self._audio_waiting)+sum(not future.done() for future,_ in self._audio_jobs)
+    def _audio_finalize_failed(self,raw,error):
+        # Keep the cause inside the native tray's ~127-character tooltip budget.
+        self.audio_finalize_notice=f'게임 소리 저장 실패: {str(error)[:48]} · {Path(raw).name}'
+        self.audio_finalize_errors.append(f'{error} · {raw}');del self.audio_finalize_errors[:-8]
+        self.notice=self.audio_finalize_notice
+    def _submit_audio_finalizers(self):
+        """I/O owner: one encoder, at most4 submitted jobs; tiny FIFO descriptors wait."""
+        from concurrent.futures import ThreadPoolExecutor
+        while self._audio_waiting and len(self._audio_jobs)<4:
+            audio,segments=self._audio_waiting.popleft()
+            try:
+                if self._audio_executor is None:self._audio_executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix='legamer-audio-finalize')
+                future=self._audio_executor.submit(audio.finalize,segments)
+                self._audio_jobs.append((future,str(audio.path)))
+            except Exception as error:self._audio_finalize_failed(audio.path,error)
+    def _collect_audio_finalizers(self):
+        pending=[]
+        for future,raw in self._audio_jobs:
+            if not future.done():pending.append((future,raw));continue
+            try:future.result()
+            except Exception as error:self._audio_finalize_failed(raw,error)
+        self._audio_jobs=pending;self._submit_audio_finalizers()
+    def _queue_audio_finalizer(self,audio,segments):
+        segments=tuple(segments);self._collect_audio_finalizers()
+        try:audio.prepare_finalization(segments)
+        except Exception as error:self._audio_finalize_failed(audio.path,error);return
+        self._audio_waiting.append((audio,segments));self._submit_audio_finalizers()
+    def wait_audio_finalizers(self,timeout=None):
+        """Drain parked+submitted saves; timeout never cancels work or removes raw."""
+        from concurrent.futures import wait,FIRST_COMPLETED
+        deadline=None if timeout is None else time.monotonic()+timeout
+        while True:
+            self._collect_audio_finalizers()
+            if not self._audio_jobs and not self._audio_waiting:
+                if self._audio_executor is not None:self._audio_executor.shutdown(wait=True);self._audio_executor=None
+                return True
+            remaining=None if deadline is None else max(0.,deadline-time.monotonic())
+            if remaining==0:return False
+            wait([future for future,_ in self._audio_jobs],timeout=remaining,return_when=FIRST_COMPLETED)
     def stop(self,*,cue=True):
-        """The stop chime plays only after an open session was sealed cleanly (mic and game audio closed); idle and error stops stay silent."""
+        """Seal video/mic and stop native game capture before cue; game FLAC saves continue visibly in the background."""
         session=self.session
         try:
             try:
@@ -285,8 +330,8 @@ class SessionController:
                 try:
                     try:
                         if self.game_audio is not None:
-                            try:self.game_audio.finish(self.feedback_segments)
-                            finally:self.game_audio=None
+                            audio=self.game_audio;self.game_audio=None
+                            audio.stop_capture();self._queue_audio_finalizer(audio,tuple(self.feedback_segments))
                     finally:
                         if self.audio_sidecar is not None:
                             try:self.audio_sidecar.discard()
@@ -323,7 +368,8 @@ class SessionController:
         finally:
             if self.session is not None:self.stop()
     def snapshot(self):
-        return dict(game_name_override=self.game_name_override,active_game_name=self.active_game_name if self.session is not None else None,active_exe_key=self.active_exe_key,auto_game_dir=self.auto_game_dir,status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
+        self._collect_audio_finalizers()
+        return dict(pending_audio_jobs=self.pending_audio_jobs,audio_finalize_errors=list(self.audio_finalize_errors),audio_finalize_notice=self.audio_finalize_notice,game_name_override=self.game_name_override,active_game_name=self.active_game_name if self.session is not None else None,active_exe_key=self.active_exe_key,auto_game_dir=self.auto_game_dir,status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
             capture=(self.session.hwnd,self.session.pid) if self.session is not None else None,error=self.error,drop_count=self.last_drop_count,
             segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set(),notice=self.notice,score_hud=dict(self.score_hud) if self.score_hud else None,audio_recording=self.audio_sidecar is not None,record_audio_next=self.record_audio,mic_meter=self.audio_sidecar.meter() if self.audio_sidecar is not None else (dict(device='마이크 연결 오류',error=self.mic_error,rms_db=-120.,too_quiet=True) if self.mic_error else None),mic_error=self.mic_error,game_audio_recording=self.game_audio is not None,
             capture_backend=getattr(self.backend if self.target_kind=='window' else self.monitor_backend,'backend_name','gdi'),capture_fallback=getattr(self.backend if self.target_kind=='window' else self.monitor_backend,'fallback_reason',''),black_frame_active=getattr(getattr(self.backend if self.target_kind=='window' else self.monitor_backend,'detector',None),'active',False),input_recording=bool(self.session is not None and getattr(self.session,'input_enabled',False) and self.observer is not None and not getattr(self.observer,'closed',False) and not getattr(self.observer,'error',None)))

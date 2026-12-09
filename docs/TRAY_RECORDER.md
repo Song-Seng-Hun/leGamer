@@ -54,3 +54,14 @@ finalization/FFmpeg, committed supervised labels and both dataset readers,
 observer lifecycle failure paths, queued mic changes and actual FLAC sidecars.
 Live Win32 hooks, actual microphone hardware and a real game's focus/raw-input
 behavior remain an interactive user verification step.
+
+## Pending game-audio saves
+
+Stop closes capture/video/mic and plays the stop cue; game-audio FLAC compression
+continues in a single bounded background worker. Re-recording can start while
+prior game tracks save. The tray tooltip shows pending job count and errors;
+normal app exit waits for exports. The cue means capture has stopped, not that
+all game files have been saved. One encoder has at most4 submitted jobs; extra
+lightweight descriptors wait FIFO and are not dropped. Failed exports retain raw
+WAV+pending clock/episode JSON. The tooltip shows the cause first and file name;
+full paths are in the latest8 error records, cleared on successful new recording. See STT_BATCH.md for drain/retention details.

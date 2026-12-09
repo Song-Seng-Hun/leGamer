@@ -16,16 +16,36 @@ class ProcessGameAudio:
         from ..dataset.video import ffmpeg_path
         self.ffmpeg=ffmpeg_path(ffmpeg)
         self.root=Path(root);self.folder=self.root/'game_audio';self.folder.mkdir(parents=True,exist_ok=True)
-        self.path=self.folder/f'raw-session-{uuid4().hex}.wav';self.pid=pid;self.clock=clock;self.closed=False
+        self.path=self.folder/f'raw-session-{uuid4().hex}.wav';self.job_path=self.path.with_suffix('.pending.json');self.pid=pid;self.clock=clock;self.closed=False;self.finalization_started=False
         self.capture=capture_factory(pid=pid,output_path=str(self.path),mode=0)
         self.origin_ns=clock()
         try:self.capture.start();self.activation_end_ns=clock()
         except BaseException:
             self.capture.stop();raise
-    def finish(self,segments):
-        """Finalize raw source first; encode exact native PCM to FLAC; retain raw spool on any failure."""
+    def stop_capture(self):
+        """Stop native capture now; the finalized raw WAV remains owned until export."""
         if self.closed:return
-        self.capture.stop();self.closed=True
+        self.capture.stop();self.closed=True;self.capture=None  # Release native capture on its I/O owner, before handoff.
+    def prepare_finalization(self,segments):
+        """Persist stopped-session clock/spans before parking or dispatching its job."""
+        if not self.closed:raise RuntimeError('stop game capture before queuing')
+        if self.job_path.exists():raise ValueError('game audio job already prepared')
+        temp=self.folder/f'.{uuid4().hex}.pending.tmp'
+        info=dict(format='legamer-game-audio-pending-v1',raw_file=self.path.name,pid=self.pid,origin_ns=self.origin_ns,
+                  activation_end_ns=self.activation_end_ns,segments=[dict(episode_id=eid,start_ns=start,end_ns=end) for eid,start,end in segments])
+        try:
+            with temp.open('x',encoding='utf8') as out:json.dump(info,out);out.flush();os.fsync(out.fileno())
+            os.replace(temp,self.job_path)
+        finally:
+            if temp.exists():temp.unlink()
+    def finish(self,segments):
+        """Synchronous compatibility entry point; same exporter as the tray worker."""
+        self.stop_capture();self.finalize(tuple(segments))
+    def finalize(self,segments):
+        """Export already-stopped raw PCM once; retain the raw source on failure."""
+        if not self.closed:raise RuntimeError('stop game capture before finalizing')
+        if self.finalization_started:return
+        self.finalization_started=True
         with wave.open(str(self.path),'rb') as src:
             rate=src.getframerate();total=src.getnframes();channels=src.getnchannels();width=src.getsampwidth()
             complete=True
@@ -51,4 +71,6 @@ class ProcessGameAudio:
                     raise
                 finally:
                     if temp_meta.exists():temp_meta.unlink()
-        if complete:self.path.unlink()  # All clips and metadata committed; errors above preserve the raw source.
+        if complete:
+            self.path.unlink()  # All clips and metadata committed; failures preserve raw + pending clock/spans.
+            if self.job_path.exists():self.job_path.unlink()

@@ -57,10 +57,13 @@ class IoWorker(QObject):
 
     @Slot()
     def shutdown(self):
-        """Finish capture on its I/O owner before the GUI stops that thread."""
+        """Finish capture and drain queued audio saves before the GUI stops the I/O owner."""
         if self.timer:self.timer.stop()
         try:self.controller.stop()
         except Exception as error:self.controller.status=TrayStatus.ERROR;self.controller.error=str(error);return False
+        finally:
+            self.controller.wait_audio_finalizers()
+            self.changed.emit(self.controller.snapshot())
         return True
 
 class HotkeyFilter(QAbstractNativeEventFilter):
@@ -281,8 +284,10 @@ class TrayApp(QObject):
         self.menu.phone_url=self.phone.url() if self.phone is not None else ''
         self.menu.set_state(self.state);self.tray.setIcon(tray_icon(status.value))
         tip=f"{'데모 · 녹화 없음' if self.demo else status.value} · 세그먼트 {state.get('segment_count',0)} · 드롭 {state.get('drop_count',0)}"
+        if state.get('audio_finalize_notice') and status!=TrayStatus.ERROR:tip=state['audio_finalize_notice']+'\n'+tip
+        if state.get('pending_audio_jobs'):tip+=f" · 게임 소리 압축 중 ({state['pending_audio_jobs']}건)"
         if state.get('error'):tip+=' · '+state['error']
-        if state.get('notice'):tip+=' · '+state['notice']
+        if state.get('notice') and state['notice']!=state.get('audio_finalize_notice'):tip+=' · '+state['notice']
         if not self.demo:tip+=' · 입력 캡처 켜짐' if state.get('input_recording') else ' · 입력 캡처 꺼짐'
         if state.get('audio_recording'):tip+=' · 마이크 녹음 중'
         if self.cli_record_audio and self.prefs.mic==MicMode.OFF:tip+=' · --record-audio 우선 적용'
@@ -383,6 +388,7 @@ class TrayApp(QObject):
         if self.thread:
             if self.thread.isRunning() and not self.io_shutdown_complete:QMetaObject.invokeMethod(self.worker,'shutdown',Qt.BlockingQueuedConnection)
             self.thread.quit();self.thread.wait(1000)
+        if self.controller is not None:self.controller.wait_audio_finalizers()
     def export_preview(self,path,subtitle_text='좋아, 다리 건너서 오른쪽 탑으로 바로 올라가 보자.'):
         """Demo-only composite over a painted game scene: tray menu open, W+D+LMB held, mouse moving up-right."""
         if self.demo:self.demo_timer.stop()

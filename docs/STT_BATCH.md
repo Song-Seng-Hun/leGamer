@@ -156,9 +156,31 @@ STT manifests and generated goals record the actual chosen `.flac`/`.wav` path.
 A previously generated WAV manifest is not silently rebound to a newly added
 FLAC: use explicit `--overwrite` if migrating such an episode.
 
-Game export currently finalizes synchronously on the I/O worker after capture
-stops. The stop cue is emitted only after saves finish; the Qt GUI is separate.
-A synthetic10-minute track (60x10s segments,48kHz stereo16-bit) took15.45s on this
-Windows host. This is a measured limitation, not a real-device throughput claim.
-A future asynchronous finalization lifecycle must retain ownership/error reporting
-and distinguish saving from fully stopped before changing that contract.
+## Background game-audio export
+
+The tray stops native capture before playing the stop cue. Game FLAC exports
+then run on one ordered background worker, allowing immediate re-recording.
+Video/mic sealing still completes on the I/O worker before that cue; it confirms
+capture stopped, not that pending game files have all finished saving.
+The tooltip shows `게임 소리 압축 중 (N건)` while work is pending; the existing
+50ms idle tick clears it after completion. The tooltip prioritizes the failure
+cause and raw file name (fatal capture errors retain priority); the full path remains in `audio_finalize_errors`. History
+keeps the latest8 errors and clears on the next successful recording start.
+
+At most4 jobs are submitted to one encoder. Further stopped-session descriptors
+park in a FIFO deque and are dispatched as slots free, without dropping audio.
+The parked descriptor count is not capped; PCM remains on disk, not in the deque.
+Each async job atomically stores `raw-session-<uuid>.pending.json` with origin_ns,
+activation_end_ns and episode spans before parking/dispatch, for manual recovery.
+Successful exports remove raw+pending metadata; errors retain both. There is no
+blocking or synchronous encoding fallback. Normal application shutdown waits for all queued exports.
+`wait_audio_finalizers(timeout=...)` reports False on timeout and leaves saves
+running; it does not cancel tasks/delete raw data. Hard process termination can
+interrupt a worker; raw WAV is removed only after all exports succeed.
+
+Each job holds its own ProcessGameAudio and immutable episode-clock tuple;
+new sessions use distinct UUID raw paths and committed episode IDs. Standalone
+`ProcessGameAudio.finish()` remains synchronous and calls the same finalizer.
+The previous synchronous synthetic10-minute/60segment finish took15.45s; compare
+stop latency separately from eventual export/drain time. Physical WASAPI restart
+and abrupt-termination behavior require a live device check.
