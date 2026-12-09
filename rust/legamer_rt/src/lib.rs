@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicI32, Ordering};
+mod raw_input;
 
 #[no_mangle]
 pub extern "C" fn legamer_rt_version() -> u32 {
@@ -226,17 +227,17 @@ mod win {
     use super::*;
     #[repr(C)]
     #[derive(Default)]
-    struct Point {
-        x: i32,
-        y: i32,
+    pub(super) struct Point {
+        pub(super) x: i32,
+        pub(super) y: i32,
     }
     #[repr(C)]
     #[derive(Default)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
+    pub(super) struct Rect {
+        pub(super) left: i32,
+        pub(super) top: i32,
+        pub(super) right: i32,
+        pub(super) bottom: i32,
     }
     #[repr(C)]
     struct Mouse {
@@ -255,17 +256,17 @@ mod win {
     }
     #[link(name = "user32")]
     extern "system" {
-        fn IsWindow(hwnd: isize) -> i32;
-        fn IsWindowVisible(hwnd: isize) -> i32;
-        fn IsIconic(hwnd: isize) -> i32;
-        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
-        fn GetForegroundWindow() -> isize;
-        fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
-        fn ClientToScreen(hwnd: isize, point: *mut Point) -> i32;
-        fn GetCursorPos(point: *mut Point) -> i32;
+        pub(super) fn IsWindow(hwnd: isize) -> i32;
+        pub(super) fn IsWindowVisible(hwnd: isize) -> i32;
+        pub(super) fn IsIconic(hwnd: isize) -> i32;
+        pub(super) fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        pub(super) fn GetForegroundWindow() -> isize;
+        pub(super) fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
+        pub(super) fn ClientToScreen(hwnd: isize, point: *mut Point) -> i32;
+        pub(super) fn GetCursorPos(point: *mut Point) -> i32;
         fn GetAsyncKeyState(key: i32) -> i16;
         fn GetSystemMetrics(index: i32) -> i32;
-        fn SetThreadDpiAwarenessContext(ctx: isize) -> isize;
+        pub(super) fn SetThreadDpiAwarenessContext(ctx: isize) -> isize;
         fn SendInput(count: u32, input: *const Input, size: i32) -> u32;
     }
     #[link(name = "kernel32")]

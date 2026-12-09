@@ -18,6 +18,8 @@ def main():
     if not path.exists():raise RuntimeError('MSVC DLL not produced; use the Windows Rust/MSVC toolchain')
     lib=ctypes.CDLL(str(path));lib.legamer_rt_version.restype=ctypes.c_uint32
     if lib.legamer_rt_version()!=1:raise RuntimeError('runtime ABI version mismatch')
+    lib.legamer_rt_raw_input_version.restype=ctypes.c_uint32
+    if lib.legamer_rt_raw_input_version()!=1:raise RuntimeError('raw input ABI version mismatch')
     print('Built offline; ABI1:',path)
 
 if __name__=='__main__':main()
