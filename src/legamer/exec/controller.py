@@ -1,7 +1,7 @@
 """Host-bound execution over the existing pure VirtualExecutor compiler."""
 from dataclasses import dataclass
 from uuid import uuid4
-import copy,math,queue,threading
+import copy,math,queue,threading,os,time
 from collections import deque
 from ..core.codec import VirtualExecutor,ActionState,ActionChunk,ActionConflict,CHANNELS,MOTION,PROFILE
 from ..core.schema import ExecutionReceipt
@@ -27,11 +27,13 @@ class IntentBinding:
 
 class SafeExecutionController:
     def __init__(self,binding,*,backend,clock,driver,allow_os_input=False,state=None,allowed=None,
-                 ledger=None,effect_callback=None,max_lateness_ms=30,autostart=False,timing_policy="strict"):
+                 ledger=None,effect_callback=None,max_lateness_ms=30,autostart=False,timing_policy="strict",motion_interp="off",interp_substeps=10):
         if timing_policy not in ('strict','live_suffix'):raise ValueError('unknown timing policy')
         self.timing_policy=timing_policy;self.last_rejection=None;self.last_rejection_transient=False
         if type(max_lateness_ms) is not int or max_lateness_ms<0:raise ValueError('invalid lateness budget')
         if binding.action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
+        if motion_interp not in ('off','pchip') or (motion_interp=='pchip' and (binding.action_format!='action-v2' or type(interp_substeps) is not int or not 1<=interp_substeps<=25)):raise ValueError('pchip requires action-v2 and1..25 substeps')
+        self.motion_interp=motion_interp;self.interp_substeps=interp_substeps;self._last_motion_delta=None
         self.is_v2=binding.action_format=='action-v2';self.channels=CHANNELS_V2 if self.is_v2 else CHANNELS
         self.carry=(0.,0.);self.motion=None;self.completed_steps=deque(maxlen=4)
         if self.is_v2:
@@ -64,7 +66,8 @@ class SafeExecutionController:
             if binding.profile=='ui_client_px' and not state.cursor_position_valid:raise ValueError('v2 UI execution requires an observed cursor')
             self.cursor=tuple(round(v) for v in self.cursor)  # Recover observed integer pixels from normalized metadata.
         self.ledger=ledger or ReceiptLedger();self.session_id=uuid4().hex;self.active_id=None;self.reason=None;self.channel_owners={};self.stopped=threading.Event()
-        self.max_lateness_ms=max_lateness_ms;self.lock=threading.RLock();self.stop_event=threading.Event();self.closed=False
+        from .spline import AbortEvent
+        self.max_lateness_ms=max_lateness_ms;self.lock=threading.RLock();self.stop_event=AbortEvent();self.closed=False
         self.stop_reason='stopped';driver.cancel_event=self.stop_event;self.effects=effect_callback
         self.effect_queue=queue.Queue(maxsize=128);self.pending_effects={};self.effect_thread=None
         if effect_callback is not None:
@@ -104,7 +107,7 @@ class SafeExecutionController:
             if any(chunk.start_ms+s.offset_ms>=chunk.lease_until_ms for s in chunk.steps[:chunk.commit_prefix]):return 'lease_expired'
         return None
     def _cancel(self,reason,*,terminal=True):
-        self.carry=(0.,0.)
+        self.carry=(0.,0.);self._last_motion_delta=None
         first=self.reason is None
         if terminal:
             if first:self.reason=reason
@@ -232,6 +235,56 @@ class SafeExecutionController:
             with self.lock:
                 item=self.pending_effects.pop(key,None)
                 if item is not None and not self.closed:self._record('effect',item[0],accepted=True,reason=error,effect=value)
+    def _interpolated_move(self,requested,attempted,step_id,duration_us):
+        from .spline import plan_substeps,execute_win32_substeps,_load_native
+        next_step=self.core._queue[0][2] if self.core._queue else None
+        next_d=((next_step.dx,next_step.dy) if next_step.kind=='STATE' else (0.,0.)) if next_step is not None else None
+        prev_d=self._last_motion_delta
+        if self.completed_steps and self.core.now_ms-self.completed_steps[-1][0]//1_000_000>duration_us//1000:prev_d=(0.,0.)
+        deltas,carry,planner=plan_substeps(*requested,prev_d=prev_d,next_d=next_d,carry=self.carry,substeps=self.interp_substeps)
+        relative=self.binding.profile=='game_raw_counts';start=self.cursor;rows=[];done=0;submitted=[0,0];executor='python'
+        def receipt():
+            return dict(kind='move_relative' if relative else 'move',driver=self.driver.kind,x=self.cursor[0],y=self.cursor[1],submitted=tuple(submitted),observed=None,substeps_executed=done,backend=executor,planner_backend=planner,substeps=tuple(rows))
+        try:
+            native=self.driver.kind=='win32' and os.environ.get('LEGAMER_TEST_NO_OS_INPUT')!='1' and len(deltas)>1 and any(any(d) for d in deltas) and _load_native() is not None
+            if native:
+                executor='rust';positions=[start];x,y=start
+                for dx,dy in deltas:x+=dx;y+=dy;positions.append((x,y))
+                if not relative:self.driver.expected_positions=positions
+                result=execute_win32_substeps(deltas,hwnd=self.binding.hwnd,pid=self.binding.pid,geometry=self.binding.geometry,cursor=start,relative=relative,stop_event=self.stop_event,lease_us=max(1,(min(self.binding.lease_until_ms,self.core.lease_until_ms)-self._now())*1000),duration_us=duration_us,armed=self.driver.armed)
+                done=result['executed'];submitted=[sum(d[a] for d in deltas[:done]) for a in range(2)]
+                attempted['submission_attempted']=any(any(d) for d in deltas[:done]) or result['status']==-4
+                attempted['submitted']=tuple(submitted)
+                if not relative:self.cursor=tuple(result['cursor']);self.driver.cursor=self.cursor;self.driver.expected_positions=[start,self.cursor]
+                rows=[dict(dx=dx,dy=dy) for dx,dy in deltas[:done]]
+                if attempted['submission_attempted']:self.driver.calls.append(receipt())
+                if result['status']:
+                    reason={1:'stopped',2:'stopped',3:'focus_lost',4:'out_of_bounds',5:'takeover',6:'lease_expired'}.get(result['status'])
+                    if reason:raise ActionConflict(reason)
+                    raise OSError('native spline execution failed: '+str(result['status']))
+            else:
+                begin=time.perf_counter()
+                for k,(dx,dy) in enumerate(deltas):
+                    if self.driver.kind=='win32' and self.stop_event.wait(max(0.,begin+(k+1)*duration_us/len(deltas)/1e6-time.perf_counter())):raise ActionConflict(self.stop_reason)
+                    reason=self._gate() or self._physical_takeover()
+                    if reason:raise ActionConflict(reason)
+                    if relative:
+                        if dx or dy:
+                            attempted['submission_attempted']=True;call=self.driver.move_relative(dx,dy);rows.append(call)
+                            if tuple(call.get('submitted',()))!=(dx,dy):raise ActionConflict('uncertain_relative_submission')
+                    else:
+                        x=self.cursor[0]+dx;y=self.cursor[1]+dy;w,h,_,_=self.binding.geometry
+                        if not 0<=x<w or not 0<=y<h:raise ActionConflict('out_of_bounds')
+                        if dx or dy:
+                            attempted['submission_attempted']=True;call=self.driver.move_client(x,y);rows.append(call)
+                            self.cursor=(call['x'],call['y'])
+                            if self.cursor!=(x,y):raise ActionConflict('clipped_motion')
+                    done=k+1;submitted[0]+=dx;submitted[1]+=dy;attempted['submitted']=tuple(submitted)
+            return receipt(),carry
+        except (OSError,ActionConflict):
+            if done or rows:self._record('executed',self.active_id,accepted=True,calls=(dict(receipt(),partial=True),),steps=(step_id,) if step_id else ())
+            raise
+
     def tick(self):
         with self.lock:
             try:
@@ -246,6 +299,7 @@ class SafeExecutionController:
                 due=min(policy,cleanup)
                 if due>now:break
                 if policy<now-self.max_lateness_ms:self._cancel('late_chunk');return False
+                duration_us=getattr(self.core._queue[0][1],"dt_ms",50)*1000 if policy==due else 50_000
                 completed=self.core._queue[0][2] if policy==due else None
                 before=len(self.core.history);next_carry=self.carry;attempted_motion=None;driver_attempted=False;motion_attempted=False
                 try:
@@ -263,7 +317,10 @@ class SafeExecutionController:
                             reason=self._gate()
                             if reason:raise ActionConflict(reason)
                             attempted_motion=dict(requested=requested,quantized=quantized,submitted=None,observed=None,submission_attempted=False)
-                            if self.binding.profile=='game_raw_counts':
+                            if self.is_v2 and self.motion_interp=='pchip':
+                                call,next_carry=self._interpolated_move(requested,attempted_motion,event.step_id,duration_us)
+                                driver_attempted=motion_attempted=attempted_motion['submission_attempted']
+                            elif self.binding.profile=='game_raw_counts':
                                 if any(quantized):driver_attempted=True;motion_attempted=True
                                 call=self.driver.move_relative(*quantized) if any(quantized) else dict(kind='move_relative',dx=0,dy=0,driver=self.driver.kind)
                                 if any(quantized) and tuple(call.get('submitted',()))!=quantized:raise ActionConflict('uncertain_relative_submission')
@@ -279,6 +336,10 @@ class SafeExecutionController:
                         elif event.kind in ('down','up'):
                             fn=getattr(self.driver,('button_' if event.channel in MOUSE_V2 else 'key_')+event.kind)
                             driver_attempted=True;call=fn(event.channel)
+                            if self.is_v2 and self.motion_interp=='pchip' and event.kind=='down':
+                                i=self.channels.index(event.channel)
+                                if i in self.core._pending:
+                                    at,g,mods=self.core._pending[i];self.core._pending[i]=(max(at,self._now()+self.core.pulse_ms),g,mods)
                         elif event.kind=='wheel':
                             driver_attempted=True;call=self.driver.wheel(event.value)
                         else:raise ActionConflict('unsupported_text')
@@ -292,8 +353,10 @@ class SafeExecutionController:
                         reason=self._gate()
                         if reason:raise ActionConflict(reason)
                         self.carry=next_carry
+                        if self.motion_interp=='pchip' and completed is not None:self._last_motion_delta=(completed.dx,completed.dy) if completed.kind=='STATE' else (0.,0.)
                     if completed is not None:self.completed_steps.append((int(due)*1_000_000,completed))
                 except (OSError,ActionConflict) as e:
+                    if attempted_motion is not None and self.motion_interp=='pchip':driver_attempted=attempted_motion['submission_attempted']
                     if self.is_v2 and attempted_motion is not None:self._record('effect',self.active_id,accepted=True,reason='uncertain_or_partial_submission' if driver_attempted else 'canceled_before_submission',effect=dict(motion=attempted_motion,driver_submission_attempted=driver_attempted))
                     self._cancel(str(e));return False
             self.core.now_ms=now;return True
