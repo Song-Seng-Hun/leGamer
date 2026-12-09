@@ -125,3 +125,20 @@ makes no further attempts; Stop then Start is required to try again. As with the
 existing recorder ERROR state, the active intent/mic remain visible until explicit
 Stop; no microphone spool is discarded as part of an automatic retry. A terminal
 error is not presented as healthy recording or silently retried forever.
+
+
+### Immediate stop feedback
+
+Tray/menu/record-key/side-button/phone save and the cancel hotkey immediately
+publish `saving=True`: the icon leaves red, all HUDs and the capture border hide,
+and the menu/tooltip show 저장 중…. Repeated record/save/cancel/target toggles
+are ignored until the I/O owner reports terminal idle/error. Phone status includes
+`saving`; its button disables while finalization is pending. TrayStatus is unchanged.
+
+A thread-safe stop intent prevents subsequent 50ms capture polls, queued starts
+and follow-window rebinding. An already executing capture may finish. The GUI
+never seals writers: MP4/mic/native game capture still close on the I/O owner,
+then the stop cue plays. Existing background game-FLAC jobs remain visible through
+the pending-save count. Saving clears even when sealing fails; the real error is
+reported rather than treated as a successful recording. Queued old recording
+snapshots cannot restore overlays while saving is latched.

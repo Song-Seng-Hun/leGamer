@@ -22,7 +22,7 @@ def client_allowed(address):
 def status_snapshot(state):
     """The few TrayApp state values the phone shows."""
     label=state.get('tracked_target_label') or state.get('active_game_name') or ('모니터' if state.get('target_kind','monitor')=='monitor' else '선택한 창')
-    return dict(status=state.get('status','idle'),active=bool(state.get('active')),target_label=label,
+    return dict(status=state.get('status','idle'),active=bool(state.get('active')),saving=bool(state.get('saving')),target_label=label,
         segment_count=int(state.get('segment_count') or 0),drop_count=int(state.get('drop_count') or 0),error=state.get('error') or '')
 
 class _Server(ThreadingHTTPServer):
@@ -63,7 +63,8 @@ class _Handler(BaseHTTPRequestHandler):
         try:length=max(0,min(int(self.headers.get('Content-Length') or 0),4096))
         except ValueError:self.send_json(400,{'error':'bad Content-Length'});return
         if length:self.rfile.read(length)   # drain the small body the page may send so the reply is not cut off by a reset
-        self.server.remote.on_toggle();self.send_json(202,{'ok':True})
+        if not self.server.remote.status().get('saving'):self.server.remote.on_toggle()
+        self.send_json(202,{'ok':True})
 
 class PhoneRemote:
     """start() raises OSError when the port cannot be bound; stop() is safe to call twice."""

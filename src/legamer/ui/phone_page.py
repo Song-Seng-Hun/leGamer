@@ -72,13 +72,14 @@ async function api(path,opt){
   return r.json();
 }
 function render(s){
-  const exec=s.status==='executing',active=!!s.active,go=$('go'),sub=$('sub');
-  go.className=exec?'stop':active?'rec':'';go.disabled=false;
-  $('label').textContent=exec?'긴급 정지':active?'정지하고 저장':'녹화 시작';
+  const saving=!!s.saving,exec=s.status==='executing',active=!!s.active,go=$('go'),sub=$('sub');
+  go.className=saving?'off':exec?'stop':active?'rec':'';go.disabled=saving;
+  $('label').textContent=saving?'저장 중…':exec?'긴급 정지':active?'정지하고 저장':'녹화 시작';
   sub.textContent='';
-  if(active&&s.status==='recording'){const d=document.createElement('i');d.className='dot';sub.append(d,mmss(s.elapsed_s)+' · 세그먼트 '+s.segment_count)}
+  if(!saving&&active&&s.status==='recording'){const d=document.createElement('i');d.className='dot';sub.append(d,mmss(s.elapsed_s)+' · 세그먼트 '+s.segment_count)}
   $('target').textContent=s.target_label||'';
-  if(exec)badge('warn','AI 실행 중 · 누르면 긴급 정지');
+  if(saving)badge();
+  else if(exec)badge('warn','AI 실행 중 · 누르면 긴급 정지');
   else if(s.status==='error')badge('err','오류 · '+(s.error||'PC의 트레이 아이콘을 확인하세요'));
   else if(s.status==='paused_focus')badge('warn','일시정지 · 누르면 저장');
   else badge();

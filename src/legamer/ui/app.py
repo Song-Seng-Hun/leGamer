@@ -48,8 +48,10 @@ class IoWorker(QObject):
             elif name=='set_game_name':self.controller.set_game_name(value)
             elif name=='set_exe_aliases':self.controller.set_exe_aliases(value)
             elif name=='record':self.controller.start()
-            elif name=='save':self.controller.stop()
-            elif name=='cancel':self.controller.cancel()
+            elif name in ('save','cancel'):
+                self.controller.request_finalize();self.changed.emit(self.controller.snapshot())
+                if name=='save':self.controller.stop()
+                else:self.controller.cancel()
             elif name=='mark_good':self.controller.mark_feedback(1.,event_tag='good_play')
             elif name=='mark_mistake':self.controller.mark_feedback(-1.,event_tag='mistake')
             elif name=='quit':
@@ -89,7 +91,7 @@ class TrayApp(QObject):
                 font=Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'/name
                 if font.is_file():QFontDatabase.addApplicationFont(str(font))
         self.application.setWindowIcon(app_icon())
-        self.output_dir=output_dir;self.demo=demo;self.controller=None;self.thread=None;self.hotkeys=None;self.preview=None;self.side_button=None;self.capture=None;self.closing=False;self.hud_failed=False;self.io_shutdown_complete=False
+        self.output_dir=output_dir;self.demo=demo;self.controller=None;self.thread=None;self.hotkeys=None;self.preview=None;self.side_button=None;self.capture=None;self.closing=False;self._saving=False;self.hud_failed=False;self.io_shutdown_complete=False
         self.feedback_bridge=feedback_bridge;self.cli_record_audio=bool(record_audio);self.game_name_dialog=None;self.capture_input=bool(capture_input)
         self.settings=None;self.ffmpeg_status=None;self.ffmpeg_probe=None;self.ffmpeg_found.connect(self.ffmpeg_done);self.action_format=action_format;self.motion=motion;self.max_long_side=max_long_side
         self.phone=None;self.phone_error='';self.phone_host='0.0.0.0';self.phone_toggle.connect(self.toggle_record,Qt.QueuedConnection)
@@ -106,7 +108,7 @@ class TrayApp(QObject):
         for overlay in self.overlays:overlay.protection_failed.connect(self.protection_error)
         self.border=CaptureBorder();self.border.protection_failed.connect(self.border_protection_error);self.border_error='';self.hover=HoverHold()
         self.dodge={overlay:1. for overlay in self.overlays}   # recording hover-dodge opacity per overlay window
-        self.state=dict(status='idle',target=None,target_pid=None,target_kind='monitor',capture=None,active=False,error='',drop_count=0,segment_count=0)
+        self.state=dict(saving=False,status='idle',target=None,target_pid=None,target_kind='monitor',capture=None,active=False,error='',drop_count=0,segment_count=0)
         # Demo never writes preferences to disk; normal mode keeps them outside the dataset root.
         self.prefs_path=None if demo else (prefs_path or default_prefs_path());self.prefs_error=''
         demo_prefs=RecordingPrefs(SystemAudioMode.ON,MicMode.TEXT_ONLY,WebcamMode.FACE_RIG_ONLY)  # shows every badge kind
@@ -257,13 +259,14 @@ class TrayApp(QObject):
     def toggle_record(self):
         """Left tray click, menu, side button and record key: record without a session, save while recording/paused,
         and act as the kill switch (emergency stop) while the AI is executing."""
-        if self.closing:return
+        if self.closing or self._saving:return
         if self.state.get('status')=='executing':self.action('stop')
         else:self.action('save' if self.state.get('active') else 'record')
     def hotkey_command(self,name):
         if name=='toggle':self.toggle_record()
         else:self.action(name)
     def action(self,name,value=None):
+        if self._saving and name in ('record','save','cancel','pick','monitor','active_window','select'):return
         if name=='power':
             if self.demo:self.application.quit()
             elif not self.closing:self.closing=True;self.controller.request_emergency();self.command.emit('quit',None)
@@ -283,6 +286,9 @@ class TrayApp(QObject):
             if name in ('monitor','active_window','select'):self.capture_target_selected('active_window' if name=='active_window' else 'monitor')
             self.apply_state(self.state);return
         if name=='stop':self.controller.request_emergency();return
+        if name in ('save','cancel'):
+            self.controller.request_finalize();self._saving=True
+            self.apply_state(dict(self.state,saving=True))
         self.command.emit(name,value)
     @Slot(str)
     def capture_target_selected(self,target):
@@ -290,10 +296,14 @@ class TrayApp(QObject):
         self.prefs.set_capture_target(target);self.save_prefs()
     @Slot(object)
     def apply_state(self,state):
-        self.state=dict(state);status=TrayStatus(self.state['status']);self.inputs.status=status
+        state=dict(state)
+        if state.get('saving'):self._saving=True
+        elif state.get('status') in ('idle','error') and (self.controller is None or not self.controller.stop_requested.is_set()):self._saving=False
+        state['saving']=self._saving
+        self.state=state;status=TrayStatus(state['status']);self.inputs.status=status
         if status==TrayStatus.ERROR:self.closing=False
         self.menu.phone_url=self.phone.url() if self.phone is not None else ''
-        self.menu.set_state(self.state);self.tray.setIcon(tray_icon(status.value))
+        self.menu.set_state(self.state);self.tray.setIcon(tray_icon('idle' if self._saving else status.value))
         tip=f"{'데모 · 녹화 없음' if self.demo else status.value} · 세그먼트 {state.get('segment_count',0)} · 드롭 {state.get('drop_count',0)}"
         if state.get('tracked_target_label'):tip=state['tracked_target_label']+' · '+tip
         if state.get('audio_finalize_notice') and status!=TrayStatus.ERROR:tip=state['audio_finalize_notice']+'\n'+tip
@@ -318,10 +328,11 @@ class TrayApp(QObject):
         if self.phone_error:tip+=' · '+self.phone_error
         if self.border_error:tip+=' · 캡처 영역 테두리 숨김 · 캡처 제외 미확인: '+self.border_error
         if state.get('capture_fallback'):tip+=' · GDI 대체: '+state['capture_fallback']
-        if state.get('black_frame_active'):
+        if state.get('black_frame_active') and not self._saving:
             tip+=' · 검은 화면 감지: 캡처 경로를 확인하세요'
             if not getattr(self,'black_warned',False):self.tray.showMessage('leGamer','검은 화면이 계속됩니다. 전체 화면에서는 테두리가 안 보일 수 있어요.',QSystemTrayIcon.Warning,5000);QApplication.beep()
         self.black_warned=bool(state.get('black_frame_active'))
+        if self._saving:tip='저장 중… · '+tip;self.border.hide()
         self.tray.setToolTip(tip)
         if overlays_wanted(self.state):
             for overlay in self.overlays:
@@ -349,6 +360,7 @@ class TrayApp(QObject):
         return capture_area(self.state,self.preview.backend,self.monitor_preview.backend)
     def border_tick(self):
         """Active recording/execution keeps the frame on; otherwise hover/menu hold or black warning. Protection failure hides it."""
+        if self._saving:self.border.hide();return
         warning=bool(self.state.get('black_frame_active'));self.border.warning=warning;self.border.set_label(border_label(self.state,self.menu.titles));self.border.update()
         active=bool(self.state.get('active')) and self.state.get('status') in ('recording','executing')
         if (not (warning or active) and not self.hover.wanted(time.monotonic_ns(),self.icon_rect(),self.cursor_pos(),self.menu.isVisible())) or self.border_error:
@@ -375,7 +387,7 @@ class TrayApp(QObject):
     def preview_tick(self):
         self.side_button_tick();self.border_tick();self.dodge_tick()
         if self.demo or self.preview is None:return
-        if not self.capture_input or not self.state.get('active') or self.state.get('status')!='recording' or not self.state.get('capture'):self.inputs.clear();return
+        if self._saving or not self.capture_input or not self.state.get('active') or self.state.get('status')!='recording' or not self.state.get('capture'):self.inputs.clear();return
         try:
             preview=self.monitor_preview if self.state.get('target_kind')=='monitor' else self.preview
             packet=preview.poll(*self.state['capture']);self.inputs.set_pressed(packet['pressed'],time.monotonic_ns());self.inputs.focused=packet['focused']

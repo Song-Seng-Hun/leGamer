@@ -14,7 +14,7 @@ class TrayStatus(str,Enum):
 
 def overlays_wanted(state):
     """Game overlays show only during a live recording (incl. a focus pause), never at idle, emergency stop or error."""
-    return bool(state.get('active')) and not state.get('emergency') and state.get('status') in (TrayStatus.RECORDING.value,TrayStatus.PAUSED_FOCUS.value)
+    return bool(state.get('active')) and not state.get('saving') and not state.get('emergency') and state.get('status') in (TrayStatus.RECORDING.value,TrayStatus.PAUSED_FOCUS.value)
 
 TAG_MAX=24
 
@@ -108,7 +108,7 @@ class SessionController:
         self.executor=executor;self.auto_game_dir=auto_game_dir;self.auto_game_delay_s=float(auto_game_delay_s);self.sleep_fn=sleep_fn
         self._follow_requested=False;self._follow_clock=None;self._follow_candidate=None;self._follow_has_bound=False;self._follow_open_failures=0;self.tracked_window_title=''
         self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.tracked_window_title='';self.status=TrayStatus.IDLE;self.error=''
-        self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0;self.notice=''
+        self.stop_requested=threading.Event();self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0;self.notice=''
         self.feedback=RecordingFeedback();self.feedback_bridge=feedback_bridge;self.feedback_segments=[];self.feedback_root=None
         self.score_hud=None   # latest mod_bridge reading for the score overlay; None until a packet arrives this session
         self.capture_input=bool(capture_input);self.observer_factory=observer_factory;self.observer=None
@@ -162,7 +162,7 @@ class SessionController:
         if self.session is not None:
             # A seal/teardown failure still propagates as ERROR; never hide lost data.
             self.stop(cue=False,preserve_mic=True);self._clear_follow_target()
-        if self.emergency.is_set():self.status=TrayStatus.PAUSED_FOCUS;return
+        if self.emergency.is_set() or self.stop_requested.is_set():self.status=TrayStatus.PAUSED_FOCUS;return
         current=self._follow_foreground()
         if current is None or (current.state.hwnd,current.state.pid)!=(candidate.state.hwnd,candidate.state.pid):
             self._follow_candidate=None;self.status=TrayStatus.PAUSED_FOCUS;return
@@ -199,6 +199,7 @@ class SessionController:
         self._open_follow_window(candidate);return self.session is not None
     def list_windows(self):return self.backend.list_windows()
     def start(self):
+        if self.stop_requested.is_set():return
         if self.target_kind!='active_window':return self._start_capture()
         if self._follow_requested:
             self.emergency.clear()
@@ -337,14 +338,18 @@ class SessionController:
     def request_emergency(self):
         self.emergency.set()
         if self.executor is not None:self.executor.request_stop('stopped')
+    def request_finalize(self):
+        """Thread-safe intent only; the I/O owner still seals all writers."""
+        self.stop_requested.set()
     def poll(self):
+        if self.stop_requested.is_set():return
         if self.status==TrayStatus.ERROR or (self.session is None and not self._follow_requested):return
         if self.emergency.is_set():
             if self.session is not None and self.session.discontinuity!='emergency':self.session._drop('emergency')
             self.status=TrayStatus.PAUSED_FOCUS;return
         try:
             if self._follow_requested and not self._poll_follow():return
-            if self.session is None:return
+            if self.session is None or self.stop_requested.is_set():return
             self._drain_feedback()
             accepted=self.session.poll();self.status=TrayStatus.RECORDING if accepted else TrayStatus.PAUSED_FOCUS
         except Exception as error:self.status=TrayStatus.ERROR;self.error=str(error);return
@@ -395,6 +400,7 @@ class SessionController:
             wait([future for future,_ in self._audio_jobs],timeout=remaining,return_when=FIRST_COMPLETED)
     def stop(self,*,cue=True,preserve_mic=False):
         """Seal video/mic and stop native game capture before cue; game FLAC saves continue visibly in the background."""
+        if not preserve_mic:self.request_finalize()
         session=self.session;was_active=session is not None or self._follow_requested
         if not preserve_mic:self._follow_requested=False;self._follow_candidate=None;self._follow_clock=None
         try:
@@ -423,9 +429,13 @@ class SessionController:
             if session is not None:
                 self.last_drop_count=session.drop_count;self.last_segments=getattr(session,'committed_count',session.segment_index)
             self.session=None;self.score_hud=None
-            for owned_backend in (self.backend,self.monitor_backend):
-                if hasattr(owned_backend,'close'):owned_backend.close()
+            try:
+                for owned_backend in (self.backend,self.monitor_backend):
+                    if hasattr(owned_backend,'close'):owned_backend.close()
+            finally:
+                if not preserve_mic:self.stop_requested.clear()
     def cancel(self):
+        self.request_finalize()
         if self.session is None:
             self.stop();return None
         try:
@@ -452,5 +462,5 @@ class SessionController:
         label='모니터 전체' if self.target_kind=='monitor' else ('활성 창 대기 중' if self.target is None else (f'{shown} · 창' if shown else '선택한 창'))
         return dict(tracked_window_title=self.tracked_window_title,tracked_game_name=name,tracked_target_label=label,pending_audio_jobs=self.pending_audio_jobs,audio_finalize_errors=list(self.audio_finalize_errors),audio_finalize_notice=self.audio_finalize_notice,game_name_override=self.game_name_override,active_game_name=self.active_game_name if self.session is not None else None,active_exe_key=self.active_exe_key,auto_game_dir=self.auto_game_dir,status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
             capture=(self.session.hwnd,self.session.pid) if self.session is not None else None,error=self.error,drop_count=self.last_drop_count,
-            segment_count=self.last_segments,active=self.session is not None or self._follow_requested,emergency=self.emergency.is_set(),notice=self.notice,score_hud=dict(self.score_hud) if self.score_hud else None,audio_recording=self.audio_sidecar is not None,record_audio_next=self.record_audio,mic_meter=self.audio_sidecar.meter() if self.audio_sidecar is not None else (dict(device='마이크 연결 오류',error=self.mic_error,rms_db=-120.,too_quiet=True) if self.mic_error else None),mic_error=self.mic_error,game_audio_recording=self.game_audio is not None,
+            segment_count=self.last_segments,saving=self.stop_requested.is_set(),active=self.session is not None or self._follow_requested,emergency=self.emergency.is_set(),notice=self.notice,score_hud=dict(self.score_hud) if self.score_hud else None,audio_recording=self.audio_sidecar is not None,record_audio_next=self.record_audio,mic_meter=self.audio_sidecar.meter() if self.audio_sidecar is not None else (dict(device='마이크 연결 오류',error=self.mic_error,rms_db=-120.,too_quiet=True) if self.mic_error else None),mic_error=self.mic_error,game_audio_recording=self.game_audio is not None,
             capture_backend=getattr(self.backend if self.target_kind!='monitor' else self.monitor_backend,'backend_name','gdi'),capture_fallback=getattr(self.backend if self.target_kind!='monitor' else self.monitor_backend,'fallback_reason',''),black_frame_active=getattr(getattr(self.backend if self.target_kind!='monitor' else self.monitor_backend,'detector',None),'active',False),input_recording=bool(self.session is not None and getattr(self.session,'input_enabled',False) and self.observer is not None and not getattr(self.observer,'closed',False) and not getattr(self.observer,'error',None)))

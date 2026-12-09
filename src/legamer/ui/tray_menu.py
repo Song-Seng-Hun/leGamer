@@ -75,14 +75,15 @@ class TrayMenu(QMenu):
         if self.state.get('target_kind')=='window' and self.state.get('target'):return short(self.titles.get(self.state['target'],''))
         return MONITOR_LABEL
     def set_state(self,state):
-        self.state=dict(state);active=bool(state.get('active'));status=state.get('status','idle')
-        text=KILL_TEXT if status=='executing' else TOGGLE_TEXT[active]
+        self.state=dict(state);active=bool(state.get('active'));status=state.get('status','idle');saving=bool(state.get('saving'))
+        text='저장 중…' if saving else KILL_TEXT if status=='executing' else TOGGLE_TEXT[active]
+        self.items['toggle'].setEnabled(not saving)
         self.items['toggle'].setText(text+(f'\t{self.key_text}' if self.key_text else ''))
-        self.items['record'].setVisible(bool(active and state.get('emergency')))   # 재개 only after an emergency stop
-        self.items['pick'].setEnabled(not active);self.windows.setTitle(f'{TARGET_TITLE}: {self.target_label()}')
+        self.items['record'].setVisible(bool(active and state.get('emergency') and not saving))   # 재개 only after an emergency stop
+        self.items['pick'].setEnabled(not active and not saving);self.windows.setTitle(f'{TARGET_TITLE}: {self.target_label()}')
         detail=f" · 세그먼트 {state.get('segment_count',0)}" if active else ''
-        self.status.setText(f"● {STATUS_TEXT.get(status,status)}{detail}")
+        self.status.setText(f"● {('저장 중…' if saving else STATUS_TEXT.get(status,status))}{detail}")
         # The menu can land in a whole-monitor capture: the token-bearing QR never shows while recording.
-        show_qr=bool(self.phone_url) and not active
+        show_qr=bool(self.phone_url) and not active and not saving
         if show_qr:self.qr.set_text(self.phone_url);self.qr_caption.setText(f"{QR_CAPTION} · {self.phone_url.split('://',1)[-1].split('/',1)[0]}")
         self.qr_separator.setVisible(show_qr);self.items['qr'].setVisible(show_qr)
