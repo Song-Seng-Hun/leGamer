@@ -79,9 +79,9 @@ def test_target_label_follows_selection(app,tmp_path):
     shell=TrayApp(tmp_path/'out',demo=True);shell.demo_timer.stop()
     try:
         shell.action('save');assert shell.menu.windows.title()=='대상: 왼쪽 모니터 전체'
-        shell.action('pick');shell.menu.windows.actions()[2].trigger()
+        shell.action('pick');shell.menu.windows.actions()[3].trigger()
         assert shell.state['target_kind']=='window' and shell.menu.windows.title()=='대상: 데모 창 · 실제 녹화 없음'
-        shell.menu.windows.actions()[0].trigger();assert shell.state['target_kind']=='monitor' and shell.menu.windows.title()=='대상: 왼쪽 모니터 전체'
+        shell.menu.windows.actions()[1].trigger();assert shell.state['target_kind']=='monitor' and shell.menu.windows.title()=='대상: 왼쪽 모니터 전체'
     finally:shell.cleanup()
 
 

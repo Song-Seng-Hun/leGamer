@@ -17,8 +17,8 @@ from .native import native_allowed,GlobalHotkeys,ReadOnlyInputPreview,SideButton
 from ..core.schema import TextEvent
 
 class IoWorker(QObject):
-    changed=Signal(object);windows=Signal(object);closed=Signal()
-    def __init__(self,controller,*,max_long_side=768,game_name=None,exe_aliases=None):super().__init__();self.controller=controller;self.max_long_side=max_long_side;self.timer=None;self.initial_game_name=game_name;self.initial_exe_aliases=dict(exe_aliases or {})
+    changed=Signal(object);windows=Signal(object);closed=Signal();target_selected=Signal(str)
+    def __init__(self,controller,*,max_long_side=768,game_name=None,exe_aliases=None,capture_target='monitor'):super().__init__();self.controller=controller;self.max_long_side=max_long_side;self.timer=None;self.initial_game_name=game_name;self.initial_exe_aliases=dict(exe_aliases or {});self.initial_capture_target=capture_target
     @Slot()
     def initialize(self):
         from ..capture.backend import Win32Backend
@@ -30,6 +30,7 @@ class IoWorker(QObject):
                 from ..capture.modern import ModernCaptureBackend
                 self.controller.backend=ModernCaptureBackend(Win32Backend(frame_size=(448,768)))
                 self.controller.monitor_backend=ModernCaptureBackend(MonitorBackend(frame_size=(448,768)),target_kind='monitor')
+            if self.initial_capture_target=='active_window':self.controller.select_active_window()
             self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(50)
         except Exception as e:self.controller.status=TrayStatus.ERROR;self.controller.error=str(e)
         self.changed.emit(self.controller.snapshot())
@@ -39,8 +40,9 @@ class IoWorker(QObject):
     def command(self,name,value):
         try:
             if name=='pick':self.windows.emit([w for w in self.controller.list_windows() if w['pid']!=os.getpid() and w['client_rect'][0]>=2 and w['client_rect'][1]>=2])
-            elif name=='select':self.controller.select_target(int(value))
-            elif name=='monitor':self.controller.select_monitor()
+            elif name=='select':self.controller.select_target(int(value));self.target_selected.emit('monitor')
+            elif name=='monitor':self.controller.select_monitor();self.target_selected.emit('monitor')
+            elif name=='active_window':self.controller.select_active_window();self.target_selected.emit('active_window')
             elif name=='record_audio':self.controller.set_record_audio(value)
             elif name=='record_game_audio':self.controller.set_record_game_audio(value)
             elif name=='set_game_name':self.controller.set_game_name(value)
@@ -111,7 +113,8 @@ class TrayApp(QObject):
         except (OSError,ValueError) as error:self.prefs=RecordingPrefs();self.prefs_error=f'기록 설정 파일을 읽지 못해 기본값 사용: {error}'
         if self.game_name_override:
             self.prefs.remember_game_name(self.game_name_override);self.save_prefs()
-        actions={name:(lambda checked=False,n=name:self.action(n)) for name in ('record','pick','monitor','folder','power')}
+        self.state['target_kind']=self.prefs.capture_target
+        actions={name:(lambda checked=False,n=name:self.action(n)) for name in ('record','pick','monitor','active_window','folder','power')}
         self.menu=TrayMenu({**actions,'toggle':self.toggle_record,'settings':self.open_settings})
         self.menu.selected.connect(lambda hwnd:self.action('select',hwnd));self.menu.aboutToShow.connect(self.refresh_menu_qr)
         # Left click toggles recording/save; right click opens the native context menu.
@@ -129,8 +132,8 @@ class TrayApp(QObject):
             from ..capture.monitor import MonitorBackend
             self.preview=ReadOnlyInputPreview(Win32Backend());self.side_button=SideButtonToggle(self.preview.api)
             self.monitor_preview=ReadOnlyInputPreview(MonitorBackend(),self.preview.api)
-            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge,record_audio=self.cli_record_audio or self.prefs.mic!=MicMode.OFF,audio_source_factory=audio_source_factory,capture_input=capture_input,observer_factory=observer_factory,action_format=action_format,record_game_audio=self.prefs.system_audio==SystemAudioMode.ON,motion=motion,sound_player=self.play_cue);self.worker=IoWorker(self.controller,max_long_side=max_long_side,game_name=self.game_name_override,exe_aliases=self.prefs.exe_aliases);self.thread=QThread(self)
-            self.worker.moveToThread(self.thread);self.thread.started.connect(self.worker.initialize)
+            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge,record_audio=self.cli_record_audio or self.prefs.mic!=MicMode.OFF,audio_source_factory=audio_source_factory,capture_input=capture_input,observer_factory=observer_factory,action_format=action_format,record_game_audio=self.prefs.system_audio==SystemAudioMode.ON,motion=motion,sound_player=self.play_cue);self.worker=IoWorker(self.controller,max_long_side=max_long_side,game_name=self.game_name_override,exe_aliases=self.prefs.exe_aliases,capture_target=self.prefs.capture_target);self.thread=QThread(self)
+            self.worker.moveToThread(self.thread);self.thread.started.connect(self.worker.initialize);self.worker.target_selected.connect(self.capture_target_selected)
             self.command.connect(self.worker.command,Qt.QueuedConnection);self.worker.changed.connect(self.apply_state);self.worker.windows.connect(lambda rows:self.menu.set_windows(rows,self.state.get('target')))
             self.worker.closed.connect(self.finish_quit);self.thread.start()
             self.hotkey_window=QWidget()  # hidden, plain WM_HOTKEY target
@@ -267,16 +270,23 @@ class TrayApp(QObject):
         if name=='folder':
             if not self.demo:QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.output_dir)))
             return
+        if name in ('monitor','active_window','select') and self.state.get('active'):return
         if self.demo:
             if name=='pick':self.menu.set_windows([dict(hwnd=1,title='데모 창 · 실제 녹화 없음',pid=0)],self.state['target'])
             elif name=='select':self.state.update(target=value,target_kind='window')
             elif name=='monitor':self.state.update(target=None,target_kind='monitor')
+            elif name=='active_window':self.state.update(target=None,target_kind='active_window',tracked_target_label='활성 창 대기 중')
             elif name=='record':self.state.update(status='recording',active=True,emergency=False)
             elif name in ('save','cancel'):self.state.update(status='idle',active=False,emergency=False);self.inputs.clear();self.subtitle.clear()
             elif name=='stop':self.state.update(status='paused_focus',active=True,emergency=True);self.inputs.clear()
+            if name in ('monitor','active_window','select'):self.capture_target_selected('active_window' if name=='active_window' else 'monitor')
             self.apply_state(self.state);return
         if name=='stop':self.controller.request_emergency();return
         self.command.emit(name,value)
+    @Slot(str)
+    def capture_target_selected(self,target):
+        """Persist only an accepted I/O-owner target selection (or successful demo selection)."""
+        self.prefs.set_capture_target(target);self.save_prefs()
     @Slot(object)
     def apply_state(self,state):
         self.state=dict(state);status=TrayStatus(self.state['status']);self.inputs.status=status
@@ -284,6 +294,7 @@ class TrayApp(QObject):
         self.menu.phone_url=self.phone.url() if self.phone is not None else ''
         self.menu.set_state(self.state);self.tray.setIcon(tray_icon(status.value))
         tip=f"{'데모 · 녹화 없음' if self.demo else status.value} · 세그먼트 {state.get('segment_count',0)} · 드롭 {state.get('drop_count',0)}"
+        if state.get('tracked_target_label'):tip=state['tracked_target_label']+' · '+tip
         if state.get('audio_finalize_notice') and status!=TrayStatus.ERROR:tip=state['audio_finalize_notice']+'\n'+tip
         if state.get('pending_audio_jobs'):tip+=f" · 게임 소리 압축 중 ({state['pending_audio_jobs']}건)"
         if state.get('error'):tip+=' · '+state['error']

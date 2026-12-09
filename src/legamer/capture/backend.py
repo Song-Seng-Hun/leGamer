@@ -51,6 +51,22 @@ class WindowState:
             cursor_valid=valid,cursor_in_client=bool(inside),cursor_visible=self.cursor_visible)
 
 
+@dataclass(frozen=True)
+class ForegroundWindow:
+    state: WindowState
+    title: str
+    class_name: str
+
+
+def capture_foreground(candidate):
+    """Admit only the current captureable foreign client; never search behind shell/UI."""
+    if candidate is None:return None
+    state=candidate.state
+    if state.pid<=0 or state.pid==os.getpid() or state.rejection(state.pid):return None
+    if candidate.class_name in {'Shell_TrayWnd','Shell_SecondaryTrayWnd','Progman','WorkerW','NotifyIconOverflowWindow'}:return None
+    return candidate
+
+
 class CaptureBackend(Protocol):
     def status(self,hwnd:int)->WindowState: ...
     def capture_client(self,state:WindowState)->np.ndarray: ...
@@ -115,6 +131,7 @@ class Win32Backend:
             'GetForegroundWindow':([],W.HWND),'GetClientRect':([W.HWND,C.POINTER(W.RECT)],W.BOOL),
             'ClientToScreen':([W.HWND,C.POINTER(W.POINT)],W.BOOL),
             'GetWindowThreadProcessId':([W.HWND,C.POINTER(W.DWORD)],W.DWORD),
+            'GetClassNameW':([W.HWND,W.LPWSTR,C.c_int],C.c_int),
             'GetWindowTextLengthW':([W.HWND],C.c_int),'GetWindowTextW':([W.HWND,W.LPWSTR,C.c_int],C.c_int),
             'GetDC':([W.HWND],W.HDC),'ReleaseDC':([W.HWND,W.HDC],C.c_int),
             'PrintWindow':([W.HWND,W.HDC,W.UINT],W.BOOL),'GetAncestor':([W.HWND,W.UINT],W.HWND),
@@ -196,6 +213,22 @@ class Win32Backend:
                 if overlaps:return name
             candidates.append(name)
         return candidates[0] if candidates else ''
+
+    def foreground_window(self):
+        """Foreground metadata only; no Z-order fallback and no screenshot."""
+        hwnd=self.u.GetForegroundWindow()
+        if not hwnd:return None
+        state=self.status(hwnd)
+        # Do not issue cross-thread WM_GETTEXT to our own GUI while it waits on I/O shutdown.
+        if state.pid==os.getpid() or state.rejection(state.pid):return None
+        if is_ignored_shell_process(self.process_name(state.pid)):return None
+        kind=C.create_unicode_buffer(256)
+        if not self.u.GetClassNameW(hwnd,kind,len(kind)):return None
+        if capture_foreground(ForegroundWindow(state,'',kind.value)) is None:return None
+        title=C.create_unicode_buffer(1024);self.u.GetWindowTextW(hwnd,title,len(title))
+        # The foreground may have changed while metadata was read. Defer to next tick.
+        if self.u.GetForegroundWindow()!=hwnd:return None
+        return ForegroundWindow(state,title.value,kind.value)
 
     def list_windows(self):
         result=[]

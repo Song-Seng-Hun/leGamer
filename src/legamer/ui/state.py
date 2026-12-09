@@ -106,7 +106,8 @@ class SessionController:
         self._audio_executor=None;self._audio_jobs=[];self._audio_waiting=deque();self.audio_finalize_errors=[];self.audio_finalize_notice=''
         self.output_dir=output_dir;self.backend=backend;self.monitor_backend=monitor_backend;self.clock_factory=clock_factory;self.session_factory=session_factory
         self.executor=executor;self.auto_game_dir=auto_game_dir;self.auto_game_delay_s=float(auto_game_delay_s);self.sleep_fn=sleep_fn
-        self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.status=TrayStatus.IDLE;self.error=''
+        self._follow_requested=False;self._follow_clock=None;self._follow_candidate=None;self._follow_has_bound=False;self._follow_open_failures=0;self.tracked_window_title=''
+        self.session=None;self.target=None;self.target_pid=None;self.target_kind='monitor';self.tracked_window_title='';self.status=TrayStatus.IDLE;self.error=''
         self.emergency=threading.Event();self.last_drop_count=0;self.last_segments=0;self.notice=''
         self.feedback=RecordingFeedback();self.feedback_bridge=feedback_bridge;self.feedback_segments=[];self.feedback_root=None
         self.score_hud=None   # latest mod_bridge reading for the score overlay; None until a packet arrives this session
@@ -135,19 +136,90 @@ class SessionController:
         name=self.game_name_override or self.exe_aliases.get(self.active_exe_key) or raw_name or ('monitor_capture' if pid is None else 'unknown_game')
         return resolve_game_folder(self.output_dir,name)
     def select_target(self,hwnd):
-        if self.session is not None:raise RuntimeError('stop recording before changing target')
+        if self.session is not None or self._follow_requested:raise RuntimeError('stop recording before changing target')
         state=self.backend.status(hwnd)
         if not state.valid:raise ValueError('invalid selected window')
-        self.target=hwnd;self.target_pid=state.pid;self.target_kind='window'
+        self.target=hwnd;self.target_pid=state.pid;self.target_kind='window';self.tracked_window_title=''
+        for row in self.backend.list_windows() if hasattr(self.backend,'list_windows') else ():
+            if row['hwnd']==hwnd:self.tracked_window_title=row['title'];break
         from ..dataset.mixed import sanitize_game_name
         name=self.backend.process_name(state.pid) if hasattr(self.backend,'process_name') else ''
         self.active_exe_key=sanitize_game_name(name) if name else None
         return state
     def select_monitor(self):
-        if self.session is not None:raise RuntimeError('stop recording before changing target')
-        self.target=None;self.target_pid=None;self.target_kind='monitor'
+        if self.session is not None or self._follow_requested:raise RuntimeError('stop recording before changing target')
+        self.target=None;self.target_pid=None;self.target_kind='monitor';self.tracked_window_title=''
+    def select_active_window(self):
+        if self.session is not None or self._follow_requested:raise RuntimeError('stop recording before changing target')
+        self.target_kind='active_window';self.target=None;self.target_pid=None;self.tracked_window_title='';self.active_game_name=None;self.active_exe_key=None
+    def _follow_foreground(self):
+        from ..capture.backend import capture_foreground
+        return capture_foreground(self.backend.foreground_window())
+    def _clear_follow_target(self):
+        self._follow_candidate=None
+        self.target=None;self.target_pid=None;self.tracked_window_title='';self.active_game_name=None;self.active_exe_key=None
+    def _open_follow_window(self,candidate):
+        if self.session is not None:
+            # A seal/teardown failure still propagates as ERROR; never hide lost data.
+            self.stop(cue=False,preserve_mic=True);self._clear_follow_target()
+        if self.emergency.is_set():self.status=TrayStatus.PAUSED_FOCUS;return
+        current=self._follow_foreground()
+        if current is None or (current.state.hwnd,current.state.pid)!=(candidate.state.hwnd,candidate.state.pid):
+            self._follow_candidate=None;self.status=TrayStatus.PAUSED_FOCUS;return
+        self.target=current.state.hwnd;self.target_pid=current.state.pid;self.tracked_window_title=current.title
+        self._follow_candidate=None
+        try:self._start_capture(clock=self._follow_clock,cue=False,internal=True)
+        except (OSError,ValueError,RuntimeError) as error:
+            # A transient open failure must not end the user's intent or discard the mic.
+            # Cleanup itself may fail: that error propagates rather than pretending waiting is safe.
+            self.stop(cue=False,preserve_mic=True);self._clear_follow_target()
+            self._follow_open_failures+=1
+            self.error='';self.notice=f'창 연결 대기: {error}';self.status=TrayStatus.PAUSED_FOCUS
+            if self._follow_open_failures>=3:
+                self.error=f'창 연결 실패 ({self._follow_open_failures}회): {error}';self.status=TrayStatus.ERROR
+            return
+        self._follow_open_failures=0;self._follow_has_bound=True
+        if self.notice.startswith('창 연결 대기:'):self.notice=''
+    def _poll_follow(self):
+        candidate=self._follow_foreground()
+        if candidate is None:
+            self._follow_candidate=None
+            if self.session is not None:self.session._drop('focus_lost')
+            self.status=TrayStatus.PAUSED_FOCUS;return False
+        key=(candidate.state.hwnd,candidate.state.pid)
+        if self.session is None and not self._follow_has_bound and self._follow_open_failures==0:
+            self._open_follow_window(candidate);return self.session is not None
+        if self.session is not None and key==(self.target,self.target_pid):
+            self._follow_candidate=None;self.tracked_window_title=candidate.title;return True
+        if self.session is not None:self.session._drop('focus_lost')
+        self.status=TrayStatus.PAUSED_FOCUS;now=self._follow_clock.now_ns()
+        if self._follow_candidate is None or self._follow_candidate[:2]!=key:
+            self._follow_candidate=(*key,now);return False
+        if now-self._follow_candidate[2]<350_000_000:return False
+        self._open_follow_window(candidate);return self.session is not None
     def list_windows(self):return self.backend.list_windows()
     def start(self):
+        if self.target_kind!='active_window':return self._start_capture()
+        if self._follow_requested:
+            self.emergency.clear()
+            if self.status!=TrayStatus.ERROR:self.status=TrayStatus.PAUSED_FOCUS
+            return
+        if self.observer is not None:raise RuntimeError('input observer teardown pending; stop before restarting')
+        from ..capture.backend import QPCClock
+        self._follow_clock=(self.clock_factory or QPCClock)();self._follow_requested=True;self._follow_candidate=None;self._follow_has_bound=False;self._follow_open_failures=0
+        self.target=None;self.target_pid=None;self.tracked_window_title='';self.active_game_name=None;self.active_exe_key=None
+        self.emergency.clear();self.error='';self.notice=self._cue('start');self.status=TrayStatus.PAUSED_FOCUS
+        self.last_drop_count=0;self.last_segments=0;self.audio_finalize_errors.clear();self.audio_finalize_notice=''
+        # One continuous mic/QPC epoch for the entire user recording, across per-window roots.
+        self.feedback_root=self.output_dir;self._audio_start(self._follow_clock)
+        try:
+            candidate=self._follow_foreground()
+            if candidate is not None:self._open_follow_window(candidate)
+        except BaseException as error:
+            try:self.stop(cue=False)
+            finally:self.status=TrayStatus.ERROR;self.error=str(error)
+            raise
+    def _start_capture(self,*,clock=None,cue=True,internal=False):
         if self.session is not None:
             self.emergency.clear();return
         if self.observer is not None:raise RuntimeError('input observer teardown pending; stop before restarting')
@@ -155,7 +227,7 @@ class SessionController:
         from ..capture.backend import QPCClock
         if self.target_kind=='monitor':
             from ..capture.monitor import leftmost_monitor
-            cue_error=self._cue('start')   # before the auto-game delay, so the confirmation is immediate
+            cue_error=self._cue('start') if cue else ''   # before the auto-game delay, so the confirmation is immediate
             if self.auto_game_dir and self.auto_game_delay_s>0:self.sleep_fn(self.auto_game_delay_s)
             monitor=leftmost_monitor(self.monitor_backend.monitors());handle=monitor.handle;backend=self.monitor_backend
             capture_root=self._resolve_root(None,monitor_rect=(monitor.left,monitor.top,monitor.right,monitor.bottom))
@@ -164,9 +236,9 @@ class SessionController:
             if self.target is None:raise ValueError('select a target window')
             selected=self.backend.status(self.target)
             if not selected.valid or selected.pid!=self.target_pid:raise ValueError('selected window was replaced; select it again')
-            cue_error=self._cue('start')
+            cue_error=self._cue('start') if cue else ''
             handle=self.target;backend=self.backend;capture_root=self._resolve_root(selected.pid);factory=self.session_factory or UiCaptureSession
-        clock=(self.clock_factory or QPCClock)()
+        clock=clock or (self.clock_factory or QPCClock)()
         try:
             options={}
             if self.action_format=='action-v2':
@@ -191,12 +263,14 @@ class SessionController:
             self.session=factory(capture_root,handle,backend=backend,clock=clock,**options)
             self.active_game_name=Path(capture_root).name
             self._feedback_start(capture_root)
-            self.emergency.clear();self.error='';self.notice='';self.last_drop_count=0;self.last_segments=0;self.score_hud=None;self.status=TrayStatus.RECORDING
+            if not internal:self.emergency.clear();self.notice=''
+            self.error='';self.last_drop_count=0;self.last_segments=0;self.score_hud=None;self.status=TrayStatus.RECORDING
             if cue_error:self.notice=cue_error
-            self._audio_start(clock)   # the start chime has already finished: it never reaches the mic track
+            if not internal:self._audio_start(clock)   # the start chime has already finished: it never reaches the mic track
             self._game_audio_start(clock)
-            self.audio_finalize_errors.clear();self.audio_finalize_notice=''
+            if not internal:self.audio_finalize_errors.clear();self.audio_finalize_notice=''
         except BaseException as error:
+            if internal:raise   # the follow owner cleans partial opens while retaining its mic
             try:self.stop(cue=False)
             finally:self.status=TrayStatus.ERROR;self.error=str(error)
             raise
@@ -224,7 +298,7 @@ class SessionController:
     def set_record_game_audio(self,enabled):self.record_game_audio=bool(enabled)
     def _game_audio_start(self,clock):
         if not self.record_game_audio:return
-        if self.target_kind!='window':self.notice='게임 소리: 창을 선택해야 프로세스 오디오를 분리할 수 있어요';return
+        if self.target_kind not in ('window','active_window'):self.notice='게임 소리: 창을 선택해야 프로세스 오디오를 분리할 수 있어요';return
         from ..runtime.game_audio import ProcessGameAudio
         try:self.game_audio=(self.game_audio_factory or ProcessGameAudio)(self.target_pid,self.feedback_root,clock.now_ns)
         except Exception as error:self.notice='게임 소리 녹음 불가: '+str(error);self.game_audio=None
@@ -264,14 +338,16 @@ class SessionController:
         self.emergency.set()
         if self.executor is not None:self.executor.request_stop('stopped')
     def poll(self):
-        if self.session is None or self.status==TrayStatus.ERROR:return
+        if self.status==TrayStatus.ERROR or (self.session is None and not self._follow_requested):return
         if self.emergency.is_set():
-            if self.session.discontinuity!='emergency':self.session._drop('emergency')
+            if self.session is not None and self.session.discontinuity!='emergency':self.session._drop('emergency')
             self.status=TrayStatus.PAUSED_FOCUS;return
         try:
+            if self._follow_requested and not self._poll_follow():return
+            if self.session is None:return
             self._drain_feedback()
             accepted=self.session.poll();self.status=TrayStatus.RECORDING if accepted else TrayStatus.PAUSED_FOCUS
-        except Exception as error:self.status=TrayStatus.ERROR;self.error=str(error)
+        except Exception as error:self.status=TrayStatus.ERROR;self.error=str(error);return
         from ..capture.monitor import BLACK_REASON
         if self.session.discontinuity==BLACK_REASON:self.notice=BLACK_NOTICE   # kept until the next start: one plain line, not a flood
         self.last_drop_count=self.session.drop_count;self.last_segments=getattr(self.session,'committed_count',self.session.segment_index)
@@ -317,9 +393,10 @@ class SessionController:
             remaining=None if deadline is None else max(0.,deadline-time.monotonic())
             if remaining==0:return False
             wait([future for future,_ in self._audio_jobs],timeout=remaining,return_when=FIRST_COMPLETED)
-    def stop(self,*,cue=True):
+    def stop(self,*,cue=True,preserve_mic=False):
         """Seal video/mic and stop native game capture before cue; game FLAC saves continue visibly in the background."""
-        session=self.session
+        session=self.session;was_active=session is not None or self._follow_requested
+        if not preserve_mic:self._follow_requested=False;self._follow_candidate=None;self._follow_clock=None
         try:
             try:
                 if session is not None:
@@ -333,7 +410,7 @@ class SessionController:
                             audio=self.game_audio;self.game_audio=None
                             audio.stop_capture();self._queue_audio_finalizer(audio,tuple(self.feedback_segments))
                     finally:
-                        if self.audio_sidecar is not None:
+                        if self.audio_sidecar is not None and not preserve_mic:
                             try:self.audio_sidecar.discard()
                             finally:self.audio_sidecar=None
                 finally:self._close_observer()
@@ -341,7 +418,7 @@ class SessionController:
             self.status=TrayStatus.ERROR;self.error=str(error);raise
         else:
             self.status=TrayStatus.IDLE
-            if session is not None and cue:self.notice=self._cue('stop') or self.notice
+            if was_active and cue:self.notice=self._cue('stop') or self.notice
         finally:
             if session is not None:
                 self.last_drop_count=session.drop_count;self.last_segments=getattr(session,'committed_count',session.segment_index)
@@ -369,7 +446,9 @@ class SessionController:
             if self.session is not None:self.stop()
     def snapshot(self):
         self._collect_audio_finalizers()
-        return dict(pending_audio_jobs=self.pending_audio_jobs,audio_finalize_errors=list(self.audio_finalize_errors),audio_finalize_notice=self.audio_finalize_notice,game_name_override=self.game_name_override,active_game_name=self.active_game_name if self.session is not None else None,active_exe_key=self.active_exe_key,auto_game_dir=self.auto_game_dir,status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
+        name=(self.active_game_name if self.auto_game_dir else None) or self.game_name_override or self.exe_aliases.get(self.active_exe_key) or self.active_exe_key or ''
+        label='모니터 전체' if self.target_kind=='monitor' else ('활성 창 대기 중' if self.target is None else f'{name or self.tracked_window_title} · 창')
+        return dict(tracked_window_title=self.tracked_window_title,tracked_game_name=name,tracked_target_label=label,pending_audio_jobs=self.pending_audio_jobs,audio_finalize_errors=list(self.audio_finalize_errors),audio_finalize_notice=self.audio_finalize_notice,game_name_override=self.game_name_override,active_game_name=self.active_game_name if self.session is not None else None,active_exe_key=self.active_exe_key,auto_game_dir=self.auto_game_dir,status=self.status.value,target=self.target,target_pid=self.target_pid,target_kind=self.target_kind,
             capture=(self.session.hwnd,self.session.pid) if self.session is not None else None,error=self.error,drop_count=self.last_drop_count,
-            segment_count=self.last_segments,active=self.session is not None,emergency=self.emergency.is_set(),notice=self.notice,score_hud=dict(self.score_hud) if self.score_hud else None,audio_recording=self.audio_sidecar is not None,record_audio_next=self.record_audio,mic_meter=self.audio_sidecar.meter() if self.audio_sidecar is not None else (dict(device='마이크 연결 오류',error=self.mic_error,rms_db=-120.,too_quiet=True) if self.mic_error else None),mic_error=self.mic_error,game_audio_recording=self.game_audio is not None,
-            capture_backend=getattr(self.backend if self.target_kind=='window' else self.monitor_backend,'backend_name','gdi'),capture_fallback=getattr(self.backend if self.target_kind=='window' else self.monitor_backend,'fallback_reason',''),black_frame_active=getattr(getattr(self.backend if self.target_kind=='window' else self.monitor_backend,'detector',None),'active',False),input_recording=bool(self.session is not None and getattr(self.session,'input_enabled',False) and self.observer is not None and not getattr(self.observer,'closed',False) and not getattr(self.observer,'error',None)))
+            segment_count=self.last_segments,active=self.session is not None or self._follow_requested,emergency=self.emergency.is_set(),notice=self.notice,score_hud=dict(self.score_hud) if self.score_hud else None,audio_recording=self.audio_sidecar is not None,record_audio_next=self.record_audio,mic_meter=self.audio_sidecar.meter() if self.audio_sidecar is not None else (dict(device='마이크 연결 오류',error=self.mic_error,rms_db=-120.,too_quiet=True) if self.mic_error else None),mic_error=self.mic_error,game_audio_recording=self.game_audio is not None,
+            capture_backend=getattr(self.backend if self.target_kind!='monitor' else self.monitor_backend,'backend_name','gdi'),capture_fallback=getattr(self.backend if self.target_kind!='monitor' else self.monitor_backend,'fallback_reason',''),black_frame_active=getattr(getattr(self.backend if self.target_kind!='monitor' else self.monitor_backend,'detector',None),'active',False),input_recording=bool(self.session is not None and getattr(self.session,'input_enabled',False) and self.observer is not None and not getattr(self.observer,'closed',False) and not getattr(self.observer,'error',None)))

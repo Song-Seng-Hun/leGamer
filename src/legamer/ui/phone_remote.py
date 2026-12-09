@@ -21,7 +21,7 @@ def client_allowed(address):
 
 def status_snapshot(state):
     """The few TrayApp state values the phone shows."""
-    label=state.get('active_game_name') or ('모니터' if state.get('target_kind','monitor')=='monitor' else '선택한 창')
+    label=state.get('tracked_target_label') or state.get('active_game_name') or ('모니터' if state.get('target_kind','monitor')=='monitor' else '선택한 창')
     return dict(status=state.get('status','idle'),active=bool(state.get('active')),target_label=label,
         segment_count=int(state.get('segment_count') or 0),drop_count=int(state.get('drop_count') or 0),error=state.get('error') or '')
 

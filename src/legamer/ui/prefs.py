@@ -77,7 +77,9 @@ class RecordingPrefs:
     phone_remote_token:str=''
     phone_remote_port:int=PHONE_REMOTE_PORT
     sound_cues:bool=True          # record start/stop chimes (ui.sound_cues); never in the recording
+    capture_target:str='monitor'
     def __post_init__(self):
+        self.set_capture_target(self.capture_target)
         recent=self.recent_game_names;aliases=self.exe_aliases
         if not isinstance(self.sound_cues,bool):raise ValueError('sound cues switch must be bool')
         if not isinstance(self.phone_remote,bool) or not isinstance(self.phone_remote_token,str):raise ValueError('phone remote needs a bool switch and a text token')
@@ -110,6 +112,9 @@ class RecordingPrefs:
         self.phone_remote=on
         if on and not self.phone_remote_token:self.phone_remote_token=new_phone_token()
     def rotate_phone_token(self):self.phone_remote_token=new_phone_token();return self.phone_remote_token
+    def set_capture_target(self,target):
+        if target not in ('monitor','active_window'):raise ValueError('capture target must be monitor or active_window')
+        self.capture_target=target
     def set_sound_cues(self,on):
         if not isinstance(on,bool):raise ValueError('sound cues switch must be bool')
         self.sound_cues=on
@@ -118,13 +123,13 @@ class RecordingPrefs:
         if name=='record_key':return self.set_record_key(value)
         mode=ALL_FIELDS[name](value);setattr(self,name,mode);return mode
     def to_dict(self):return {'version':PREFS_VERSION,**{name:getattr(self,name).value for name in ALL_FIELDS},'record_key':self.record_key,'recent_game_names':list(self.recent_game_names),'exe_aliases':dict(self.exe_aliases),
-        'phone_remote':self.phone_remote,'phone_remote_token':self.phone_remote_token,'phone_remote_port':self.phone_remote_port,'sound_cues':self.sound_cues}
+        'phone_remote':self.phone_remote,'phone_remote_token':self.phone_remote_token,'phone_remote_port':self.phone_remote_port,'sound_cues':self.sound_cues,'capture_target':self.capture_target}
     @classmethod
     def from_dict(cls,data):
         """Missing fields keep their defaults (older files); unknown values raise ValueError."""
         if data.get('version')!=PREFS_VERSION:raise ValueError(f"unsupported recording prefs version {data.get('version')!r}")
         prefs=cls(**{name:kind(data[name]) for name,kind in ALL_FIELDS.items() if name in data},recent_game_names=data.get('recent_game_names',()),exe_aliases=data.get('exe_aliases',{}),
-            phone_remote=data.get('phone_remote',False),phone_remote_token=data.get('phone_remote_token',''),phone_remote_port=data.get('phone_remote_port',PHONE_REMOTE_PORT),sound_cues=data.get('sound_cues',True))
+            phone_remote=data.get('phone_remote',False),phone_remote_token=data.get('phone_remote_token',''),phone_remote_port=data.get('phone_remote_port',PHONE_REMOTE_PORT),sound_cues=data.get('sound_cues',True),capture_target=data.get('capture_target','monitor'))
         if 'record_key' in data:prefs.set_record_key(data['record_key'])
         return prefs
     @classmethod

@@ -8,8 +8,9 @@ BORDER_PX=3
 HOLD_NS=500_000_000   # stays this long after the hover or the menu ends
 
 def capture_area(state,window_backend,monitor_backend):
-    """Screen rect (x, y, w, h) in physical pixels of the current target: the chosen window's client area, else the leftmost monitor."""
-    if state.get('target_kind')=='window' and state.get('target'):
+    """Current target rect in physical pixels; unbound active-window intent has no area."""
+    if state.get('target_kind')=='active_window' and not state.get('target'):return None
+    if state.get('target_kind') in ('window','active_window') and state.get('target'):
         window=window_backend.status(state['target'])
         return (window.origin_x,window.origin_y,window.width,window.height) if window.valid and window.width>0 and window.height>0 else None
     from ..capture.monitor import leftmost_monitor

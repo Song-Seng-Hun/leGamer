@@ -56,9 +56,11 @@ class TrayMenu(QMenu):
         """Show the record key next to the toggle it drives; a key that failed to register shows nothing."""
         self.key_text='' if failed else record_key_name(vk);self.set_state(self.state)
     def set_windows(self,windows,target=None):
-        """Target submenu: the default monitor entry, then windows. `None` means the window list has not arrived yet."""
+        """Target submenu: opt-in active window, default monitor, then fixed windows. `None` means the window list has not arrived yet."""
         self.windows.clear();group=QActionGroup(self.windows);group.setExclusive(True)
-        monitor=self.windows.addAction(MONITOR_LABEL);monitor.setCheckable(True);monitor.setChecked(self.state.get('target_kind','monitor')!='window')
+        follow=self.windows.addAction('현재 활성 창 (자동)');follow.setCheckable(True);follow.setChecked(self.state.get('target_kind')=='active_window')
+        group.addAction(follow);follow.triggered.connect(lambda checked=False:self.actions_by_name['active_window']())
+        monitor=self.windows.addAction(MONITOR_LABEL);monitor.setCheckable(True);monitor.setChecked(self.state.get('target_kind','monitor')=='monitor')
         group.addAction(monitor);monitor.triggered.connect(lambda checked=False:self.actions_by_name['monitor']())
         self.windows.addSeparator()
         if not windows:
@@ -69,6 +71,7 @@ class TrayMenu(QMenu):
             action=self.windows.addAction(f"{short(row['title'])}  ·  {row['pid']}");action.setCheckable(True);action.setChecked(row['hwnd']==window_target)
             group.addAction(action);action.triggered.connect(lambda checked=False,h=row['hwnd']:self.selected.emit(h))
     def target_label(self):
+        if self.state.get('target_kind')=='active_window':return short(self.state.get('tracked_target_label') or '활성 창 대기 중')
         if self.state.get('target_kind')=='window' and self.state.get('target'):return short(self.titles.get(self.state['target'],''))
         return MONITOR_LABEL
     def set_state(self,state):
