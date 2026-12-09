@@ -22,7 +22,7 @@ class NativeFrames:
     def __init__(self,state,*,target_kind,monitor_index=None):
         if os.environ.get('LEGAMER_TEST_NO_OS_INPUT')=='1' or os.environ.get('QT_QPA_PLATFORM') in ('offscreen','minimal'):raise OSError('native screen capture disabled in tests')
         import windows_capture
-        self.state=state;self.target_kind=target_kind;self.latest=None;self.at=0.;self.lock=threading.Lock();self.ready=threading.Event();self.closed=False;self.control=None
+        self.state=state;self.target_kind=target_kind;self.latest=None;self.at=0.;self.seq=0;self.lock=threading.Lock();self.ready=threading.Event();self.closed=False;self.control=None
         if target_kind=='monitor':
             self.capture=windows_capture.DxgiDuplicationSession(monitor_index=monitor_index)
         else:
@@ -38,18 +38,23 @@ class NativeFrames:
         # snapshot; defer client crop/color conversion to the20Hz consumer.
         with self.lock:
             if self.closed:return
-            self.latest=frame.frame_buffer.copy();self.at=time.monotonic()
+            self.latest=frame.frame_buffer.copy();self.at=time.monotonic();self.seq=getattr(self,'seq',0)+1
         self.ready.set()
-    def grab_hwc(self,state):
-        """Owned RGB HWC client image; native Modern capture consumes this directly."""
+    def poll(self):
+        """DXGI refresh only: retained surfaces never wait for an unchanged screen."""
+        if self.closed:raise OSError('modern capture item closed')
         if self.target_kind=='monitor':
-            frame=self.capture.acquire_frame(timeout_ms=1)
+            frame=self.capture.acquire_frame(timeout_ms=1 if self.latest is None else 0)
             if frame is not None:
-                self.latest=frame.to_bgr().copy();self.at=time.monotonic()
-            image=self.latest
+                self.latest=frame.to_bgr().copy();self.at=time.monotonic();self.seq=getattr(self,'seq',0)+1
+    def grab_hwc(self,state,*,refresh=True):
+        """Owned RGB HWC client image, with the sequence sampled with its raw surface."""
+        if self.target_kind=='monitor':
+            if refresh:self.poll()
+            image=self.latest;self.grabbed_seq=getattr(self,'seq',0)
         else:
             if self.latest is None:self.ready.wait(.25)
-            with self.lock:image=self.latest
+            with self.lock:image=self.latest;self.grabbed_seq=getattr(self,'seq',0)
         if self.closed:raise OSError('modern capture item closed')
         if image is None:raise CapturePending('modern capture awaits its first frame')
         # Both APIs may report no update for a static scene. Retain the valid
@@ -62,7 +67,9 @@ class NativeFrames:
             if x<0 or y<0 or x+state.width>image.shape[1] or y+state.height>image.shape[0]:raise OSError('WGC client crop outside frame')
             image=image[y:y+state.height,x:x+state.width]
         if image.shape[:2]!=(state.height,state.width):raise OSError('modern target FOV mismatch')
-        return image[:,:,:3][:,:,::-1].copy()
+        try:import cv2
+        except ImportError:return image[:,:,:3][:,:,::-1].copy()
+        return cv2.cvtColor(image,cv2.COLOR_BGRA2RGB if image.shape[2]==4 else cv2.COLOR_BGR2RGB)
     def grab(self,state):
         """CHW compatibility API for callers/custom adapters using the original contract."""
         return self.grab_hwc(state).transpose(2,0,1).copy()
@@ -80,7 +87,7 @@ class ModernCaptureBackend:
     spatial_recipe=RECIPE
     def __init__(self,metadata,*,target_kind='window',source_factory=NativeFrames):
         self.metadata=metadata;self.target_kind=target_kind;self.source_factory=source_factory
-        self.source=None;self.binding=None;self.fallback_reason='';self.detector=BlackFrameDetector();self.geometry_metadata=None;self.backend_name='unstarted'
+        self.source=None;self.binding=None;self.fallback_reason='';self.detector=BlackFrameDetector();self.geometry_metadata=None;self.backend_name='unstarted';self._output_cache=None
     def __getattr__(self,name):return getattr(self.metadata,name)
     def capture_client(self,state):
         before=self.metadata.status(state.hwnd)
@@ -95,16 +102,38 @@ class ModernCaptureBackend:
             except Exception as error:self.fallback_reason=f'{type(error).__name__}: {error}';self.backend_name='gdi'
         if self.source is not None:
             hwc=getattr(self.source,'grab_hwc',None)
-            try:raw=hwc(state) if hwc is not None else self.source.grab(state)
+            native=isinstance(self.source,NativeFrames)
+            try:
+                if getattr(self.source,'closed',False):raise OSError('modern capture item closed')
+                # WGC updates asynchronously. DXGI must refresh once before the
+                # cache decision, even when its previous surface is retained.
+                if native and self.target_kind=='monitor':self.source.poll()
+                seq=getattr(self.source,'seq',None);cached=self._output_cache
+                hit=seq is not None and cached is not None and cached[:2]==(binding,seq) and (self.target_kind=='window' or native)
+                if hit:is_black,output=cached[2:]
+                else:
+                    raw=(hwc(state,refresh=False) if native and self.target_kind=='monitor' else hwc(state)) if hwc is not None else self.source.grab(state)
             except CapturePending:raise
             except Exception as error:
+                self._output_cache=None
                 self.source.close();self.source=None;self.fallback_reason=str(error);self.backend_name='gdi'
             else:
+                if not hit:
+                    # A WGC callback may arrive during conversion. Cache the seq
+                    # sampled alongside the surface, never the newer callback seq.
+                    seq=getattr(self.source,'grabbed_seq',getattr(self.source,'seq',None))
+                    is_black=bool(raw.max()<=self.detector.threshold)
+                    transform=LetterboxTransform.from_source((state.height,state.width))
+                    output=transform.apply_hwc(raw) if hwc is not None else transform.apply(raw)
+                    self._output_cache=(binding,seq,is_black,output) if seq is not None else None
                 self.geometry_metadata=LetterboxTransform.from_source((state.height,state.width)).metadata()
                 self.geometry_metadata['source_update_age_ms']=max(0.,(time.monotonic()-self.source.at)*1000) if hasattr(self.source,'at') else None
-                if self.detector.observe(raw):raise BlackFrameError('sustained black modern capture')
-                transform=LetterboxTransform.from_source((state.height,state.width))
-                return transform.apply_hwc(raw) if hwc is not None else transform.apply(raw)
+                self.detector.count=self.detector.count+1 if is_black else 0
+                self.detector.active=self.detector.count>=self.detector.consecutive
+                if self.detector.active:raise BlackFrameError('sustained black modern capture')
+                # Caller writes must not corrupt the retained canvas.
+                return output.copy() if self._output_cache is not None else output
+        self._output_cache=None
         # Existing GDI implementation owns its native DC lifetime; letterbox occurs
         # from original RGB inside that owner, never by stretching a square copy.
         try:image=self.metadata.capture_client(state)
@@ -114,5 +143,6 @@ class ModernCaptureBackend:
         self.geometry_metadata=LetterboxTransform.from_source((state.height,state.width)).metadata()
         return image
     def close(self):
+        self._output_cache=None
         if self.source is not None:self.source.close();self.source=None
         self.binding=None;self.detector.count=0;self.detector.active=False

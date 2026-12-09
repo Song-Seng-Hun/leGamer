@@ -18,7 +18,7 @@ from ..core.schema import TextEvent
 
 class IoWorker(QObject):
     changed=Signal(object);windows=Signal(object);closed=Signal();target_selected=Signal(str)
-    def __init__(self,controller,*,max_long_side=768,game_name=None,exe_aliases=None,capture_target='monitor'):super().__init__();self.controller=controller;self.max_long_side=max_long_side;self.timer=None;self.initial_game_name=game_name;self.initial_exe_aliases=dict(exe_aliases or {});self.initial_capture_target=capture_target
+    def __init__(self,controller,*,max_long_side=768,game_name=None,exe_aliases=None,capture_target='monitor'):super().__init__();self.controller=controller;self.max_long_side=max_long_side;self.timer=None;self.recording_period=None;self.initial_game_name=game_name;self.initial_exe_aliases=dict(exe_aliases or {});self.initial_capture_target=capture_target
     @Slot()
     def initialize(self):
         from ..capture.backend import Win32Backend
@@ -31,11 +31,25 @@ class IoWorker(QObject):
                 self.controller.backend=ModernCaptureBackend(Win32Backend(frame_size=(448,768)))
                 self.controller.monitor_backend=ModernCaptureBackend(MonitorBackend(frame_size=(448,768)),target_kind='monitor')
             if self.initial_capture_target=='active_window':self.controller.select_active_window()
-            self.timer=QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(50)
+            self.timer=QTimer(self);self.timer.setTimerType(Qt.PreciseTimer);self.timer.timeout.connect(self.tick);self.timer.start(50)
         except Exception as e:self.controller.status=TrayStatus.ERROR;self.controller.error=str(e)
-        self.changed.emit(self.controller.snapshot())
+        self.publish_state()
+    def recording_timer(self,active):
+        """Only the I/O owner enters/exits the shared best-effort WinMM scope."""
+        if active and self.recording_period is None:
+            from ..runtime.async_pipeline import _timer_period
+            self.recording_period=_timer_period();self.recording_period.__enter__()
+        elif not active and self.recording_period is not None:
+            period=self.recording_period;self.recording_period=None;period.__exit__(None,None,None)
+    def publish_state(self):
+        state=self.controller.snapshot()
+        self.recording_timer(bool(state.get('active')) and state.get('status')!='error' and not state.get('saving'))
+        self.changed.emit(state)
     @Slot()
-    def tick(self):self.controller.poll();self.changed.emit(self.controller.snapshot())
+    def tick(self):
+        try:self.controller.poll()
+        except Exception as error:self.controller.status=TrayStatus.ERROR;self.controller.error=str(error)
+        self.publish_state()
     @Slot(str,object)
     def command(self,name,value):
         try:
@@ -47,9 +61,9 @@ class IoWorker(QObject):
             elif name=='record_game_audio':self.controller.set_record_game_audio(value)
             elif name=='set_game_name':self.controller.set_game_name(value)
             elif name=='set_exe_aliases':self.controller.set_exe_aliases(value)
-            elif name=='record':self.controller.start()
+            elif name=='record':self.recording_timer(True);self.controller.start()
             elif name in ('save','cancel'):
-                self.controller.request_finalize();self.changed.emit(self.controller.snapshot())
+                self.controller.request_finalize();self.publish_state()
                 if name=='save':self.controller.stop()
                 else:self.controller.cancel()
             elif name=='mark_good':self.controller.mark_feedback(1.,event_tag='good_play')
@@ -57,7 +71,7 @@ class IoWorker(QObject):
             elif name=='quit':
                 if self.shutdown():self.closed.emit();return
         except Exception as e:self.controller.status=TrayStatus.ERROR;self.controller.error=str(e)
-        self.changed.emit(self.controller.snapshot())
+        self.publish_state()
 
     @Slot()
     def shutdown(self):
@@ -66,8 +80,10 @@ class IoWorker(QObject):
         try:self.controller.stop()
         except Exception as error:self.controller.status=TrayStatus.ERROR;self.controller.error=str(error);return False
         finally:
-            self.controller.wait_audio_finalizers()
-            self.changed.emit(self.controller.snapshot())
+            try:
+                self.controller.wait_audio_finalizers()
+                self.publish_state()
+            finally:self.recording_timer(False)
         return True
 
 class HotkeyFilter(QAbstractNativeEventFilter):

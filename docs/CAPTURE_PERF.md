@@ -54,3 +54,35 @@ Unit tests use fake APIs/frames and cover pitched callback ownership, channel/al
 parity, DXGI buffer reuse/static retention, customCHW source compatibility, cached
 DWM loading and timer cleanup on normal/error/early/finalizer exits. Live WGC,
 DXGI hardware, actual-game scheduling and power impact require separate observation.
+
+
+## Recorder static-frame and timer follow-up
+
+`NativeFrames` stamps each real WGC/DXGI update with a monotone sequence. The
+modern backend retains one owned448x768 canvas per binding/sequence and returns
+copies, so callers cannot mutate the cache. WGC hits skip consumer conversion;
+DXGI still polls once per tick with timeout0 after its first surface (timeout1
+only while no surface exists). Identity/geometry checks, age metadata and
+consecutive-black detection still advance on every capture attempt. The raw
+surface and its sequence are sampled together before conversion; a later callback
+cannot accidentally mark an old image as the newest. Sources without a sequence
+stay uncached; custom synchronous monitor sources keep their grab path.
+
+OpenCV, when installed, performs bit-identical BGR/BGRA->RGB conversion before
+the unchanged Pillow letterbox. NumPy remains the fallback when cv2 is absent.
+No resize recipe changes. Cache cost is one extra RGB canvas (~0.98MiB per bound
+backend); a small copy is returned each tick. Cache clears on close/rebind/fallback.
+
+The tray uses Qt.PreciseTimer and the existing runtime `_timer_period` WinMM
+helper during recording only. Save/cancel/error/shutdown release that scope,
+including failed startup and finalizer exceptions. The spawned runtime retains
+its existing helper/child contract. There is no import-time WinMM request.
+
+Synthetic1080p CPU ABBA18-round measurements (36samples per arm) on2026-12-09:
+WGC static p50 25.91->0.33ms; DXGI static27.14->0.31ms; WGC fresh27.57->19.82ms;
+DXGI fresh37.29->29.64ms. Pixel arrays matched exactly in all pairs. Isolated
+BGR conversion10.23->1.32ms; BGRA9.37->1.30ms. Windows50ms sleep p50 was62.32ms
+normally and50.16ms inside the1ms scope (paired/released). These are synthetic
+CPU processing/timer measurements, excluding native capture syscalls, encoding,
+input collection and full recorder throughput. Actual20FPS requires a new live
+recording measurement; these figures are not a live-FPS claim.
