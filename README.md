@@ -80,17 +80,17 @@ dataset_root/
     └── plan_action_links/*.parquet # post-hoc 1:N / N:M plan-to-execution links
 ```
 
-## Roadmap & Current Implementation Status (2026-12-08)
+## Roadmap & Current Implementation Status (2026-12-09)
 
-> **Verified scope**: Core contracts, capture/tray UI, custom HiT vision, multi-game BC/RL/dialogue trainers, 5Hz/20Hz chunk runner, `action-v2` wide motion, offline microphone STT batching, Lumine 2 import/distillation, and NAS staging are implemented; at commit `da178c7`, the CPU suite passed **526 CPU tests** (5 GPU-only tests skipped), followed by **57 targeted UI tests** passing for the settings dialog (`2559531`/`0016e25`; full suite not re-run after those two commits). **Unverified scope**: live-game Windows hook/capture-exclusion/non-1.0 DPI scaling, real-speech STT latency, RTX 2060 (6GB) 150M training/5Hz latency benchmarks, real NAS network throughput, and real-game policy skill gains remain to be measured.
+> **Verified scope**: Core contracts, capture/tray UI, custom HiT vision, multi-game BC/RL/dialogue trainers, 5Hz/20Hz chunk runner, `action-v2` wide motion, lossless FLAC audio, offline microphone STT batching, Lumine 2 import/distillation, and NAS staging are implemented; at `2d0cbe9` (`active-window`), the full CPU suite passed **632 CPU tests** (5 GPU-only skipped), and on `acecc55`/`9fb420b` (`border-badge` + `hover-dodge`), `test_border_badge.py` (17) and the focused UI suite (84) passed with a live Windows smoke confirming `TRANSPARENT|LAYERED` and `WDA_EXCLUDEFROMCAPTURE` (`0x11`) hold after a dodge cycle (full CPU on `acecc55` ran 645 passed / 5 skipped with 1 Windows `cp949` encoding failure in `test_audio_flac`, also reproducible on `2d0cbe9`). **Unverified scope**: live multi-monitor/non-1.0 DPI scaling, real-game active-window switching and inference badge, real iPhone/Android PWA & firewall prompt, zero speaker-to-mic chime bleed, real-speech STT latency, RTX 2060 (6GB) 150M training/5Hz latency benchmarks, and real NAS throughput remain to be measured.
 
 1. **Core Contract, Replay & Causal Windows (Steps 1–2)**: Action codec (`ui_client_px` / `game_raw_counts`), short-GOP H.264 MP4 + Parquet + raw JSONL `schema 0.4`, deterministic replay, causal `LeGamerWindowDataset`, and `HNetBCPolicy` adapter.
-2. **Windows Capture, Sandboxed Execution & Tray App (Steps 3–5, 10B, 10D)**: Monitor/window capture, opt-in sandbox executor, PySide6 tray app (left-click record/stop toggle, slim right-click menu + dark/blue `SettingsDialog`, always-on protected blue capture border during recording/inference, cardless vertical blue mic meter, per-process WASAPI game audio on window targets, capability-checked FFmpeg lookup), default-ON supervised keyboard/mouse capture, opt-in mic WAV sidecars, `Ctrl+Alt+F9/F10` quality marks, and ROM-safe Unicode/manual game folder naming ([docs/GAME_NAMING.md](docs/GAME_NAMING.md)).
+2. **Windows Capture, Sandboxed Execution & Tray App (Steps 3–5, 10B, 10D)**: Monitor/window/follow-active-window (`현재 활성 창 (자동)`) capture, opt-in sandbox executor, PySide6 tray app (left-click toggle, slim right-click menu + optional idle QR, dark/blue `SettingsDialog`, persistent top-left target badge + recording-only 12% cursor hover-dodge across cardless overlays, vertical blue mic meter, top-right `ScoreOverlay`, opt-in 1-switch LAN phone remote PWA, toggleable bleed-free start/stop chimes, async background FLAC game-audio finalizer, console-less `CREATE_NO_WINDOW` capability-checked FFmpeg), default-ON supervised keyboard/mouse capture, `Ctrl+Alt+F9/F10` quality marks, and ROM-safe Unicode/manual game folder naming ([docs/GAME_NAMING.md](docs/GAME_NAMING.md)).
 3. **Custom HiT Vision, Multi-Game Blending & Mini VPT (Steps 9B–9D)**: 100% from-scratch 768px aspect-fit `hit_learned` vision bridge, `MixedGameDataset` (`equal`/`sqrt`/`proportional` weighting + ~95% idle filtering), internet video ingestion, standalone HiT vision pretraining, and shared-HiT inverse dynamics pseudo-labeling.
 4. **Specialist Teachers, Quality Feedback, Auto-Grader ReST & BC→RL (Steps 9E–9I)**: Per-game discrete teacher distillation, 3-channel quality feedback (loopback mod bridge / hotkeys / post-hoc grader), pure-NumPy ROI state detector + offline `EmbeddingGemma 2` auto-grader, 6GB-safe sequential ReST loop, and BC-initialized RL fine-tuning (`awr` / `ppo_clip`).
 5. **Joint Action+Dialogue & 5Hz/20Hz Chunk Execution (Steps 10A, 10C)**: Shared-brain action AR + natural-language dialogue AR (`lm_head` LoRA + `SpeakGateHead`) and `ChunkExecutionController` (5Hz brain chunk prediction, 20Hz virtual execution, goal/scene/conflict interrupts with guaranteed key release).
 6. **Lumine 2 Import, NAS Staging & Remote Teacher Distillation (Steps 11–12B)**: Streaming `LumineResearch/Lumine2-data` TAR importer ([docs/LUMINE2_IMPORT.md](docs/LUMINE2_IMPORT.md)), NAS cold archive → bounded local `E:` segment staging ([docs/NAS_STAGING.md](docs/NAS_STAGING.md)), and license-gated remote Lumine 2 (9B) distillation (`relabel` / `dagger` / `bootstrap`, [docs/LUMINE2_DISTILL.md](docs/LUMINE2_DISTILL.md)).
-7. **Live Timing, Wide Motion & Offline Mic STT (2026-12-08)**: `action-v2` `±768px` `multiscale13` motion heads, `live_suffix` 20Hz async timing policy, and offline microphone STT batch post-processing (`python -m legamer.tools.stt_batch`, [docs/STT_BATCH.md](docs/STT_BATCH.md)).
+7. **Live Timing, Wide Motion, Lossless FLAC & Offline Mic STT (2026-12-09)**: `action-v2` `±768px` `multiscale13` motion heads, `live_suffix` 20Hz async timing policy, lossless `.flac` mic/game audio (with async FIFO background encoding and legacy `.wav` compatibility), and offline microphone STT batch post-processing (`python -m legamer.tools.stt_batch`, [docs/STT_BATCH.md](docs/STT_BATCH.md)).
 
 > See [DESIGN.md](DESIGN.md) for the full technical design and [docs/BACKLOG.md](docs/BACKLOG.md) for v0.2+ backlog ideas.
 
@@ -263,12 +263,17 @@ The icon is a red circle while recording and a blue square while idle or paused
 정지 to save while recording or paused; also wired to trigger emergency stop once
 an executor runs in `executing` status), while right-click opens the slim system
 menu: status header, `녹화`/`정지` toggle, `재개` (after emergency stop only),
-`대상`, `설정…`, `출력 폴더 열기`, and `종료`. The capture target defaults to the
-left-most monitor's full screen (`대상: 왼쪽 모니터 전체`); the `대상` submenu switches
-to a window (focus-gated, as in Step 3) or back to the monitor, and its title shows
-the current target. A 3 px blue border (no fill, red on black-frame warnings)
-stays visible around the capture area throughout active recording (`recording`),
-during `InferenceHUD` execution, and for 0.5 s after tray hover or menu close.
+`대상`, `설정…`, `출력 폴더 열기`, `종료`, and—when Phone Remote is enabled and idle—
+a pairing QR code at the bottom for instant one-scan phone access. The `대상`
+submenu selects the left-most monitor (`왼쪽 모니터 전체`), `현재 활성 창 (자동)`
+(opt-in persisted foreground tracking: skips `leGamer`/shell windows, waits cleanly
+when none are valid, debounces 350 ms window switches while keeping a shared QPC/mic
+spool and async game-audio rollover without re-playing switch chimes), or a specific
+window (focus-gated, as in Step 3). A 3 px blue border (no fill, red on black-frame
+warnings) with a persistent top-left target badge (`<game> · 창` / `모니터 전체` /
+`활성 창 대기 중`, or `<title> · 추론` in `InferenceHUD`) stays visible around the
+capture area throughout active recording (`recording`), during `InferenceHUD`
+execution, and for 0.5 s after tray hover or menu close.
 Hover is read from the icon geometry, so when the icon sits in the taskbar overflow
 flyout (`^`) hover does not apply. The border is protected like the overlays below;
 if protection fails it is hidden and the tooltip says so. Border coordinates
@@ -294,31 +299,43 @@ Previously committed segments survive `Ctrl+Shift+F11` discard. With a window ta
 clicking the tray pauses the focus-gated recorder; returning to the target starts
 a new segment. Closing from `종료` saves the remaining segment before exiting.
 
-Three cardless overlays appear only while recording (hidden at idle, after
-save/discard, on emergency stop, and on error; `--demo-hud` starts recording so it
-shows them): a bottom-center subtitle strip (`SubtitleOverlay`, nothing drawn
-without live text), a bottom-right input cluster (`InputOverlay`, left-hand block
-`Esc–5 / Tab–T / Caps–G / Shift–V / Ctrl Alt Space`, mouse `L/R/wheel/X1/X2`,
-fading motion arrow, recording dot; fades after 2 s idle; variant A default), and
-beside it a compact cardless vertical blue mic meter (`MicOverlay`, 7 segments
-with peak-hold, dimmed amber on too-quiet, red slashed mic on error). The input
+Four cardless overlays appear while recording (hidden at idle, after save/discard,
+on emergency stop, and on error; `--demo-hud` starts recording so it shows them):
+a bottom-center subtitle strip (`SubtitleOverlay`, nothing drawn without live text),
+a top-right mod feedback HUD (`ScoreOverlay`, hidden unless `LoopbackFeedbackBridge`
+receives live `mod_bridge` signals; shows connection dot, score, reward delta, and
+sanitized tag in outlined subtitle typography), a bottom-right input cluster
+(`InputOverlay`, left-hand block `Esc–5 / Tab–T / Caps–G / Shift–V / Ctrl Alt Space`,
+mouse `L/R/wheel/X1/X2`, fading motion arrow, recording dot; fades after 2 s idle;
+variant A default), and beside it a compact vertical blue mic meter (`MicOverlay`,
+7 segments with peak-hold, dimmed amber on too-quiet, red slashed mic on error).
+During recording (`recording` / `paused_focus`), moving the cursor within ~30 px of
+any overlay or the border target badge fades that item to a ~12% trace so underlying
+game UI remains readable; hover-dodge stays OFF in `InferenceHUD`. The input
 cluster is a **read-only polling preview**, not recorded expert input
 labels. Wheel notches cannot be polled, so the wheel flash has no live source yet.
 `TrayApp.feed_subtitle(TextEvent, now_ns)` provides a live-STT display slot with
 revision/retraction handling; no ASR engine is started live.
 
-Clicking `설정…` in the tray menu opens the non-blocking dark/blue `SettingsDialog`
-with top health indicators (capability-checked `ffmpeg`, record key registration,
-prefs save state), media recording options (`시스템 소리` off/on, `마이크`
-off/text-only/audio+text, `웹캠` off/face-rig/video+face-rig), hotkey and side-button
-controls, game-folder naming and `exe` alias cleanup, and read-only runtime/env
-diagnostics. Preferences are saved immediately to `%LOCALAPPDATA%\legamer\recording_prefs.json`,
-while repository defaults remain screen+input only (`OFF`). Non-off mic modes
-record WAV sidecars on the next recording start for offline post-processing
-([docs/STT_BATCH.md](docs/STT_BATCH.md)), and `system_audio=on` records separate
-per-process WASAPI game audio when a window target is selected; webcam remains a
-preference only. Normal tray recording captures supervised physical keyboard/mouse
-input by default; `--no-input-capture` selects screen-only.
+Clicking `설정…` in the tray menu opens the non-blocking capture-excluded dark/blue
+`SettingsDialog` with top health indicators (background-probed `ffmpeg`, record key
+registration, prefs save state), media and alert options (`시스템 소리` off/on,
+`마이크` off/text-only/audio+text, `웹캠` off/face-rig/video+face-rig,
+`녹화 시작/끝 알림음` on/off — pre-mic start chime and post-stop chime kept out of
+recordings), opt-in **폰 리모컨** (`OFF` by default; stdlib LAN HTTP PWA with a
+single big start/stop switch, pure-Python QR pairing, and token+CSRF protection),
+hotkey and side-button controls, game-folder naming and `exe` alias cleanup, and
+read-only runtime/env diagnostics. Preferences are saved immediately to
+`%LOCALAPPDATA%\legamer\recording_prefs.json`, while repository defaults remain
+screen+input only (`OFF`, aside from `sound_cues=True`). Non-off mic modes record
+lossless `.flac` sidecars on the next recording start for offline post-processing
+([docs/STT_BATCH.md](docs/STT_BATCH.md), backwards-compatible with `.wav`), and
+`system_audio=on` records separate per-process WASAPI `.flac` game audio when
+targeting a window (encoded asynchronously in a bounded background queue so `stop()`
+returns immediately while draining cleanly at exit); webcam remains a preference only.
+FFmpeg invocations on Windows use `CREATE_NO_WINDOW` with `stdin=DEVNULL` so no
+console window flashes. Normal tray recording captures supervised physical
+keyboard/mouse input by default; `--no-input-capture` selects screen-only.
 See [docs/TRAY_RECORDER.md](docs/TRAY_RECORDER.md) for boundaries and verification. The demo never writes recording preferences.
 Qt dependencies are optional (`ui` extra) and isolated under `ui/`. The UI uses
 **PySide6 Essentials** (QtCore/QtGui/QtWidgets), not PyQt5. Install with
