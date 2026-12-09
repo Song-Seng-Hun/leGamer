@@ -31,4 +31,11 @@ class LetterboxTransform:
         resized=np.asarray(Image.fromarray(image.transpose(1,2,0)).resize((rw,rh),Image.Resampling.BILINEAR))
         out=np.zeros((ch,cw,3),dtype=np.uint8);out[t:t+rh,l:l+rw]=resized
         return out.transpose(2,0,1).copy()
+    def apply_hwc(self,image):
+        """RGB HWC ingress for capture: resize before the only CHW copy (canvas size)."""
+        if image.dtype!=np.uint8 or image.shape!=(*self.source_hw,3):raise ValueError('geometry requires matching uint8 RGB HWC')
+        rh,rw=self.resized_hw;ch,cw=self.canvas_hw;l,t,_,_=self.pad_ltrb
+        resized=np.asarray(Image.fromarray(image).resize((rw,rh),Image.Resampling.BILINEAR))
+        out=np.zeros((ch,cw,3),dtype=np.uint8);out[t:t+rh,l:l+rw]=resized
+        return out.transpose(2,0,1).copy()
     def metadata(self):return dict(recipe=RECIPE,**asdict(self))

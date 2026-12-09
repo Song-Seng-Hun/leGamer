@@ -5,6 +5,8 @@ Factories are constructed inside their owning child. CLI config is host-owned.
 """
 from collections import deque
 from dataclasses import dataclass,field,asdict,replace
+import ctypes as C,os
+from contextlib import contextmanager
 import importlib,json,multiprocessing as mp,queue,struct,time
 from multiprocessing.shared_memory import SharedMemory
 from typing import Protocol
@@ -314,40 +316,60 @@ def _actuator_loop(backend,config,slots,stop,ready,events,counters):
         stop.wait(.003)
 
 
-def _child(role,spec,config,slots,stop,ready,cleanup_ack,events,counters,policy_ready=None,armed=False):
-    backend=None
-    try:
-        if role=='actuator' and policy_ready is not None:
-            while not policy_ready.is_set() and _running(stop):stop.wait(.003)
-            if not _running(stop):return
-        internal={'learned_artifact_ready':True} if role=='actuator' and armed else {}
-        backend=spec.create(**internal);_emit(events,role,'started')
-        if role=='actuator':
-            configure=getattr(backend,'configure_timing',None)
-            if configure is not None:configure(config.timing_policy)
-            elif config.timing_policy=='live_suffix':raise ValueError('live_suffix backend must implement configure_timing')
-        if role=='model' and policy_ready is not None:
-            if getattr(getattr(backend,'policy',None),'pen_enabled',False):raise PermissionError('async pen execution is unavailable; use offline policy API')
-            if armed:
-                if getattr(backend,'validated_artifact',False) is not True:raise ValueError('armed runtime requires validated learned artifact')
-                from ..core.deployment import DeploymentContract
-                DeploymentContract.from_dict(config.deployment_contract).match(getattr(backend,'deployment_contract',None))
-            policy_ready.set()
-        {'capture':_capture_loop,'model':_model_loop,'actuator':_actuator_loop}[role](backend,config,slots,stop,ready,events,counters)
-    except Exception as error:
-        _emit(events,role,'error',error=type(error).__name__,message=str(error));stop.set()
+@contextmanager
+def _timer_period():
+    """Best-effort1ms Windows child timer; every successful request is paired.
+
+    No effect on non-Windows or when WinMM refuses the requested period.
+    Scope includes backend and SHM cleanup; no request is made at import time.
+    """
+    acquired=None
+    if os.name=='nt':
+        try:
+            api=C.WinDLL('winmm')
+            for fn in (api.timeBeginPeriod,api.timeEndPeriod):fn.argtypes=[C.c_uint];fn.restype=C.c_uint
+            if api.timeBeginPeriod(1)==0:acquired=api
+        except OSError:pass
+    try:yield acquired is not None
     finally:
-        if backend is not None:
-            try:
-                if role=='actuator':backend.stop('shutdown')
-                cleaned=backend.close()
-                if role=='actuator' and cleaned is True:cleanup_ack.set()
-                _emit(events,role,'closed',cleanup_confirmed=role=='actuator' and cleaned is True)
-            except Exception as error:_emit(events,role,'cleanup_error',message=str(error))
-        stop.set()
-        for slot in slots:slot.close()
-        parent=mp.parent_process()
-        if parent is not None and not parent.is_alive():events.cancel_join_thread()
+        if acquired is not None:acquired.timeEndPeriod(1)
+
+
+def _child(role,spec,config,slots,stop,ready,cleanup_ack,events,counters,policy_ready=None,armed=False):
+    with _timer_period():
+        backend=None
+        try:
+            if role=='actuator' and policy_ready is not None:
+                while not policy_ready.is_set() and _running(stop):stop.wait(.003)
+                if not _running(stop):return
+            internal={'learned_artifact_ready':True} if role=='actuator' and armed else {}
+            backend=spec.create(**internal);_emit(events,role,'started')
+            if role=='actuator':
+                configure=getattr(backend,'configure_timing',None)
+                if configure is not None:configure(config.timing_policy)
+                elif config.timing_policy=='live_suffix':raise ValueError('live_suffix backend must implement configure_timing')
+            if role=='model' and policy_ready is not None:
+                if getattr(getattr(backend,'policy',None),'pen_enabled',False):raise PermissionError('async pen execution is unavailable; use offline policy API')
+                if armed:
+                    if getattr(backend,'validated_artifact',False) is not True:raise ValueError('armed runtime requires validated learned artifact')
+                    from ..core.deployment import DeploymentContract
+                    DeploymentContract.from_dict(config.deployment_contract).match(getattr(backend,'deployment_contract',None))
+                policy_ready.set()
+            {'capture':_capture_loop,'model':_model_loop,'actuator':_actuator_loop}[role](backend,config,slots,stop,ready,events,counters)
+        except Exception as error:
+            _emit(events,role,'error',error=type(error).__name__,message=str(error));stop.set()
+        finally:
+            if backend is not None:
+                try:
+                    if role=='actuator':backend.stop('shutdown')
+                    cleaned=backend.close()
+                    if role=='actuator' and cleaned is True:cleanup_ack.set()
+                    _emit(events,role,'closed',cleanup_confirmed=role=='actuator' and cleaned is True)
+                except Exception as error:_emit(events,role,'cleanup_error',message=str(error))
+            stop.set()
+            for slot in slots:slot.close()
+            parent=mp.parent_process()
+            if parent is not None and not parent.is_alive():events.cancel_join_thread()
 
 
 class AsyncPipeline:

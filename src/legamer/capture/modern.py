@@ -26,35 +26,46 @@ class NativeFrames:
         if target_kind=='monitor':
             self.capture=windows_capture.DxgiDuplicationSession(monitor_index=monitor_index)
         else:
+            self.dwmapi=C.WinDLL('dwmapi')
+            self.dwmapi.DwmGetWindowAttribute.argtypes=[W.HWND,W.DWORD,C.c_void_p,W.DWORD];self.dwmapi.DwmGetWindowAttribute.restype=C.c_int32
             self.capture=windows_capture.WindowsCapture(window_hwnd=state.hwnd,cursor_capture=False,draw_border=False)
-            def on_frame_arrived(frame,control):
-                with self.lock:self.latest=frame.frame_buffer[:,:,:3][:,:,::-1].copy();self.at=time.monotonic()
-                self.ready.set()
             def on_closed():self.closed=True;self.ready.set()
-            self.capture.frame_handler=on_frame_arrived;self.capture.closed_handler=on_closed
+            self.capture.frame_handler=self._on_frame_arrived;self.capture.closed_handler=on_closed
             self.control=self.capture.start_free_threaded()
-    def grab(self,state):
+    def _on_frame_arrived(self,frame,control):
+        if self.closed:return
+        # The native mapped buffer may be pitched/reused. Own one contiguous raw
+        # snapshot; defer client crop/color conversion to the20Hz consumer.
+        with self.lock:
+            if self.closed:return
+            self.latest=frame.frame_buffer.copy();self.at=time.monotonic()
+        self.ready.set()
+    def grab_hwc(self,state):
+        """Owned RGB HWC client image; native Modern capture consumes this directly."""
         if self.target_kind=='monitor':
             frame=self.capture.acquire_frame(timeout_ms=1)
             if frame is not None:
-                self.latest=frame.to_bgr()[:,:,::-1].copy();self.at=time.monotonic()
+                self.latest=frame.to_bgr().copy();self.at=time.monotonic()
             image=self.latest
         else:
             if self.latest is None:self.ready.wait(.25)
-            with self.lock:image=None if self.latest is None else self.latest.copy()
+            with self.lock:image=self.latest
         if self.closed:raise OSError('modern capture item closed')
         if image is None:raise CapturePending('modern capture awaits its first frame')
         # Both APIs may report no update for a static scene. Retain the valid
         # surface until a real API/access-loss error; record its update age.
         if self.target_kind=='window':
-            rect=W.RECT();api=C.WinDLL('dwmapi');api.DwmGetWindowAttribute.argtypes=[W.HWND,W.DWORD,C.c_void_p,W.DWORD];api.DwmGetWindowAttribute.restype=C.c_int32
-            if api.DwmGetWindowAttribute(state.hwnd,9,C.byref(rect),C.sizeof(rect))<0:raise OSError('cannot bind WGC frame bounds')
+            rect=W.RECT()
+            if self.dwmapi.DwmGetWindowAttribute(state.hwnd,9,C.byref(rect),C.sizeof(rect))<0:raise OSError('cannot bind WGC frame bounds')
             if image.shape[:2]!=(rect.bottom-rect.top,rect.right-rect.left):raise OSError('WGC frame geometry changed')
             x,y=state.origin_x-rect.left,state.origin_y-rect.top
             if x<0 or y<0 or x+state.width>image.shape[1] or y+state.height>image.shape[0]:raise OSError('WGC client crop outside frame')
             image=image[y:y+state.height,x:x+state.width]
         if image.shape[:2]!=(state.height,state.width):raise OSError('modern target FOV mismatch')
-        return image.transpose(2,0,1).copy()
+        return image[:,:,:3][:,:,::-1].copy()
+    def grab(self,state):
+        """CHW compatibility API for callers/custom adapters using the original contract."""
+        return self.grab_hwc(state).transpose(2,0,1).copy()
     def close(self):
         if self.control is not None:self.control.stop();self.control=None
         self.capture=None;self.closed=True;self.latest=None
@@ -83,7 +94,8 @@ class ModernCaptureBackend:
             try:self.source=self.source_factory(state,target_kind=self.target_kind,monitor_index=index);self.backend_name='dxgi' if self.target_kind=='monitor' else 'wgc'
             except Exception as error:self.fallback_reason=f'{type(error).__name__}: {error}';self.backend_name='gdi'
         if self.source is not None:
-            try:raw=self.source.grab(state)
+            hwc=getattr(self.source,'grab_hwc',None)
+            try:raw=hwc(state) if hwc is not None else self.source.grab(state)
             except CapturePending:raise
             except Exception as error:
                 self.source.close();self.source=None;self.fallback_reason=str(error);self.backend_name='gdi'
@@ -91,7 +103,8 @@ class ModernCaptureBackend:
                 self.geometry_metadata=LetterboxTransform.from_source((state.height,state.width)).metadata()
                 self.geometry_metadata['source_update_age_ms']=max(0.,(time.monotonic()-self.source.at)*1000) if hasattr(self.source,'at') else None
                 if self.detector.observe(raw):raise BlackFrameError('sustained black modern capture')
-                return LetterboxTransform.from_source((state.height,state.width)).apply(raw)
+                transform=LetterboxTransform.from_source((state.height,state.width))
+                return transform.apply_hwc(raw) if hwc is not None else transform.apply(raw)
         # Existing GDI implementation owns its native DC lifetime; letterbox occurs
         # from original RGB inside that owner, never by stretching a square copy.
         try:image=self.metadata.capture_client(state)
