@@ -68,6 +68,33 @@ def test_priority_stop_not_blocked_by_effect_or_encoder(tmp_path):
     assert rows and not ctl.ledger.errors
 
 
+def test_forecast_skips_past_effects_but_preserves_pending_cleanup():
+    class PastEffects(list):
+        def __deepcopy__(self, memo):
+            pytest.fail('plan validation copied past effects')
+
+    ctl,_,clock,driver=setup_controller()
+    try:
+        assert ctl.submit(chunk(step('tap','A',3),chunk_id='first'))
+        assert ctl.tick() and 'A' in driver.owned
+        history=PastEffects(ctl.core.history)
+        ctl.core.history=history
+        past=tuple(history)
+
+        clock.ms=20
+        next_plan=chunk(step('after-cleanup','B',1),chunk_id='next',start_ms=50,available_at_ms=20)
+        assert ctl.submit(next_plan)
+        assert ctl.core.history is history and tuple(history)==past
+        assert 'A' in driver.owned and 'B' not in driver.owned
+
+        clock.ms=50
+        assert ctl.tick()
+        assert [c['kind'] for c in driver.calls]==['down','up','down']
+        assert driver.owned=={'B'}
+    finally:
+        ctl.close()
+
+
 def test_foreign_takeover_and_own_tag():
     held=[False]*63;held[CHANNELS.index('B')]=True
     ctl,b,c,d=setup_controller(state=ActionState(held=tuple(held),cursor_uv=(.25,.25)))

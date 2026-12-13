@@ -7,11 +7,11 @@ from collections import deque
 from dataclasses import dataclass,field,asdict,replace
 import ctypes as C,os
 from contextlib import contextmanager
-import importlib,json,multiprocessing as mp,queue,struct,time
+import importlib,json,multiprocessing as mp,queue,time
 from multiprocessing.shared_memory import SharedMemory
 from typing import Protocol
 import numpy as np
-from ..core.frame_stack import RecentFrameStack,FRAME_PERIOD_NS
+from ..core.frame_stack import RecentFrameStack,FRAME_PERIOD_NS,resize_frame
 from ..core.codec import ActionState,ActionChunk,encode_chunk,decode_chunk
 from .chunk_runner import plan_phase
 
@@ -63,6 +63,11 @@ class AsyncConfig:
     goal_source:str|None=None
     instruction_ttl_ns:int|None=None
     instruction_version:int=0
+
+    @property
+    def checked_deployment(self):
+        return self._checked_deployment
+
     def __post_init__(self):
         if self.timing_policy not in ('strict','live_suffix'):raise ValueError('unknown timing policy')
         lead=self.plan_lead_ms if self.plan_lead_ms is not None else (35 if self.timing_policy=='strict' else 15)
@@ -76,11 +81,13 @@ class AsyncConfig:
         if len(goal.encode('utf8'))>4096:raise ValueError('instruction exceeds bounded mailbox')
         object.__setattr__(self,'goal_text',goal);object.__setattr__(self,'goal_source',source)
         if type(self.instruction_version) is not int or self.instruction_version<0 or (self.instruction_ttl_ns is not None and (type(self.instruction_ttl_ns) is not int or self.instruction_ttl_ns<1)):raise ValueError('invalid instruction TTL/version')
+        contract=None
         if self.deployment_contract is not None:
             from ..core.deployment import DeploymentContract
-            c=DeploymentContract.from_dict(self.deployment_contract)
-            object.__setattr__(self,'deployment_contract',c.to_dict())
-            if (self.height,self.width)!=c.frame_size:raise ValueError('runtime spatial recipe mismatch')
+            contract=DeploymentContract.from_dict(self.deployment_contract)
+            if (self.height,self.width)!=contract.frame_size:raise ValueError('runtime spatial recipe mismatch')
+            object.__setattr__(self,'deployment_contract',contract.to_dict())
+        object.__setattr__(self,'_checked_deployment',contract)
 
 
 class SharedSignal:
@@ -97,16 +104,24 @@ class SharedSignal:
         return True
 
 
-class SharedLatest:
+class _SharedMemoryOwner:
+    def __getstate__(self):return {k:v for k,v in vars(self).items() if k!='_memory'}
+
+    def _attach(self):
+        if getattr(self,'_memory',None) is None:self._memory=SharedMemory(name=self.name)
+        return self._memory
+
+    def close(self,*,unlink=False):
+        memory=self._attach();memory.close();self._memory=None
+        if unlink:memory.unlink()
+
+
+class SharedLatest(_SharedMemoryOwner):
     """One writer, double buffer, bounded lock waits; no frame/plan queue backlog."""
     def __init__(self,capacity,context):
         self.capacity=capacity;self.lock=context.Lock();self.sequence=context.Value('Q',0,lock=False)
         self.lengths=context.Array('I',2,lock=False)
         self._memory=SharedMemory(create=True,size=2*capacity);self.name=self._memory.name
-    def __getstate__(self):return {k:v for k,v in vars(self).items() if k!='_memory'}
-    def _attach(self):
-        if getattr(self,'_memory',None) is None:self._memory=SharedMemory(name=self.name)
-        return self._memory
     def write(self,payload):
         if len(payload)>self.capacity:raise ValueError('shared payload exceeds fixed capacity')
         if not self.lock.acquire(timeout=.1):raise TimeoutError('shared writer lock unavailable')
@@ -123,31 +138,127 @@ class SharedLatest:
             index=seq%2;start=index*self.capacity
             return seq,bytes(self._attach().buf[start:start+self.lengths[index]])
         finally:self.lock.release()
-    def close(self,*,unlink=False):
-        memory=self._attach();memory.close();self._memory=None
-        if unlink:memory.unlink()
+
+
+class _ModelClipCache:
+    """Write each local slab once, so older model inputs keep their pixels."""
+
+    def __init__(self):
+        self.frames = None
+        self.generations = ()
+        self.end = 0
+
+    def copy_clip(self, pixels, indices, generations):
+        count = len(indices)
+        previous = self.frames[self.end-count:self.end] if self.frames is not None else ()
+        previous_positions = dict(zip(self.generations, range(count)))
+        overlap = count
+        while overlap and self.generations[-overlap:] != generations[:overlap]:
+            overlap -= 1
+        if self.end + count-overlap > 2*count or self.frames is None:
+            self.frames = np.empty((2*count, *pixels.shape[1:]), dtype=pixels.dtype)
+            self.end = 0
+            overlap = 0
+        start = self.end-overlap
+        positions = dict(zip(generations[:overlap], range(start, self.end)))
+        for i in range(overlap, count):
+            tag = generations[i]
+            if tag in positions:
+                source = self.frames[positions[tag]]
+            elif tag in previous_positions:
+                source = previous[previous_positions[tag]]
+            else:
+                source = pixels[indices[i]]
+            np.copyto(self.frames[start+i], source)
+            positions[tag] = start+i
+        self.end = start+count
+        self.generations = generations
+        return self.frames[start:self.end]
+
+
+class SharedFrameRing(_SharedMemoryOwner):
+    """One capture writer. Readers return owned clips before releasing the lock."""
+    metadata_capacity=16384
+
+    def __init__(self,config,context):
+        self.frame_shape=(3,config.height,config.width)
+        self.stack_size=config.frame_stack
+        # N grid samples, one pending source, and one slot for the next write.
+        self.slot_count=self.stack_size+2
+        self.pixel_bytes=self.slot_count*int(np.prod(self.frame_shape))
+        self.lock=context.Lock()
+        self.sequence=context.RawValue('Q',0)
+        self.metadata_length=context.RawValue('I',0)
+        self.indices=context.RawArray('I',self.stack_size)
+        self.generations=context.RawArray('Q',self.slot_count)
+        self.frame_slots={}  # Capture-local ownership, never read by other processes.
+        self._memory=SharedMemory(create=True,size=self.pixel_bytes+self.metadata_capacity)
+        self.name=self._memory.name
+
+    def publish_capture(self,stack,image,*,capture_ns,available_ns,frame_seq,frame_id,target_version,**metadata):
+        # The source can be reused as soon as the synchronous SHM write returns.
+        image=resize_frame(image,self.frame_shape[1:])
+        clip=stack.push_metadata(capture_ns=capture_ns,available_ns=available_ns,frame_seq=frame_seq,
+                                 frame_id=frame_id,target_version=target_version)
+        self.publish(stack,clip,source_image=image,frame_seq=frame_seq,capture_ts_ns=capture_ns,**metadata)
+
+    def publish(self,stack,clip,*,source_image=None,**metadata):
+        latest=stack.latest
+        source_image=latest.image if source_image is None else source_image
+        remaining={row.frame_id for row in stack.slots}
+        remaining.add(latest.frame_id)
+        slots={key:index for key,index in self.frame_slots.items() if key in remaining}
+        # Choose from the previously unpublished slots. The previous reader
+        # view remains valid even if this publication raises mid-write.
+        slot=next(i for i in range(self.slot_count) if i not in self.frame_slots.values())
+        slots[latest.frame_id]=slot
+        indices=tuple(slots[key] for key in clip['frame_ids'])
+        info={k:v.tolist() if isinstance(v,np.ndarray) else v for k,v in clip.items()}
+        info.update(metadata)
+        encoded=json.dumps(info,allow_nan=False,separators=(',',':')).encode()
+        if len(encoded)>self.metadata_capacity:raise ValueError('shared frame metadata exceeds fixed capacity')
+        if not self.lock.acquire(timeout=.1):raise TimeoutError('shared frame writer lock unavailable')
+        try:
+            memory=self._attach().buf
+            pixels=np.ndarray((self.slot_count,*self.frame_shape),dtype=np.uint8,buffer=memory)
+            np.copyto(pixels[slot],source_image)
+            memory[self.pixel_bytes:self.pixel_bytes+len(encoded)]=encoded
+            self.indices[:]=indices
+            self.metadata_length.value=len(encoded)
+            self.generations[slot]=self.sequence.value+1
+            self.sequence.value+=1
+            self.frame_slots=slots
+        finally:self.lock.release()
+
+    def read(self,after=0,*,clip_cache=None):
+        """Optional reuse is for consumers that never mutate the input pixels."""
+        if not self.lock.acquire(timeout=.02):return None
+        try:
+            seq=self.sequence.value
+            if seq<=after:return None
+            memory=self._attach().buf
+            encoded=bytes(memory[self.pixel_bytes:self.pixel_bytes+self.metadata_length.value])
+            pixels=np.ndarray((self.slot_count,*self.frame_shape),dtype=np.uint8,buffer=memory)
+            if clip_cache is None:
+                images=np.empty((self.stack_size,*self.frame_shape),dtype=np.uint8)
+                for i,slot in enumerate(self.indices):
+                    np.copyto(images[i],pixels[slot])
+            else:
+                slots = tuple(self.indices)
+                images = clip_cache.copy_clip(pixels, slots, tuple(self.generations[slot] for slot in slots))
+        finally:self.lock.release()
+        info=json.loads(encoded)
+        for name in ('frame_ids','frame_available_ns','frame_capture_ns','frame_target_versions','frame_requested_ns','frame_sample_ns'):
+            info[name]=tuple(info[name])
+        info['frame_pad_mask']=np.array(info['frame_pad_mask'],dtype=bool)
+        info['frame_age_ns']=np.array(info['frame_age_ns'],dtype=np.int64)
+        info['images']=images
+        return seq,info
 
 
 def _emit(events,role,kind,**values):
     try:events.put_nowait(dict(role=role,kind=kind,at_ns=time.monotonic_ns(),**values))
     except queue.Full:pass  # Diagnostics only; images/plans/state use bounded SHM.
-
-
-def _pack_frame(clip,**metadata):
-    image=np.ascontiguousarray(clip['images'])
-    info={k:v.tolist() if isinstance(v,np.ndarray) else v for k,v in clip.items() if k!='images'}
-    info.update(metadata);encoded=json.dumps(info,allow_nan=False,separators=(',',':')).encode()
-    return struct.pack('<I',len(encoded))+encoded+image.tobytes()
-
-
-def _unpack_frame(payload,config):
-    length=struct.unpack_from('<I',payload)[0]
-    size=config.frame_stack*3*config.height*config.width
-    if length>16380 or len(payload)!=4+length+size:raise ValueError('invalid shared frame layout')
-    info=json.loads(payload[4:4+length]);info['images']=np.frombuffer(payload,offset=4+length,dtype=np.uint8).reshape(config.frame_stack,3,config.height,config.width).copy()
-    for name in ('frame_ids','frame_available_ns','frame_capture_ns','frame_target_versions','frame_requested_ns','frame_sample_ns'):info[name]=tuple(info[name])
-    info['frame_pad_mask']=np.array(info['frame_pad_mask'],dtype=bool);info['frame_age_ns']=np.array(info['frame_age_ns'],dtype=np.int64)
-    return info
 
 
 def _actuator_snapshot(backend):
@@ -168,15 +279,35 @@ def _read_state(slot):
     return snapshot
 
 
-def _instruction(slots,config,now,started):
-    if len(slots)>3:
-        item=slots[3].read()
-        if item is None:raise RuntimeError('instruction snapshot unavailable')
-        value=json.loads(item[1])
-        expires=value['instruction_expires_ns']
-        if expires is not None and now>=expires:value=dict(value,goal_text='',goal_source=None)
-        return value
-    return dict(goal_text=config.goal_text if config.instruction_ttl_ns is None or now-started<config.instruction_ttl_ns else '',goal_source=config.goal_source,instruction_version=config.instruction_version)
+def _validate_actuator_state(snapshot, deployment, *, expected_format=None, max_age_ns=None):
+    """Check model inputs and return the decision timestamp for a live sample."""
+    warming_up = max_age_ns is None
+    if not snapshot.valid:
+        raise ValueError('initial actuator state invalid' if warming_up else 'actuator state invalid')
+    started = None if warming_up else time.monotonic_ns()
+    state = snapshot.state
+    action_format = getattr(state, 'action_format', 'action-v1')
+    if expected_format is not None and action_format != expected_format:
+        raise ValueError('initial actuator typed format mismatch')
+    if deployment is not None:
+        if action_format != deployment.action_format or state.profile != deployment.action_profile:
+            raise ValueError('initial actuator state format/profile mismatch' if warming_up else 'actuator state deployment mismatch')
+        if any(enabled and not allowed for enabled, allowed in zip(state.supported, deployment.capability_limits)):
+            raise ValueError('actuator state exceeds deployment capabilities' if warming_up else 'actuator state deployment mismatch')
+    if not warming_up and started - snapshot.sampled_ns >= max_age_ns:
+        raise ValueError('stale actuator state')
+    return started
+
+
+def _instruction(slot, now):
+    item = slot.read()
+    if item is None:
+        raise RuntimeError('instruction snapshot unavailable')
+    value = json.loads(item[1])
+    expires = value['instruction_expires_ns']
+    if expires is not None and now >= expires:
+        value.update(goal_text='', goal_source=None)
+    return value
 
 def _running(stop):
     parent=mp.parent_process()
@@ -186,6 +317,8 @@ def _running(stop):
 
 def _capture_loop(backend,config,slots,stop,ready,events,counters):
     frames,_,_=slots[:3];ring=RecentFrameStack(config.frame_stack,frame_size=(config.height,config.width));deadline=time.monotonic_ns();seq=0
+    contract=config.checked_deployment
+    wire_contract=contract.to_dict() if contract is not None else None
     while _running(stop):
         now=time.monotonic_ns()
         if now<deadline:
@@ -194,51 +327,47 @@ def _capture_loop(backend,config,slots,stop,ready,events,counters):
         if not _running(stop):break
         if item is None:stop.set();break
         image,capture_ns,available_ns=item
-        clip=ring.push(image,capture_ns=int(capture_ns),available_ns=int(available_ns),frame_seq=seq,frame_id=f'{config.episode_id}:{seq}',target_version=config.target_version)
-        frames.write(_pack_frame(clip,frame_seq=seq,capture_ts_ns=int(capture_ns),dt_ms=config.period_ns/1e6,deployment_contract=config.deployment_contract))
+        frames.publish_capture(ring,image,capture_ns=int(capture_ns),available_ns=int(available_ns),
+                               frame_seq=seq,frame_id=f'{config.episode_id}:{seq}',target_version=config.target_version,
+                               dt_ms=config.period_ns/1e6,deployment_contract=wire_contract)
         counters[0]+=1;seq+=1;deadline+=config.period_ns
         if deadline<time.monotonic_ns()-config.period_ns:deadline=time.monotonic_ns()+config.period_ns
 
 
 def _model_loop(backend,config,slots,stop,ready,events,counters):
-    frames,plans,states=slots[:3];seen=0;previous=None;instruction_started=time.monotonic_ns();last_instruction=None
+    frames,plans,states,instructions=slots;seen=0;previous=None;last_instruction=None
+    c=config.checked_deployment
+    wire_contract=c.to_dict() if c is not None else None
+    clip_cache = _ModelClipCache() if getattr(backend,'accepts_reused_clip',False) else None
     first=None
     while first is None and _running(stop):
-        first=frames.read();stop.wait(.002 if first is None else 0)
+        first=frames.read(clip_cache=clip_cache);stop.wait(.002 if first is None else 0)
     if first is None:return
     snapshot=None
     while snapshot is None and _running(stop):
         snapshot=_read_state(states)
         if snapshot is None:stop.wait(.003)
     if snapshot is None:return
-    if not snapshot.valid:raise ValueError('initial actuator state invalid')
-    expected_format=getattr(backend,'action_format',None)
-    if expected_format is not None and getattr(snapshot.state,'action_format','action-v1')!=expected_format:raise ValueError('initial actuator typed format mismatch')
-    if config.deployment_contract is not None:
-        from ..core.deployment import DeploymentContract
-        c=DeploymentContract.from_dict(config.deployment_contract)
-        if getattr(snapshot.state,'action_format','action-v1')!=c.action_format or snapshot.state.profile!=c.action_profile:raise ValueError('initial actuator state format/profile mismatch')
-        if any(a and not b for a,b in zip(snapshot.state.supported,c.capability_limits)):raise ValueError('actuator state exceeds deployment capabilities')
-    template=_unpack_frame(first[1],config)
+    _validate_actuator_state(snapshot, c, expected_format=getattr(backend, 'action_format', None))
+    template=first[1]
     template['capture_decision_ns']=template['decision_ns'];template['decision_ns']=time.monotonic_ns();template['model_started_ns']=template['decision_ns'];template['committed_step']=snapshot.committed_step
     template.update(state=snapshot.state,state_sampled_ns=snapshot.sampled_ns,state_valid=snapshot.valid,goal_text=config.goal_text,goal_source=config.goal_source,episode_id=config.episode_id)
     backend.prewarm(template)
+    del first, template
     if not _running(stop):return
     _emit(events,'model','prewarmed');ready.set()
     while _running(stop):
-        item=frames.read(seen)
+        item=frames.read(seen,clip_cache=clip_cache)
         if item is None:stop.wait(.002);continue
-        seq,payload=item;sample=_unpack_frame(payload,config)
+        seq,sample=item
         sample['capture_decision_ns']=sample['decision_ns']
         snapshot=_read_state(states)
         if snapshot is None:
             stop.wait(.003);continue  # Transient SHM contention retries; existing STOP/deadman bounds it.
-        if not snapshot.valid:raise ValueError('actuator state invalid')
-        started=time.monotonic_ns();decision=started;sample['decision_ns']=decision
+        started = _validate_actuator_state(snapshot, c, max_age_ns=config.deadman_ms * 1_000_000)
+        decision=started;sample['decision_ns']=decision
         dt=.05 if previous is None else max(0.,(decision-previous)/1e9)
-        if config.deployment_contract is not None and (getattr(snapshot.state,'action_format','action-v1')!=c.action_format or snapshot.state.profile!=c.action_profile or any(a and not b for a,b in zip(snapshot.state.supported,c.capability_limits))):raise ValueError('actuator state deployment mismatch')
-        if started-snapshot.sampled_ns>=config.deadman_ms*1_000_000:raise ValueError('stale actuator state')
-        instruction=_instruction(slots,config,started,instruction_started)
+        instruction=_instruction(instructions,started)
         goal=instruction['goal_text']
         sample.update(observation_capture_ns=sample['frame_capture_ns'][-1],instruction_version=instruction['instruction_version'],committed_step=snapshot.committed_step)
         sample.update(state=replace(snapshot.state,dt=dt),state_sampled_ns=snapshot.sampled_ns,state_valid=snapshot.valid,dt_ms=dt*1000,goal_text=goal,goal_source=instruction['goal_source'],episode_id=config.episode_id,model_started_ns=started)
@@ -248,7 +377,7 @@ def _model_loop(backend,config,slots,stop,ready,events,counters):
         if not _running(stop):break
         if not isinstance(proposal,ActionChunk):raise ValueError('policy must return ActionChunk')
         produced=time.monotonic_ns()
-        plans.write(json.dumps(dict(chunk=encode_chunk(proposal),instruction_version=instruction['instruction_version'],goal_text=goal,produced_ns=produced,state_sampled_ns=sample['state_sampled_ns'],state_valid=sample['state_valid'],deployment_contract=config.deployment_contract,observation_capture_ns=sample['frame_capture_ns'][-1],frame_seq=sample['frame_seq'],target_version=config.target_version),allow_nan=False).encode())
+        plans.write(json.dumps(dict(chunk=encode_chunk(proposal),instruction_version=instruction['instruction_version'],goal_text=goal,produced_ns=produced,state_sampled_ns=sample['state_sampled_ns'],state_valid=sample['state_valid'],deployment_contract=wire_contract,observation_capture_ns=sample['frame_capture_ns'][-1],frame_seq=sample['frame_seq'],target_version=config.target_version),allow_nan=False).encode())
         counters[1]+=1;seen=seq;previous=decision
         _emit(events,'model','plan',frame_seq=sample['frame_seq'],produced_ns=produced)
         after_publish=getattr(backend,'after_plan_publish',None)
@@ -259,12 +388,14 @@ def _model_loop(backend,config,slots,stop,ready,events,counters):
 
 
 def _actuator_loop(backend,config,slots,stop,ready,events,counters):
-    _,plans,states=slots[:3]
+    _,plans,states,instructions=slots
+    contract=config.checked_deployment
+    wire_contract=contract.to_dict() if contract is not None else None
     states.write(json.dumps(_actuator_snapshot(backend).to_dict(),allow_nan=False).encode())
     seen=0;current=None;current_goal='';last_plan=None;next_hud_ns=time.monotonic_ns()
     while _running(stop):
         now=time.monotonic_ns()
-        live_instruction=_instruction(slots,config,now,now)
+        live_instruction=_instruction(instructions,now)
         if current is not None and (live_instruction['goal_text']!=current_goal or live_instruction['instruction_version']!=current_instruction):
             finish=getattr(backend,'complete_plan',None)
             if finish is None or finish('instruction_changed') is not True:
@@ -275,13 +406,13 @@ def _actuator_loop(backend,config,slots,stop,ready,events,counters):
         if item is not None:
             seq,payload=item;data=json.loads(payload);proposal=decode_chunk(data['chunk'])
             now=time.monotonic_ns()  # A plan can be published during the SHM read.
-            if data.get('deployment_contract')!=config.deployment_contract or data.get('state_valid') is not True or type(data.get('state_sampled_ns')) is not int or not 0<=data['state_sampled_ns']<=data['produced_ns']:raise ValueError('plan deployment/state timestamp mismatch')
+            if data.get('deployment_contract')!=wire_contract or data.get('state_valid') is not True or type(data.get('state_sampled_ns')) is not int or not 0<=data['state_sampled_ns']<=data['produced_ns']:raise ValueError('plan deployment/state timestamp mismatch')
             if data['target_version']!=config.target_version or not 0<=data['observation_capture_ns']<=data['produced_ns']<=now:raise ValueError('stale/future plan binding')
             if now-data['observation_capture_ns']>=config.deadman_ms*1_000_000:
                 _emit(events,'actuator','stale_observation',capture_age_ms=(now-data['observation_capture_ns'])/1e6,produced_age_ms=(now-data['produced_ns'])/1e6)
                 backend.stop('stale_observation');stop.set();break
-            live_instruction=_instruction(slots,config,now,now)
-            stale_instruction=len(slots)>3 and (data['instruction_version']!=live_instruction['instruction_version'] or data['goal_text']!=live_instruction['goal_text'])
+            live_instruction=_instruction(instructions,now)
+            stale_instruction=(data['instruction_version']!=live_instruction['instruction_version'] or data['goal_text']!=live_instruction['goal_text'])
             phase=None
             if stale_instruction:_emit(events,'actuator','stale_instruction')
             else:
@@ -308,11 +439,12 @@ def _actuator_loop(backend,config,slots,stop,ready,events,counters):
         if last_plan is not None and now-last_plan>=config.deadman_ms*1_000_000:
             _emit(events,'actuator','deadman');backend.stop('deadman');stop.set();break
         if backend.tick() is False:raise RuntimeError('actuator safety gate stopped')
-        snapshot=backend.state()
+        snapshot=_actuator_snapshot(backend)
         if now>=next_hud_ns:
-            _emit(events,'actuator','snapshot',held=list(snapshot.held),motion=list(snapshot.last_executed[:2]),sampled_ns=time.monotonic_ns(),action_format=getattr(snapshot,'action_format','action-v1'))
+            state=snapshot.state
+            _emit(events,'actuator','snapshot',held=list(state.held),motion=list(state.last_executed[:2]),sampled_ns=snapshot.sampled_ns,action_format=getattr(state,'action_format','action-v1'))
             next_hud_ns=now+config.period_ns
-        states.write(json.dumps(_actuator_snapshot(backend).to_dict(),allow_nan=False).encode())
+        states.write(json.dumps(snapshot.to_dict(),allow_nan=False).encode())
         stop.wait(.003)
 
 
@@ -352,8 +484,7 @@ def _child(role,spec,config,slots,stop,ready,cleanup_ack,events,counters,policy_
                 if getattr(getattr(backend,'policy',None),'pen_enabled',False):raise PermissionError('async pen execution is unavailable; use offline policy API')
                 if armed:
                     if getattr(backend,'validated_artifact',False) is not True:raise ValueError('armed runtime requires validated learned artifact')
-                    from ..core.deployment import DeploymentContract
-                    DeploymentContract.from_dict(config.deployment_contract).match(getattr(backend,'deployment_contract',None))
+                    config.checked_deployment.match(getattr(backend,'deployment_contract',None))
                 policy_ready.set()
             {'capture':_capture_loop,'model':_model_loop,'actuator':_actuator_loop}[role](backend,config,slots,stop,ready,events,counters)
         except Exception as error:
@@ -378,10 +509,9 @@ class AsyncPipeline:
         self.event_listener=event_listener
         self.config=config or AsyncConfig();self.context=mp.get_context('spawn')
         from pathlib import Path
-        from ..core.deployment import DeploymentContract
         if type(actuator.kwargs.get('allow_os_input',False)) is not bool or 'learned_artifact_ready' in actuator.kwargs:raise ValueError('invalid actuator authority configuration')
         self.armed=actuator.kwargs.get('allow_os_input') is True
-        contract=DeploymentContract.from_dict(self.config.deployment_contract) if self.config.deployment_contract is not None else None
+        contract=self.config.checked_deployment
         if self.armed:
             if contract is None:raise ValueError('armed runtime requires deployment contract')
             contract.require_native()
@@ -408,7 +538,8 @@ class AsyncPipeline:
         self.counters=self.context.Array('Q',4,lock=False);self.history=deque(maxlen=256)
         self.slots=[];self.processes={};self.closed=False
         try:
-            for capacity in (self.config.frame_stack*3*self.config.width*self.config.height+16384,65536,16384,16384):self.slots.append(SharedLatest(capacity,self.context))
+            self.slots.append(SharedFrameRing(self.config,self.context))
+            for capacity in (65536,16384,16384):self.slots.append(SharedLatest(capacity,self.context))
         except BaseException:
             for slot in self.slots:slot.close(unlink=True)
             raise
@@ -458,11 +589,18 @@ class AsyncPipeline:
         for role,process in self.processes.items():
             if process.is_alive():process.terminate();terminated.append(role)
         for process in self.processes.values():process.join(.5)
-        self._drain()
+        killed=[]
+        for role,process in self.processes.items():
+            if process.is_alive():process.kill();killed.append(role)
+        for role in killed:self.processes[role].join(.5)
+        remaining=[role for role,process in self.processes.items() if process.is_alive()]
+        if remaining:raise RuntimeError('workers still alive; shared memory retained: '+', '.join(remaining))
+        # Terminating a multiprocessing Queue writer can leave a partial frame.
+        if not terminated and all(p.exitcode==0 for p in self.processes.values()):self._drain()
         for slot in self.slots:slot.close(unlink=True)
         self.events.close();self.events.join_thread();self.closed=True
         self.result=dict(captured=self.counters[0],inferences=self.counters[1],replacements=self.counters[2],steps=self.counters[3],
-                         terminated=terminated,exitcodes={r:p.exitcode for r,p in self.processes.items()},events=list(self.history),
+                         terminated=terminated,killed=killed,exitcodes={r:p.exitcode for r,p in self.processes.items()},events=list(self.history),
                          cleanup_confirmed=self.cleanup_ack.is_set(),shared_names=self.shared_names)
         return self.result
     def __enter__(self):return self.start()

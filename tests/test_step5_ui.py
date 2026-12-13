@@ -23,7 +23,7 @@ def test_tray_menu_items_and_enable_rules(app):
     menu=TrayMenu({n:(lambda n=n:calls.append(n)) for n in names})
     def visible():return [a.text() for a in menu.actions() if not a.isSeparator() and a.isVisible()]
     try:
-        assert visible()==['● 대기','녹화\tPause','대상: 왼쪽 모니터 전체','설정…','출력 폴더 열기','종료']
+        assert visible()==['● 대기','녹화\tPause','게임·오디오 창 추적: 최상단 창 (자동)','설정…','출력 폴더 열기','종료']
         assert [a.isSeparator() and a.isVisible() for a in menu.actions()].count(True)==2 and not menu.status.isEnabled()   # the QR's separator hides with the QR
         assert not menu.qr_separator.isVisible() and not menu.items['qr'].isVisible()
         def enabled():return {n:menu.items[n].isEnabled() for n in ('toggle','pick')}
@@ -43,12 +43,12 @@ def test_tray_menu_items_and_enable_rules(app):
         chosen=[];menu.selected.connect(chosen.append)
         menu.set_state(dict(active=False,status='idle',target_kind='window',target=8))
         menu.set_windows([dict(hwnd=7,title='Game',pid=5),dict(hwnd=8,title='',pid=6)],target=8)
-        assert menu_texts(menu.windows)==['현재 활성 창 (자동)','왼쪽 모니터 전체','Game  ·  5','(제목 없음)  ·  6'] and menu.windows.actions()[4].isChecked()
+        assert menu_texts(menu.windows)==['최상단 창 (자동)','영상: 왼쪽 모니터 전체','Game  ·  5','(제목 없음)  ·  6'] and menu.windows.actions()[4].isChecked()
         assert not menu.windows.actions()[0].isChecked()
         menu.windows.actions()[3].trigger();assert chosen==[7]
-        menu.windows.actions()[1].trigger();assert calls[-1]=='monitor'
+        assert not menu.windows.actions()[1].isEnabled()  # video field of view is fixed
         menu.windows.actions()[0].trigger();assert calls[-1]=='active_window'
-        menu.set_windows([]);assert menu_texts(menu.windows)==['현재 활성 창 (자동)','왼쪽 모니터 전체','선택할 창 없음'] and not menu.windows.actions()[3].isEnabled()
+        menu.set_windows([]);assert menu_texts(menu.windows)==['최상단 창 (자동)','영상: 왼쪽 모니터 전체','선택할 창 없음'] and not menu.windows.actions()[3].isEnabled()
     finally:menu.close()
 
 

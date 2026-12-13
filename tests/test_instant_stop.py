@@ -20,6 +20,8 @@ def wait_for(app,predicate,timeout=3):
     assert predicate()
 
 
+# These fixtures inject an already-recording session and bypass initialize(); mark
+# the I/O owner prepared explicitly so stop/retry readiness matches production.
 def fake_controller(tmp_path,entered,release,fail=False):
     clock=FakeClock();backend=FakeBackend(clock);ctrl=SessionController(tmp_path,backend=backend,clock_factory=lambda:clock)
     polls=[];cues=[];ctrl.sound_player=cues.append;ctrl.feedback_root=tmp_path
@@ -36,8 +38,12 @@ def test_stop_feedback_precedes_blocked_io_and_stale_packets_cannot_revive_it(ap
     entered=threading.Event();release=threading.Event();ctrl,polls,cues=fake_controller(tmp_path/'data',entered,release)
     shell=TrayApp(tmp_path/'demo',demo=True);shell.demo_timer.stop();shell.preview_timer.stop();shell.controller=ctrl;shell.demo=False
     shell.current_area=lambda:(0,0,640,480);shell.icon_rect=lambda:QRect(0,0,24,24);shell.cursor_pos=lambda:QPoint(1,1)
-    worker=IoWorker(ctrl);thread=QThread();worker.moveToThread(thread);shell.command.connect(worker.command,Qt.QueuedConnection);worker.changed.connect(shell.apply_state)
+    worker=IoWorker(ctrl);worker.prepared=True;thread=QThread();worker.moveToThread(thread);shell.command.connect(worker.command,Qt.QueuedConnection);worker.changed.connect(shell.apply_state)
     seen=[];shell.command.connect(lambda name,value:seen.append(name));thread.start()
+    if route=='cancel':
+        from legamer.core.recording_profile import RecordingProfile
+        profile=RecordingProfile(tmp_path/'cancel.json')
+        ctrl.session.performance=profile
     old=ctrl.snapshot();shell.apply_state(old);shell.border.show()
     for overlay in shell.overlays:overlay.show()
     try:
@@ -47,20 +53,29 @@ def test_stop_feedback_precedes_blocked_io_and_stale_packets_cannot_revive_it(ap
         elif route=='side_button':
             shell.side_button=SimpleNamespace(poll=lambda mode:True);shell.side_button_tick();shell.side_button=None
         elif route=='phone':shell.phone_toggle.emit();app.processEvents()
-        else:shell.action('cancel')
+        else:shell.hotkey_command('cancel')
         assert shell.state.get('saving') and ctrl.stop_requested.is_set()
         assert not shell.border.isVisible() and all(not overlay.isVisible() for overlay in shell.overlays)
         assert '저장 중' in shell.tray.toolTip() and '저장 중' in shell.menu.items['toggle'].text() and not shell.menu.items['toggle'].isEnabled()
         from legamer.ui.icons import tray_icon
         assert shell.tray.icon().pixmap(24,24).toImage()==tray_icon('idle').pixmap(24,24).toImage()
-        wait_for(app,entered.is_set);assert not release.is_set() and cues==[]
+        during_save=[] if route=='cancel' else ['stop']
+        wait_for(app,entered.is_set);assert not release.is_set() and cues==during_save
         shell.apply_state(dict(old,black_frame_active=True));shell.border_tick()
         assert shell.state['saving'] and not shell.border.isVisible() and not overlays_wanted(shell.state)
         shell.toggle_record();shell.action('record');shell.action('save');shell.action('cancel');shell.phone_toggle.emit();app.processEvents()
         assert seen==['cancel' if route=='cancel' else 'save']
-        assert polls==[] and cues==[]
+        assert polls==[] and cues==during_save
         release.set();wait_for(app,lambda:not shell.state.get('saving'))
         assert shell.state['status']=='idle' and not shell.state['active'] and shell.menu.items['toggle'].isEnabled() and cues==['stop']
+        if route=='cancel':
+            import json
+            wait_for(app,profile.path.is_file)
+            stats=json.loads(profile.path.read_text())['stages']
+            total=stats['cancel_request_to_complete']['p50_ms']
+            queue=stats['cancel_request_to_worker']['p50_ms']
+            worker_ms=stats['cancel_worker_to_complete']['p50_ms']
+            assert queue>0 and worker_ms>0 and total==pytest.approx(queue+worker_ms)
     finally:
         release.set();thread.quit();assert thread.wait(10000)
         ctrl.stop(cue=False);shell.demo=True;shell.cleanup();app.processEvents()
@@ -69,11 +84,11 @@ def test_stop_feedback_precedes_blocked_io_and_stale_packets_cannot_revive_it(ap
 def test_saving_clears_on_io_error_and_reports_cause(app,tmp_path):
     entered=threading.Event();release=threading.Event();ctrl,_,cues=fake_controller(tmp_path/'data',entered,release,fail=True)
     shell=TrayApp(tmp_path/'demo',demo=True);shell.demo_timer.stop();shell.preview_timer.stop();shell.controller=ctrl;shell.demo=False
-    worker=IoWorker(ctrl);thread=QThread();worker.moveToThread(thread);shell.command.connect(worker.command,Qt.QueuedConnection);worker.changed.connect(shell.apply_state);thread.start();shell.apply_state(ctrl.snapshot())
+    worker=IoWorker(ctrl);worker.prepared=True;thread=QThread();worker.moveToThread(thread);shell.command.connect(worker.command,Qt.QueuedConnection);worker.changed.connect(shell.apply_state);thread.start();shell.apply_state(ctrl.snapshot())
     try:
         shell.action('save');assert shell.state['saving'];wait_for(app,entered.is_set)
         release.set();wait_for(app,lambda:shell.state['status']=='error' and not shell.state.get('saving'))
-        assert 'fixture save failure' in shell.state['error'] and not ctrl.stop_requested.is_set() and cues==[]
+        assert 'fixture save failure' in shell.state['error'] and not ctrl.stop_requested.is_set() and cues==['stop']
         assert shell.menu.items['toggle'].isEnabled() and not any(o.isVisible() for o in shell.overlays)
     finally:release.set();thread.quit();assert thread.wait(10000);shell.demo=True;shell.cleanup();app.processEvents()
 

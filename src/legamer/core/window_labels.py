@@ -67,6 +67,15 @@ def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='act
     coverage=max((f.get('input_observed_until_ns',start_ns) for f in frames),default=start_ns)
     end_reason=frames[-1].get('input_end_reason','partial_tick')
     rows=[];offset=0;past=0;held=[False]*n;supported=[False]*n;known=False;source='demo';epoch=-1
+    # A later frame in input order wins once it becomes available. Keep
+    # only frames that can win, including when timestamps arrive out of order.
+    candidates = []
+    for frame in reversed(frames):
+        available = frame['available_ns']
+        if not candidates or available < candidates[-1][0]:
+            candidates.append((available, frame))
+    frame = None
+
     def apply(r):
         nonlocal known,source,epoch,held,supported
         if r.kind=='input_state':
@@ -86,8 +95,8 @@ def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='act
         begin=offset
         while offset<len(raw) and raw[offset].occurred_ns<hi:offset+=1
         group=raw[begin:offset]
-        causal=[f for f in frames if f['available_ns']<=lo]
-        frame=causal[-1] if causal else None
+        while candidates and candidates[-1][0] <= lo:
+            _, frame = candidates.pop()
         reason=None;step=step_type(str(tick),tick*50)
         if not input_enabled:reason='capture_unlabeled';state_known=False
         elif not state_known:reason='unknown_initial_state'

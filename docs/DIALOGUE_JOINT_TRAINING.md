@@ -61,6 +61,11 @@ This is not a dialogue scheduler: callers decide cadence, cooldown and UI displa
 
 ## Checkpoints and CLI
 
+`--dialogue-targets` optionally selects a reviewed `targets.json` from
+[offline LLM augmentation](LLM_DIALOGUE_AUGMENTATION.md). It replaces only covered
+self/assistant reply spans, keeps original user instructions, and validates source
+provenance before training. Omit it for the existing original-label path.
+
 Joint checkpoints contain `learned`, `speak_gate`, `lora` and adapter config only;
 the 150M `lm.*` base is excluded. `load_joint_checkpoint` loads onto the same native
 LM and compatible policy architecture. It restores learned parameters, not optimizer
@@ -88,6 +93,11 @@ and execution import torch explicitly. Dialogue options are for labeled speech/c
 training; ordinary BC users should keep ratio 0 and omit reply timelines.
 
 ## Evidence limits
+
+Optional [speech-fill candidates](SPEECH_FILL.md) annotate long confirmed silence.
+Pending empty candidates omit SpeakGate/text supervision while retaining action
+loss; actual replies retain their labels. They do not generate dialogue or alter
+inference cadence.
 
 CPU tests check actual native streaming, gradient updates, byte masks, checkpoint
 reload, default-game parity and bounded generation. They do not establish Korean

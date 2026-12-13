@@ -112,3 +112,53 @@ def test_runtime_area_uses_valid_selected_hwnd_without_input(app,monkeypatch):
     runtime=SimpleNamespace(specs={'capture':SimpleNamespace(kwargs=dict(hwnd=12,pid=34))})
     assert inference_area(runtime)==(-800,10,800,600)
     runtime.specs['capture'].kwargs['pid']=99;assert inference_area(runtime) is None
+
+
+
+def test_inference_hud_coalesces_only_snapshot_display(app,monkeypatch):
+    import threading
+    from legamer.ui import inference_hud as mod
+    from legamer.core.codec import CHANNELS
+
+    def snapshot(sample,key):
+        return dict(kind='snapshot',sampled_ns=sample,held=[k==key for k in CHANNELS],
+                    motion=(sample,0),action_format='action-v1')
+
+    snapshots=[snapshot(i,'A' if i<64 else 'B') for i in range(1,65)]
+    first=[*snapshots,dict(kind='talk',text='first',at_ns=100),snapshot(63,'C'),
+           dict(kind='plan'),dict(kind='talk',text='second',at_ns=101)]
+    last=[snapshot(65,'C'),dict(kind='error'),snapshot(66,'D'),
+          dict(kind='closed',cleanup_confirmed=True)]
+    applied=[];hud_events=[];listener_events=[]
+    class TrackingHUD(mod.InferenceHUD):
+        def __init__(self,**options):
+            super().__init__(**options)
+            set_pressed=self.inputs.set_pressed
+            def apply(keys,stamp):
+                applied.append((keys,stamp))
+                set_pressed(keys,stamp)
+            monkeypatch.setattr(self.inputs,'set_pressed',apply)
+
+        def feed(self,event):
+            hud_events.append(event['kind'])
+            super().feed(event)
+
+    class Runtime:
+        stop_event=threading.Event()
+        processes={}
+        def __init__(self):
+            self.event_listener=listener_events.append
+            self.batches=iter((first,last))
+        def _drain(self):
+            for event in next(self.batches):
+                self.event_listener(event)
+                if event['kind']=='closed':self.stop_event.set()
+        def stop(self):return 'stopped'
+
+    monkeypatch.setattr(mod,'InferenceHUD',TrackingHUD)
+    runtime=Runtime()
+    assert mod.run_inference_hud(runtime,1)=='stopped'
+    assert applied==[({'B'},64)]
+    assert hud_events==['talk','plan','talk','snapshot','error','closed']
+    assert listener_events==first+last
+    assert runtime.event_listener==listener_events.append

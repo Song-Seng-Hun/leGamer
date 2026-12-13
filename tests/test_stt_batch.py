@@ -23,8 +23,80 @@ class VAD:
     def close(self):self.closed=True
 class STT:
     def __init__(self):self.clips=[];self.closed=False
-    def __call__(self,samples):self.clips.append(samples.copy());return [dict(start=-.1,end=2.,text=' 가자 ',confidence=.8,tags=['ko'])]
+    # Valid speech with small decoder rounding; large overruns are review cases.
+    def __call__(self,samples):self.clips.append(samples.copy());return [dict(start=-.02,end=len(samples)/16000+.02,text=' 가자 ',confidence=.8,tags=['ko'])]
     def close(self):self.closed=True
+
+
+def test_japanese_context_preset_cannot_reuse_legacy_stt_manifest(tmp_path):
+    episode(tmp_path,samples=np.full(32000,2000,dtype='<i2'))
+    run_batch(tmp_path,vad_factory=VAD,stt_factory=lambda *_:STT())
+    def backend(*args):
+        assert args[-1]=='ko-en-ja'
+        return STT()
+    with pytest.raises(ValueError,match='Japanese context mode mismatch'):
+        run_batch(tmp_path,language='ko-en-ja',vad_factory=VAD,stt_factory=backend)
+    run_batch(tmp_path,language='ko-en-ja',vad_factory=VAD,stt_factory=backend,overwrite=True)
+    path=tmp_path/'audio/e.stt.json'
+    manifest=json.loads(path.read_text(encoding='utf-8'))
+    assert manifest['language']=='ko-en-ja'
+    assert manifest.pop('japanese_context_version')==2
+    path.write_text(json.dumps(manifest),encoding='utf-8')
+    with pytest.raises(ValueError,match='Japanese context recipe mismatch'):
+        run_batch(tmp_path,language='ko-en-ja',vad_factory=VAD,stt_factory=backend)
+
+def test_mixed_language_batch_binds_tiny_to_probes_and_cache(tmp_path,monkeypatch):
+    episode(tmp_path,samples=np.full(32000,2000,dtype='<i2'))
+    cache=tmp_path/'models'
+    turbo=cache/'large-v3-turbo'
+    tiny=cache/'whisper-tiny-live'
+    for root in (turbo,tiny):
+        root.mkdir(parents=True)
+        for name in ('model.bin','config.json','tokenizer.json'):
+            (root/name).write_text(root.name+name)
+    calls=[]
+
+    class Model:
+        model=SimpleNamespace(is_multilingual=True)
+
+        def __init__(self,path,**opts):
+            self.path=Path(path)
+            calls.append(('load',self.path.name,opts['device']))
+
+        def detect_language(self,**kwargs):
+            calls.append(('detect',self.path.name))
+            return 'ko',1.,[('ko',1.)]
+
+        def transcribe(self,samples,**kwargs):
+            calls.append(('transcribe',self.path.name))
+            return [],None
+
+    fake=ModuleType('faster_whisper')
+    fake.WhisperModel=Model
+    utils=ModuleType('faster_whisper.utils')
+    utils.download_model=lambda *a,**k:pytest.fail('local checkpoints must not download')
+    vad=ModuleType('faster_whisper.vad')
+    vad.VadOptions=lambda **kw:kw
+    vad.get_speech_timestamps=lambda samples,*a:[dict(start=0,end=len(samples))]
+    monkeypatch.setitem(sys.modules,'faster_whisper',fake)
+    monkeypatch.setitem(sys.modules,'faster_whisper.utils',utils)
+    monkeypatch.setitem(sys.modules,'faster_whisper.vad',vad)
+    monkeypatch.setitem(sys.modules,'ctranslate2',ModuleType('ctranslate2'))
+    options=dict(model=str(turbo),cache_dir=cache,language='ko-en-ja',device='cpu',vad_factory=VAD)
+    run_batch(tmp_path,**options)
+    assert [call for call in calls if call[0]=='detect']==[('detect',tiny.name)]*2
+    assert [call for call in calls if call[0]=='transcribe']==[('transcribe',turbo.name)]*2
+    manifest=json.loads((tmp_path/'audio/e.stt.json').read_text(encoding='utf8'))
+    assert manifest['japanese_context_version']==3
+    assert set(manifest['japanese_probe_sha256'])=={'model.bin','config.json','tokenizer.json'}
+    calls.clear()
+    run_batch(tmp_path,**options)
+    assert calls==[]
+    (tiny/'model.bin').write_text('another detector')
+    with pytest.raises(ValueError,match='Japanese context recipe mismatch'):
+        run_batch(tmp_path,**options)
+    assert calls==[]
+
 
 def test_real_pcm_offset_clamp_goals_and_single_load(tmp_path):
     from legamer.dataset.voice_goals import read_episode_goals
@@ -86,6 +158,18 @@ def test_energy_rejects_short_sound_and_detects_speech():
     assert vad(audio,cfg)==[(11600,24560)]  # The half-filled20ms frame ends at1.26s, then275ms pad.
     assert vad(np.full(1600,.1,dtype=np.float32),cfg)==[]
 
+def test_energy_keeps_state_across_batches_and_uses_actual_tail_length():
+    vad=EnergyVAD()
+    start=1023*320
+    audio=np.zeros(start+637,dtype=np.float32)
+    audio[start:]=.015
+    cfg=VADConfig(min_speech_ms=39,min_silence_ms=1,speech_pad_ms=0)
+    assert vad(audio,cfg)==[(start,len(audio))]
+    tiny=np.full(17,.015,dtype=np.float32)
+    assert vad(tiny,VADConfig(min_speech_ms=1,speech_pad_ms=0))==[(0,17)]
+    assert vad(tiny[:0],cfg)==[]
+
+
 def test_failure_atomicity_cleanup_and_env_restore(tmp_path,monkeypatch):
     import legamer.tools.stt_batch as mod
     episode(tmp_path,samples=np.ones(32000,dtype='<i2'));vad=VAD();stt=STT();before=os.environ.get('HF_HOME')
@@ -94,6 +178,19 @@ def test_failure_atomicity_cleanup_and_env_restore(tmp_path,monkeypatch):
     with pytest.raises(OSError):run_batch(tmp_path,vad_factory=lambda:vad,stt_factory=lambda *a:stt)
     assert vad.closed and stt.closed and not list((tmp_path/'audio').glob('*.tmp')) and not (tmp_path/'audio/e.stt.json').exists()
     assert os.environ.get('HF_HOME')==before
+
+def test_audio_replaced_during_transcription_refuses_publication(tmp_path):
+    wav = episode(tmp_path, samples=np.ones(32000, dtype='<i2'))
+
+    class ReplacedAudio(STT):
+        def __call__(self, samples):
+            wav.write_bytes(wav.read_bytes() + b'changed')
+            return super().__call__(samples)
+
+    with pytest.raises(ValueError, match='source changed during transcription'):
+        run_batch(tmp_path, vad_factory=VAD, stt_factory=lambda *args: ReplacedAudio())
+    assert not (tmp_path / 'audio/e.stt.json').exists()
+
 
 def test_missing_dependency_actionable(tmp_path,monkeypatch):
     from legamer.tools.stt_batch import SileroVAD,FasterWhisperSTT,SenseVoiceSTT
@@ -119,7 +216,8 @@ def test_backend_adapters_only_local_and_tag_parsing(tmp_path,monkeypatch):
     fw.WhisperModel=make_fw;utils.download_model=lambda *a,**kw:(_ for _ in ()).throw(AssertionError('download must not run for explicit local model'))
     fun.AutoModel=lambda **kw:(calls.append(kw) or SimpleNamespace(generate=lambda **kw:[dict(text='<|ko|><|HAPPY|>안녕')]))
     monkeypatch.setitem(sys.modules,'faster_whisper',fw);monkeypatch.setitem(sys.modules,'faster_whisper.utils',utils);monkeypatch.setitem(sys.modules,'funasr',fun)
-    for name in ('model.bin','config.json','tokenizer.json','model.pt','config.yaml','tokens.json'):(tmp_path/name).touch()
+    # Official SenseVoiceSmall uses SentencePiece + CMVN assets, not tokens.json.
+    for name in ('model.bin','config.json','tokenizer.json','model.pt','config.yaml','configuration.json','am.mvn','chn_jpn_yue_eng_ko_spectok.bpe.model'):(tmp_path/name).touch()
     a=FasterWhisperSTT(str(tmp_path),'cpu',tmp_path,'ko');assert a(np.ones(1600))[0]['confidence']==pytest.approx(np.exp(-.5))
     b=SenseVoiceSTT(str(tmp_path),'cpu',tmp_path,'ko');assert b(np.ones(1600))[0]['tags']==['ko','HAPPY']
     assert calls[0][1]['local_files_only'] is True and calls[1]['trust_remote_code'] is False and calls[1]['disable_update'] is True

@@ -67,13 +67,26 @@ def test_curriculum_condition_dropout_stages():
     assert 25 <= empties <= 75
 
 
-def test_mixed_game_trainer_cpu_e2e_with_real_recorded_games(tmp_path):
+def test_mixed_game_trainer_cpu_e2e_with_real_recorded_games(tmp_path, monkeypatch):
     import torch
     from legamer.adapters.hnets import HNetBCPolicy
     from legamer.adapters.trainer import MixedGameTrainer
 
-    _record_dummy_game(resolve_game_folder(tmp_path, 'GameOne.exe'), seed_offset=101)
-    _record_dummy_game(resolve_game_folder(tmp_path, 'GameTwo.exe'), seed_offset=202)
+    from collections import Counter
+    from legamer.dataset.mixed import MixedGameDataset
+    from legamer.dataset.window import LeGamerWindowDataset
+
+    paths = [
+        _record_dummy_game(resolve_game_folder(tmp_path, 'GameOne.exe'), seed_offset=101),
+        _record_dummy_game(resolve_game_folder(tmp_path, 'GameTwo.exe'), seed_offset=202),
+    ]
+    info_reads = Counter()
+    read_text = Path.read_text
+
+    def count_info(path, *args, **kwargs):
+        if path.name == 'info.json':
+            info_reads[path] += 1
+        return read_text(path, *args, **kwargs)
 
     setup = runpy.run_path(str(Path(__file__).with_name('test_step6b_memory_goal.py')))['setup_policy']
     base, _ = setup()
@@ -81,16 +94,37 @@ def test_mixed_game_trainer_cpu_e2e_with_real_recorded_games(tmp_path):
     assert policy.vision_backend == 'hit_learned'
 
     lm_before = {k: v.detach().clone() for k, v in policy.lm.state_dict().items()}
-    trainer = MixedGameTrainer(
-        policy,
-        tmp_path,
-        stage='instruct',
-        weighting='equal',
-        keep_idle_ratio=0.1,
-        recon_weight=0.1,
-        lr=1e-3,
-        seed=7,
-    )
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'read_text', count_info)
+        trainer = MixedGameTrainer(
+            policy,
+            tmp_path,
+            stage='instruct',
+            weighting='equal',
+            keep_idle_ratio=0.1,
+            recon_weight=0.1,
+            lr=1e-3,
+            seed=7,
+        )
+    assert info_reads == Counter(path/'meta/info.json' for path in paths)
+
+    standalone = MixedGameDataset(tmp_path, keep_idle_ratio=0.1, seed=7, _training_index=True)
+    assert trainer.mixed.sample_batch(32, np.random.default_rng(123)) == standalone.sample_batch(
+        32, np.random.default_rng(123))
+    for dataset in trainer.datasets.values():
+        separate = LeGamerWindowDataset(
+            dataset.root, split='train', seed=7, horizon=dataset.horizon,
+            frame_stack=dataset.assembler.frame_stack, frame_size=dataset.assembler.frame_size or (256, 256),
+        )
+        assert dataset.index == separate.index
+        np.testing.assert_array_equal(dataset[0]['images'], separate[0]['images'])
+        assert dataset[0]['target_steps'] == separate[0]['target_steps']
+
+    with pytest.raises(FileNotFoundError):
+        LeGamerWindowDataset(tmp_path/'missing', split='train')
+    with pytest.raises(ValueError, match='action format mismatch'):
+        LeGamerWindowDataset(paths[0], split='train', action_format='action-v2')
+
     history = trainer.train_steps(4)
     assert len(history) == 4
     for row in history:

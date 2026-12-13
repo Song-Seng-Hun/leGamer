@@ -12,7 +12,8 @@ import unicodedata
 import numpy as np
 import pyarrow.parquet as pq
 from ..core.codec import ActionStep, MOTION
-from .replay import list_episodes
+from .action_labels import decode_training_label
+from .replay import _ArrowRows,_episode_markers,_read_verified_signals
 
 NEUTRAL_MOTION_BIN = MOTION.quantize(0.0)
 
@@ -77,21 +78,12 @@ class IdleFilterResult:
     idle_kept: int
 
 
-def _read_action(raw_action,action_format,index):
-    if action_format=='action-v2':
-        from ..core.action_v2 import decode_label
-        return decode_label(raw_action)[0]
-    data=json.loads(raw_action)
-    return ActionStep(step_id=str(data.get('step_id',index)),offset_ms=int(data.get('offset_ms',0)),
-        dx=int(data.get('dx',NEUTRAL_MOTION_BIN)),dy=int(data.get('dy',NEUTRAL_MOTION_BIN)),
-        wheel_y=int(data.get('wheel_y',0)),commands=tuple(int(c) for c in data.get('commands',(0,)*63)),text=data.get('text'))
-
-
-def filter_idle_ticks(signal_rows, *, keep_idle_ratio=0.05, rng=None, action_format='action-v1'):
+def filter_idle_ticks(signal_rows, *, keep_idle_ratio=0.05, rng=None, action_format='action-v1', _on_keep=None):
     """Keep 100% of active supervised ticks and sample keep_idle_ratio of pure-idle ticks.
 
     Follows the Lumine-1 ~95% idle filtering rule while retaining intentional waiting
     samples so the policy can still abstain/wait when appropriate.
+    The internal callback consumes each retained row and its decoded action.
     """
     if not (0.0 <= keep_idle_ratio <= 1.0) or not math.isfinite(keep_idle_ratio):
         raise ValueError('keep_idle_ratio must be in [0, 1]')
@@ -105,36 +97,40 @@ def filter_idle_ticks(signal_rows, *, keep_idle_ratio=0.05, rng=None, action_for
         if not row.get('loss_mask', False):
             continue
         if row.get('action_format','action-v1')!=action_format:raise ValueError('idle filter action format mismatch')
-        raw_action = row.get('action_json')
-        if not raw_action:
-            continue
+        step, _ = decode_training_label(row.get('action_json'), action_format)
         total_valid += 1
-        step = _read_action(raw_action,action_format,idx)
-        if is_active_action(step):
+        active = is_active_action(step)
+        if active:
             active_count += 1
-            kept.append(idx)
         else:
             idle_total += 1
-            if keep_idle_ratio >= 1.0 or (keep_idle_ratio > 0.0 and float(generator.random()) < keep_idle_ratio):
-                idle_kept += 1
-                kept.append(idx)
+            if not (keep_idle_ratio >= 1.0 or (keep_idle_ratio > 0.0 and float(generator.random()) < keep_idle_ratio)):
+                continue
+            idle_kept += 1
+        kept.append(idx)
+        if _on_keep is not None:
+            _on_keep(row, step, active)
     return IdleFilterResult(tuple(kept), total_valid, active_count, idle_total, idle_kept)
 
 
 def discover_game_roots(base_root):
     """Discover per-game dataset folders under base_root that contain committed episodes."""
+    return {game:root for game,root,_ in _discover_games(base_root)}
+
+
+def _discover_games(base_root, *, marker_reader=None):
     root = Path(base_root).resolve()
     if not root.is_dir():
-        return {}
-    found = {}
-    if (root / 'meta' / 'episodes').is_dir() and list_episodes(root):
-        found[root.name] = root
-        return found
+        return
+    markers=list(_episode_markers(root, marker_reader=marker_reader))
+    if markers:
+        yield root.name,root,markers
+        return
     for child in sorted(root.iterdir()):
         if child.is_dir() and (child / 'meta' / 'episodes').is_dir():
-            if list_episodes(child):
-                found[child.name] = child
-    return found
+            markers=list(_episode_markers(child, marker_reader=marker_reader))
+            if markers:
+                yield child.name,child,markers
 
 
 @dataclass(frozen=True)
@@ -150,6 +146,15 @@ class TickReference:
     is_active: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _TrainingTickReference:
+    game: str
+    root: Path
+    episode_id: str
+    tick_index: int
+    decision_ns: int
+
+
 class MixedGameDataset:
     """Balanced multi-game dataset blender with idle filtering and profile preservation.
 
@@ -159,51 +164,70 @@ class MixedGameDataset:
       - 'proportional': probability proportional to raw tick count.
       - dict[str, float]: explicit per-game weights.
     """
-    def __init__(self, game_roots, *, keep_idle_ratio=0.05, weighting='equal', seed=0, allowed_profiles=None, action_format='action-v1'):
+    def __init__(self, game_roots, *, keep_idle_ratio=0.05, weighting='equal', seed=0, allowed_profiles=None, action_format='action-v1', _training_index=False, _window_split=None):
         if action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
         self.action_format=action_format
         if isinstance(game_roots, (str, Path)):
-            game_roots = discover_game_roots(game_roots)
-        if not isinstance(game_roots, dict) or not game_roots:
+            games=list(_discover_games(game_roots))
+        elif isinstance(game_roots,dict):
+            games=[(game,Path(path).resolve(),None) for game,path in sorted(game_roots.items())]
+        else:
+            games=[]
+        if not games:
             raise ValueError('MixedGameDataset requires a non-empty mapping of game -> dataset_root')
         self.keep_idle_ratio = keep_idle_ratio
         self.allowed_profiles = set(allowed_profiles) if allowed_profiles is not None else None
         self.games = {}
         self.stats = {}
+        self._window_inputs = {}
         filter_rng = np.random.default_rng(seed)
 
-        for game, path in sorted(game_roots.items()):
-            root = Path(path).resolve()
+        for game,root,markers in games:
+            root=root.resolve()
             info_path = root / 'meta' / 'info.json'
-            info = json.loads(info_path.read_text(encoding='utf-8')) if info_path.is_file() else {}
+            has_info = info_path.is_file()
+            info = json.loads(info_path.read_text(encoding='utf-8')) if has_info else {}
             if info.get('action_format','action-v1')!=action_format:raise ValueError('mixed dataset action format mismatch')
             profile = str(info.get('profile', 'ui_client_px'))
             if self.allowed_profiles is not None and profile not in self.allowed_profiles:
                 continue
             refs = []
+            window_inputs=[]
             totals = dict(episodes=0, total_valid=0, active=0, idle_total=0, idle_kept=0)
-            for eid in list_episodes(root):
+            for eid,marker in markers if markers is not None else _episode_markers(root):
                 sig_path = root / 'signals' / f'{eid}.parquet'
-                if not sig_path.is_file():
-                    continue
-                rows = pq.read_table(sig_path).to_pylist()
-                res = filter_idle_ticks(rows, keep_idle_ratio=keep_idle_ratio, rng=filter_rng,action_format=action_format)
+                exists=sig_path.is_file()
+                shared=None
+                meta = json.loads(marker['meta_json']) if _window_split is not None else None
+                if _window_split is not None and meta['split'] == _window_split:
+                    if exists:shared=_read_verified_signals(root,eid,marker)
+                    window_inputs.append((eid, marker, meta, shared))
+                if not exists:continue
+                rows=_ArrowRows(shared[0] if shared is not None else pq.read_table(sig_path))
+                def add_reference(row, step, active):
+                    tick_index = int(row['tick_index'])
+                    decision_ns = int(row['decision_ns'])
+                    if _training_index:
+                        refs.append(_TrainingTickReference(game, root, eid, tick_index, decision_ns))
+                    else:
+                        refs.append(TickReference(
+                            game=game, root=root, profile=profile, episode_id=eid,
+                            tick_index=tick_index, decision_ns=decision_ns,
+                            frame_id=row.get('frame_id'), action=step, is_active=active,
+                        ))
+
+                res = filter_idle_ticks(rows, keep_idle_ratio=keep_idle_ratio, rng=filter_rng,
+                                        action_format=action_format, _on_keep=add_reference)
                 totals['episodes'] += 1
                 totals['total_valid'] += res.total_valid
                 totals['active'] += res.active_count
                 totals['idle_total'] += res.idle_total
                 totals['idle_kept'] += res.idle_kept
-                for idx in res.kept_indices:
-                    r = rows[idx]
-                    step = _read_action(r['action_json'],action_format,idx)
-                    refs.append(TickReference(
-                        game=game, root=root, profile=profile, episode_id=eid,
-                        tick_index=int(r['tick_index']), decision_ns=int(r['decision_ns']),
-                        frame_id=r.get('frame_id'), action=step, is_active=is_active_action(step),
-                    ))
             if refs:
                 self.games[game] = refs
                 self.stats[game] = dict(profile=profile, kept=len(refs), **totals)
+                if _window_split is not None:
+                    self._window_inputs[game] = (info if has_info else None, window_inputs)
 
         if not self.games:
             raise ValueError('no supervised ticks available across game_roots')
@@ -233,7 +257,7 @@ class MixedGameDataset:
         raise ValueError(f'unknown weighting mode: {weighting}')
 
     def sample(self, rng):
-        """Sample one TickReference using balanced per-game probabilities."""
+        """Sample one reference using balanced per-game probabilities."""
         game_idx = int(rng.choice(len(self.game_names), p=self.probabilities))
         refs = self.games[self.game_names[game_idx]]
         return refs[int(rng.integers(len(refs)))]

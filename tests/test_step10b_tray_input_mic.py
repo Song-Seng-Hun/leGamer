@@ -64,7 +64,7 @@ def test_monitor_native_parser_bounds_injection_geometry_and_headless_guard(monk
 @pytest.mark.parametrize('kind',['window','monitor'])
 def test_controller_records_supervised_ticks_and_both_loaders(tmp_path,kind):
     root=tmp_path/kind;ctrl,c,b,observers=controller(root,kind);ctrl.start();o=observers[0]
-    assert o.starts==1 and o.monitor_mode==(kind=='monitor') and ctrl.snapshot()['input_recording']
+    assert o.starts==1 and o.monitor_mode is True and ctrl.snapshot()['input_recording']
     frames(ctrl,c,o);ctrl.stop();assert o.closed and o.closes>=1 and not ctrl.snapshot()['input_recording']
     eid=list_episodes(root)[0];replay=ReplayEnv(root,eid);metadata=json.loads(replay.marker['capture_json']);info=json.loads((root/'meta/info.json').read_text())
     assert metadata['supervised_input_enabled'] and info['schema_version']=='0.4'

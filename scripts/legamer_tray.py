@@ -14,14 +14,20 @@ def main():
     parser.add_argument('--motion-profile',choices=['UI_PIXEL','GAME_RAW_COUNTS'],default='UI_PIXEL')
     parser.add_argument('--motion-range',type=float,default=8192.,help='explicit physical pixels or raw counts per axis, stored in v2 recipe')
     parser.add_argument('--no-input-capture',action='store_true',help='screen-only recording; disable supervised keyboard/mouse labels')
-    parser.add_argument('--record-audio',action='store_true',help='Opt-in microphone FLAC sidecars; no STT/GPU while recording')
+    parser.add_argument('--record-audio',action='store_true',help='Opt-in microphone FLAC sidecars; CPU-only transient subtitle preview')
+    parser.add_argument('--no-live-subtitles',action='store_true',help='disable CPU tiny microphone preview; inference text unchanged')
+    parser.add_argument('--live-subtitle-model',type=Path,default=Path('E:/AI-Assets/stt_models/whisper-tiny-live'),help='provisioned local multilingual tiny model; never downloaded while recording')
     parser.add_argument('--good-hotkey',default='Ctrl+Alt+F9',help='quality mark; empty string disables')
     parser.add_argument('--mistake-hotkey',default='Ctrl+Alt+F10',help='quality mark; empty string disables')
     from legamer.runtime.feedback_bridge import ANTI_CHEAT_NOTICE
     parser.add_argument('--feedback-bridge-port',type=int,help='opt-in loopback UDP mod bridge. '+ANTI_CHEAT_NOTICE)
     parser.add_argument('--quit-after',type=float)
     parser.add_argument('--preview-empty-subtitle',action='store_true',help='export the preview with no live subtitle')
+    parser.add_argument("--profile-recording",action="store_true",help="record stage timings to <dataset>/performance/<session>.json; no extra screen/audio capture")
     args=parser.parse_args()
+    if args.profile_recording:
+        import os
+        os.environ["LEGAMER_CAPTURE_PROFILE"]="1"
     if args.action_format=='action-v2' and args.no_input_capture:parser.error('v2 requires input capture')
     if args.action_format=='action-v1' and args.motion_profile!='UI_PIXEL':parser.error('raw counts require v2')
     if args.max_long_side is None:args.max_long_side=768
@@ -43,7 +49,7 @@ def main():
         print(ANTI_CHEAT_NOTICE,file=sys.stderr)
         bridge=LoopbackFeedbackBridge(port=args.feedback_bridge_port)
     application=QApplication(sys.argv[:1]);shell=TrayApp(args.output_dir,demo=args.demo_hud,
-        max_long_side=None if args.max_long_side<=0 else args.max_long_side,auto_game_dir=not args.no_auto_game_dir,good_hotkey=args.good_hotkey,mistake_hotkey=args.mistake_hotkey,feedback_bridge=bridge,record_audio=args.record_audio,capture_input=not args.no_input_capture,game_name=args.game_name,action_format=args.action_format,motion=motion)
+        max_long_side=None if args.max_long_side<=0 else args.max_long_side,auto_game_dir=not args.no_auto_game_dir,good_hotkey=args.good_hotkey,mistake_hotkey=args.mistake_hotkey,feedback_bridge=bridge,record_audio=args.record_audio,capture_input=not args.no_input_capture,game_name=args.game_name,action_format=args.action_format,motion=motion,live_subtitles=not args.no_live_subtitles,live_subtitle_model=args.live_subtitle_model)
     if args.export_preview:
         args.export_preview.parent.mkdir(parents=True,exist_ok=True)
         extra={'subtitle_text':''} if args.preview_empty_subtitle else {}

@@ -1,13 +1,14 @@
-"""Record start/stop chimes synthesized in memory (stdlib only): start rises D5 -> A5 (280 ms), stop falls G5 -> D5 (300 ms), loud enough to notice mid-game.
-Kept out of the recording by order, not by filtering: SessionController plays `start` to the end before the mic
-opens and `stop` only after the mic and segment are closed. leGamer's own output is outside the per-process
-game-audio loopback, so game_audio/ never hears either."""
+"""Record start/stop chimes synthesized in memory (stdlib only): start rises D5 -> A5 (110 ms), stop falls G5 -> D5 (110 ms), loud enough to notice mid-game.
+The start cue ends before microphone capture starts. The stop cue acknowledges
+capture stopping after the mic has stopped, while committed video/audio finish
+saving. Game audio loopback records only the selected process.
+"""
 import functools,io,math,os,struct,threading,wave
 
 RATE=44100
 LEVEL=.6                      # peak as a share of full scale: loud enough to catch while absorbed in a game
 FADE_S=.008
-NOTES={'start':((587.33,.14),(880.,.14)),'stop':((783.99,.15),(587.33,.15))}   # (Hz, seconds) per note
+NOTES={'start':((587.33,.055),(880.,.055)),'stop':((783.99,.055),(587.33,.055))}   # (Hz, seconds) per note
 
 def _note(freq,seconds):
     """Sine with a soft octave overtone; 8 ms fades so the note edges do not click."""

@@ -11,12 +11,12 @@ import shutil
 import subprocess
 import tarfile
 
-import pyarrow.parquet as pq
 from ..core.codec import CHANNELS, RawEvent, compile_raw_events, ActionStep
 from ..core.schema import RawInputEvent
 from .mixed import aspect_fit_even, resolve_game_folder, is_active_action
 from .recorder import digest
-from .video import ffmpeg_path
+from .replay import _episode_markers
+from .video import ffmpeg_path, _read_rgb_frame, _video_process
 from .video_import import _VideoSegment
 
 PROFILE = 'game_raw_counts'
@@ -149,18 +149,16 @@ class _LumineSegment(_VideoSegment):
 
 def _decode_causal(path, exe, width, height, frames):
     """Sample source frames at or before 20Hz ticks (no future-looking fps filter)."""
-    import numpy as np
     probe = str(Path(exe).with_name('ffprobe'+Path(exe).suffix))
-    times = subprocess.Popen([probe,'-v','error','-select_streams','v:0','-show_entries',
-                              'frame=best_effort_timestamp_time:frame_side_data=',
-                              '-of','default=noprint_wrappers=1:nokey=1',str(path)],
-                             stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
-    decoder = subprocess.Popen([exe,'-hide_banner','-loglevel','error','-nostdin','-threads','1',
-                                '-i',str(path),'-map','0:v:0','-vf',f'scale={width}:{height}',
-                                '-fps_mode','passthrough','-an','-f','rawvideo','-pix_fmt','rgb24',
-                                '-threads','1','pipe:1'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    probe_args = [probe,'-v','error','-select_streams','v:0','-show_entries',
+                  'frame=best_effort_timestamp_time:frame_side_data=',
+                  '-of','default=noprint_wrappers=1:nokey=1',str(path)]
+    decode_args = [exe,'-hide_banner','-loglevel','error','-nostdin','-threads','1',
+                   '-i',str(path),'-map','0:v:0','-vf',f'scale={width}:{height}',
+                   '-fps_mode','passthrough','-an','-f','rawvideo','-pix_fmt','rgb24',
+                   '-threads','1','pipe:1']
     previous = None; tick = 0; last_ns = -1; origin = None
-    try:
+    with _video_process(probe_args, text=True) as times, _video_process(decode_args) as decoder:
         for line in times.stdout:
             if not line.strip():continue
             timestamp = float(line.strip())
@@ -170,17 +168,15 @@ def _decode_causal(path, exe, width, height, frames):
             if at < last_ns:
                 raise ValueError('non-monotonic video PTS')
             last_ns = at
-            payload = bytearray(); size=width*height*3
-            while len(payload)<size:
-                block=decoder.stdout.read(size-len(payload))
-                if not block:raise ValueError('truncated decoded source')
-                payload.extend(block)
+            frame = _read_rgb_frame(decoder.stdout, width, height, truncated='truncated decoded source')
+            if frame is None:
+                raise ValueError('truncated decoded source')
             while tick < frames and tick*TICK < at and previous is not None:
                 yield previous
                 tick += 1
             if tick >= frames:
                 return
-            previous = np.frombuffer(payload,dtype=np.uint8).reshape(height,width,3).copy()
+            previous = frame.copy()
             if at == tick*TICK:
                 yield previous
                 tick += 1
@@ -189,14 +185,18 @@ def _decode_causal(path, exe, width, height, frames):
             while tick < frames:
                 yield previous
                 tick += 1
-    finally:
-        for process in (times,decoder):
-            process.stdout.close()
-            if process.poll() is None:process.kill()
-            process.wait(timeout=10)
 
 
-def _convert_clip(video, event_path, root, exe, provenance, segment_ticks, max_seconds, skip_existing):
+def _committed_segments(root):
+    clips = {}
+    for eid, marker in _episode_markers(root):
+        provenance = json.loads(marker.get('lumine2_json') or '{}')
+        if 'clip_id' in provenance:
+            clips.setdefault(provenance['clip_id'], {})[provenance['start_tick']] = eid
+    return clips
+
+
+def _convert_clip(video, event_path, root, exe, provenance, segment_ticks, max_seconds, existing):
     probe = Path(exe).with_name('ffprobe' + Path(exe).suffix)
     result = subprocess.run([str(probe), '-v', 'error', '-select_streams', 'v:0', '-show_entries',
                              'stream=width,height,duration:format=duration', '-of', 'json', str(video)],
@@ -218,20 +218,23 @@ def _convert_clip(video, event_path, root, exe, provenance, segment_ticks, max_s
     iterator = iter(read_events(event_path)); upcoming = next(iterator, None)
     held = [False]*63; unknown = set(); cursor = None
     labels = []; segment = None; episodes = []; stats = dict(ticks=0, active=0, idle=0, masked=0, unmapped_vk_count=0)
-    existing = {}
-    for marker in (root/'meta/episodes').glob('*.parquet'):
-        item = pq.read_table(marker).to_pylist()[0]
-        prov = json.loads(item.get('lumine2_json') or '{}')
-        if prov.get('clip_id') == provenance['clip_id']:
-            existing[prov['start_tick']] = item['episode_id']
     def start(index):
         nonlocal segment, labels
         labels = []
-        if skip_existing and index in existing:
+        if existing is not None and index in existing:
             segment = None
         else:
             segment = _LumineSegment(root, ffmpeg=exe, width=width, height=height,
                                      provenance=dict(provenance, start_tick=index), labels=labels)
+    def finish():
+        nonlocal segment
+        segment.end_held = tuple(held)
+        eid = segment.finalize()
+        if existing is not None:
+            existing[segment.provenance['start_tick']] = eid
+        episodes.append(eid)
+        segment = None
+
     def append(image, cursor_value):
         if segment is not None:
             segment.append(image)
@@ -241,12 +244,13 @@ def _convert_clip(video, event_path, root, exe, provenance, segment_ticks, max_s
             begin = segment.frames[-2]['event_stop'] if len(segment.frames)>1 else 0
             row.update(event_begin=begin, event_stop=len(segment.raw))
     start(0)
+    frames = _decode_causal(video, exe, width, height, ticks+1)
     try:
-        for tick, image in enumerate(_decode_causal(video, exe, width, height, ticks+1)):
+        for tick, image in enumerate(frames):
             if tick and tick % segment_ticks == 0:
                 append(image, cursor)
                 if segment is not None:
-                    segment.end_held = tuple(held); episodes.append(segment.finalize()); segment = None
+                    finish()
                 else:
                     episodes.append(existing[tick-segment_ticks])
                 if tick == ticks:
@@ -323,12 +327,15 @@ def _convert_clip(video, event_path, root, exe, provenance, segment_ticks, max_s
             stats['ticks'] += 1
             stats['masked' if reason else 'active' if is_active_action(step) else 'idle'] += 1
         if segment is not None:
-            segment.end_held = tuple(held); episodes.append(segment.finalize()); segment = None
+            finish()
         elif labels:
             episodes.append(existing[(ticks//segment_ticks)*segment_ticks])
     finally:
-        iterator.close()
-        if segment is not None: segment.close()
+        try:
+            frames.close()
+        finally:
+            iterator.close()
+            if segment is not None: segment.close()
     return dict(episodes=episodes, width=width, height=height, all_events_consumed=upcoming is None, **stats)
 
 
@@ -355,6 +362,7 @@ def import_lumine2(source, output_dir, *, game_name=None, max_long_side=768, fps
     if not shards: shards = [source]
     summary = dict(converted_clips=0, skipped_clips=0, committed_segments=0, ticks=0,
                    active=0, idle=0, masked=0, unmapped_vk_count=0, roots=[])
+    committed_by_root = {}
     for shard in shards:
         pairs = list(_pairs(shard))  # Headers/paths only, never media contents.
         if not pairs: raise ValueError('no Lumine2 pairs')
@@ -382,7 +390,12 @@ def import_lumine2(source, output_dir, *, game_name=None, max_long_side=768, fps
                             for eid in saved['episodes']:ReplayEnv(root,eid,ffmpeg=exe)
                         complete = complete and saved['all_events_consumed']
                         summary['skipped_clips'] += 1; continue
-                result = _convert_clip(local_video, local_events, root, exe, prov, round(segment_seconds*20), max_seconds_per_clip, skip_existing)
+                existing = None
+                if skip_existing:
+                    if root not in committed_by_root:
+                        committed_by_root[root] = _committed_segments(root)
+                    existing = committed_by_root[root].setdefault(clip_id, {})
+                result = _convert_clip(local_video, local_events, root, exe, prov, round(segment_seconds*20), max_seconds_per_clip, existing)
                 complete = complete and result['all_events_consumed']
                 receipt.parent.mkdir(parents=True, exist_ok=True)
                 temp = receipt.with_suffix('.tmp'); temp.write_text(json.dumps(result),encoding='utf8'); os.replace(temp,receipt)

@@ -137,6 +137,49 @@ def test_v2_checkpoint_envelope_roundtrip_cross_format_and_motion(tmp_path):
     with pytest.raises(ValueError,match='v2 RL actor score'):finetune_bc_policy_rl(p,tmp_path,out_dir=tmp_path/'unsupported')
 
 
+@pytest.mark.parametrize('mode',['v1','haru-v2','platon'])
+def test_checkpoint_tensors_are_validated_before_any_weights_are_loaded(mode):
+    import torch
+
+    if mode=='v1':
+        from test_unified_haru import policy as factory
+    elif mode=='platon':
+        from test_align3 import make_policy as factory
+    else:
+        factory=make_policy
+    policy=factory()
+    policy.training_capabilities=(True,)*112
+    tensors=policy.learned_state_dict()
+    first,target=[key for key,value in tensors.items() if value.is_floating_point() and value.numel()>1][:2]
+    old_first=tensors[first].clone()
+    old_lm=next(policy.lm.parameters()).detach().clone()
+    reset_count=policy.reset_count
+    changed=dict(tensors)
+    changed[first]=old_first+1
+    frozen_key=next(key for key in policy.state_dict() if key.endswith('lm.embed.weight'))
+    assert frozen_key not in tensors
+    bad=[
+        dict(changed,**{frozen_key:old_lm}),
+        {key:value for key,value in changed.items() if key!=target},
+        dict(changed,**{target:tensors[target].flatten()[:0]}),
+        dict(changed,**{target:torch.full_like(tensors[target],float('nan'))}),
+    ]
+    wrong_dtype=dict(changed,**{target:tensors[target].double()})
+    if mode!='v1':
+        bad.append(wrong_dtype)
+    for weights in bad:
+        with pytest.raises(ValueError,match='checkpoint .*mismatch'):
+            policy.load_policy_checkpoint(policy.checkpoint_payload(weights))
+        assert torch.equal(policy.state_dict()[first],old_first)
+        assert torch.equal(next(policy.lm.parameters()),old_lm)
+        assert policy.reset_count==reset_count
+
+    policy.load_policy_checkpoint(policy.checkpoint_payload(wrong_dtype if mode=='v1' else changed))
+    assert torch.equal(policy.state_dict()[first],old_first+1)
+    assert torch.equal(next(policy.lm.parameters()),old_lm)
+    assert policy.reset_count>reset_count
+
+
 def test_record_to_mixed_trainer_v2_observation_caps_stay_separate(tmp_path):
     from legamer.capture.session import CaptureSession
     from legamer.capture.input_observer import BufferedInputObserver

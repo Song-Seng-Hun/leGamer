@@ -43,6 +43,12 @@ class MonitorInfo:
     def height(self):return self.bottom-self.top
 
 
+def _monitor_capture_state(monitor, *, cursor_x=None, cursor_y=None, cursor_visible=False):
+    return WindowState(monitor.handle, os.getpid(), width=monitor.width, height=monitor.height,
+                       origin_x=monitor.left, origin_y=monitor.top,
+                       cursor_x=cursor_x, cursor_y=cursor_y, cursor_visible=cursor_visible)
+
+
 def leftmost_monitor(monitors):
     """Leftmost by virtual-screen x (a monitor left of the primary has negative x); ties go to the upper one."""
     if not monitors:raise ValueError('no monitor found')
@@ -108,9 +114,9 @@ class MonitorBackend:
             monitor=self._info(handle)
             if monitor is None:return WindowState(handle,0,valid=False)
             ci=self.CursorInfo();ci.cbSize=C.sizeof(ci);cursor=bool(self.u.GetCursorInfo(C.byref(ci)))
-        return WindowState(handle,os.getpid(),width=monitor.width,height=monitor.height,origin_x=monitor.left,origin_y=monitor.top,
-            cursor_x=ci.ptScreenPos.x if cursor else None,cursor_y=ci.ptScreenPos.y if cursor else None,
-            cursor_visible=bool(cursor and ci.flags&1))
+        return _monitor_capture_state(monitor, cursor_x=ci.ptScreenPos.x if cursor else None,
+                                      cursor_y=ci.ptScreenPos.y if cursor else None,
+                                      cursor_visible=bool(cursor and ci.flags&1))
 
     def capture_client(self,state):
         current=self.status(state.hwnd)

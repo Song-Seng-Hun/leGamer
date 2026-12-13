@@ -56,6 +56,49 @@ def test_roi_and_stub_embedding_feedback_cooldown_originals(tmp_path):
     assert {r['reward'] for r in read_episode_feedback(root,eid)}=={1.,-2.}
 
 
+def test_dataset_grading_reuses_references_without_sharing_episode_cooldown(tmp_path):
+    from legamer.adapters.auto_grader import grade_dataset_offline
+    from test_step9f_quality_feedback import record
+
+    class CountingEmbedder(StubEmbedder):
+        def __init__(self):
+            super().__init__()
+            self.text_batches, self.image_batches = [], []
+
+        def embed_images(self, frames):
+            self.image_batches.append(len(frames))
+            return super().embed_images(frames)
+
+        def embed_texts(self, texts):
+            self.text_batches.append(tuple(texts))
+            return super().embed_texts(texts)
+
+    root = tmp_path/'data'
+    episodes = sorted([record(root), record(root)])
+    patch = np.zeros((3, 32, 32), np.uint8)
+    rules = [GradeRule('win', prompts=('victory',), reference_patches=(patch, patch),
+                       threshold=.9, reward=1., outcome='win', cooldown_ms=100_000)]
+    baseline = CountingEmbedder()
+    expected = [grade_episode_offline(root, eid, rules, embedder=baseline, sample_stride=1)
+                for eid in episodes]
+    expected_feedback = [read_episode_feedback(root, eid) for eid in episodes]
+    for eid in episodes:
+        (root/'feedback'/f'{eid}.parquet').unlink()
+
+    embedder = CountingEmbedder()
+    result = grade_dataset_offline(root, rules, embedder=embedder, sample_stride=1)
+    assert result['details'] == expected and result['events'] == 2
+    assert [read_episode_feedback(root, eid) for eid in episodes] == expected_feedback
+    assert baseline.text_batches == [('victory',)] * 2
+    assert embedder.text_batches == [('victory',)]
+    assert baseline.image_batches.count(2) == 2 and embedder.image_batches.count(2) == 1
+    assert embedder.image_batches.count(1) == sum(row['sampled_frames'] for row in expected)
+
+    again = grade_dataset_offline(root, rules, embedder=embedder, sample_stride=1)
+    assert all(row['matched_events'] == 1 and row['added_events'] == 0 for row in again['details'])
+    assert embedder.text_batches == [('victory',)] * 2 and embedder.image_batches.count(2) == 2
+
+
 def test_embeddinggemma_loader_offline_masked_pool_contract(monkeypatch):
     import torch
     from legamer.adapters.auto_grader import EmbeddingGemma2Embedder

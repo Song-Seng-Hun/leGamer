@@ -63,3 +63,22 @@ H-nets, Qwen/Gemma teacher weights, game videos, datasets and distillation outpu
 have separate terms. License acknowledgements in tools record a user's decision;
 they do not grant rights or verify those external terms. No pretrained weights,
 FFmpeg executable or third-party Qt binary is bundled in the tracked repository.
+
+
+## PCM16 audio codec
+
+Capture/UI extras use SoundFile and a separately replaceable libsndfile shared
+library. SoundFile has BSD-3-Clause terms; libsndfile uses LGPL-2.1-or-later.
+Preserved texts: LICENSES/SoundFile-BSD-3-Clause.txt and
+LICENSES/libsndfile-LGPL-2.1.txt (copied from installed SoundFile0.13.0).
+No third-party binary is added to this repository. Keep these packages/shared
+libraries replaceable. Any binary bundle must retain the exact shipped
+component notices and provide the applicable corresponding source/build
+material and LGPL modification/relinking rights. Future bundles must inventory
+transitive codec libraries too; these two texts alone are not a complete binary
+release compliance package. Project noncommercial terms do not restrict the
+third-party component rights. This change neither statically links libsndfile
+nor replaces the project's license.
+
+Upstream component distribution guidance:
+https://libsndfile.github.io/libsndfile/FAQ.html#q21--how-do-i-use-libsndfile-in-a-closed-source-or-commercial-program-and-comply-with-the-license

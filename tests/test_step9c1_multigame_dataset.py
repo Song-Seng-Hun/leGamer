@@ -129,7 +129,8 @@ def test_wide_768x432_capture_encode_and_replay(tmp_path):
     assert report['frames_valid'] is True and report['frame_count'] == 4
 
 
-def test_idle_filter_and_mixed_game_dataset_balanced_sampling(tmp_path):
+def test_idle_filter_and_mixed_game_dataset_balanced_sampling(tmp_path,monkeypatch):
+    from legamer.dataset import mixed
     game_a = _write_dummy_supervised_game(resolve_game_folder(tmp_path, 'GameA.exe'), num_active=50, num_idle=1000)
     game_b = _write_dummy_supervised_game(resolve_game_folder(tmp_path, 'GameB.exe'), num_active=10, num_idle=200)
     _write_dummy_supervised_game(resolve_game_folder(tmp_path, 'FpsGame.exe'), num_active=20, num_idle=200, profile='game_raw_counts')
@@ -138,7 +139,18 @@ def test_idle_filter_and_mixed_game_dataset_balanced_sampling(tmp_path):
     assert set(discovered.keys()) == {'gamea', 'gameb', 'fpsgame'}
 
     # Profile filtering prevents mixing incompatible input spaces.
-    ds = MixedGameDataset(tmp_path, keep_idle_ratio=0.05, weighting='equal', seed=7, allowed_profiles={'ui_client_px'})
+    decode = mixed.decode_training_label
+    calls = 0
+
+    def count_decode(*args):
+        nonlocal calls
+        calls += 1
+        return decode(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mixed, 'decode_training_label', count_decode)
+        ds = MixedGameDataset(tmp_path, keep_idle_ratio=0.05, weighting='equal', seed=7, allowed_profiles={'ui_client_px'})
+    assert calls == sum(stats['total_valid'] for stats in ds.stats.values())
     assert set(ds.game_names) == {'gamea', 'gameb'}
     assert ds.stats['gamea']['active'] == 50
     assert 20 <= ds.stats['gamea']['idle_kept'] <= 90  # ~5% of 1000 idle ticks
@@ -149,6 +161,16 @@ def test_idle_filter_and_mixed_game_dataset_balanced_sampling(tmp_path):
     a_ratio = sum(1 for r in batch if r.game == 'gamea') / len(batch)
     assert 0.40 <= a_ratio <= 0.60
     assert all(r.profile == 'ui_client_px' for r in batch)
+    assert all(r.action is not None for r in batch)
+
+    training = MixedGameDataset(tmp_path, keep_idle_ratio=0.05, weighting='equal', seed=7,
+                                allowed_profiles={'ui_client_px'}, _training_index=True)
+    assert training.stats == ds.stats
+    np.testing.assert_array_equal(training.probabilities, ds.probabilities)
+    expected = [(r.game, r.episode_id, r.tick_index, r.decision_ns) for r in batch]
+    drawn = training.sample_batch(400, np.random.default_rng(123))
+    assert [(r.game, r.episode_id, r.tick_index, r.decision_ns) for r in drawn] == expected
+    assert all(not hasattr(r, 'action') for r in drawn)
 
     # Direct filter_idle_ticks edge check: keep_idle_ratio=0 drops all pure idle ticks.
     rows = pq.read_table(game_a / 'signals' / 'ep001.parquet').to_pylist()
@@ -242,14 +264,7 @@ def test_foreground_process_name_skips_taskbar_and_prefers_target_monitor():
     # Construct a lightweight Win32Backend instance without calling Win32 DLLs in test.
     backend = object.__new__(Win32Backend)
 
-    class FakeUser32:
-        def GetForegroundWindow(self):
-            return 10  # taskbar hwnd
-        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
-            pid_ptr._obj.value = 100  # explorer.exe pid
-            return 1
-
-    backend.u = FakeUser32()
+    backend.foreground_window=lambda:None  # taskbar is excluded by the shared foreground selector
     names = {100: 'explorer.exe', 200: 'chrome.exe', 300: 'DarkSouls.exe'}
     backend.process_name = lambda pid: names.get(pid, '')
     backend.list_windows = lambda: [

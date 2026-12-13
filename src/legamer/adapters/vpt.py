@@ -6,37 +6,21 @@ TEXT_COMMIT is intentionally unsupported: pixels cannot recover arbitrary text.
 """
 from pathlib import Path
 from dataclasses import asdict
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import json,os,shutil,sys,math
-from uuid import uuid4
 import numpy as np
-import pyarrow.parquet as pq
 from ..core.codec import ActionStep,MOTION
-from ..dataset.mixed import discover_game_roots,filter_idle_ticks
-from ..dataset.replay import ReplayEnv,list_episodes
-
-
-def _atomic_checkpoint(payload,path):
-    import torch
-    dest=Path(path);dest.parent.mkdir(parents=True,exist_ok=True)
-    if dest.exists():
-        existing=torch.load(dest,map_location='cpu',weights_only=True)
-        if not isinstance(existing,dict) or existing.get('format')!=payload['format']:
-            raise ValueError('refusing to overwrite a different checkpoint format')
-    temp=dest.with_name(dest.name+'.'+uuid4().hex+'.tmp')
-    try:
-        with temp.open('xb') as f:torch.save(payload,f);f.flush();os.fsync(f.fileno())
-        os.replace(temp,dest)
-    finally:
-        if temp.exists():temp.unlink()
-    return dest
+from .checkpoint_io import save_checkpoint_atomic
+from .optimizer_step import optimizer_step
+from ..dataset.mixed import _discover_games,discover_game_roots,filter_idle_ticks
+from ..dataset.replay import ReplayEnv,_ArrowRows,_episode_markers,_read_verified_signals
 
 
 def save_vision_checkpoint(vision,path,*,dim,metadata=None):
     from .hnets import LearnedHiTPrecisionBridge
     if not isinstance(vision,LearnedHiTPrecisionBridge):raise ValueError('only own hit_learned vision can be exported')
     if int(dim)!=vision.context_query.in_features:raise ValueError('vision dim mismatch')
-    return _atomic_checkpoint(dict(format='legamer-vision-v1',vision_backend='hit_learned',dim=int(dim),
+    return save_checkpoint_atomic(dict(format='legamer-vision-v1',vision_backend='hit_learned',dim=int(dim),
                                    vision_state_dict={k:v.detach().cpu() for k,v in vision.state_dict().items()},metadata=dict(metadata or {})),path)
 
 
@@ -73,12 +57,14 @@ def export_policy_vision_checkpoint(policy_checkpoint,path,*,dim):
 class _Frames:
     """Sequential episode stream, bounded memory; close terminates active ffmpeg."""
     def __init__(self,data_root,*,split='train',ffmpeg=None,seed=0):
-        roots=discover_game_roots(data_root) if isinstance(data_root,(str,Path)) else dict(data_root)
+        if isinstance(data_root, (str, Path)):
+            roots = ((root, markers) for _, root, markers in _discover_games(data_root))
+        else:
+            roots = ((Path(root), _episode_markers(root)) for root in dict(data_root).values())
         self.episodes=[];self.ffmpeg=ffmpeg;self.rng=np.random.default_rng(seed)
-        for root in roots.values():
-            for eid in list_episodes(root):
-                marker=pq.read_table(Path(root)/'meta/episodes'/f'{eid}.parquet').to_pylist()[0]
-                if json.loads(marker['meta_json'])['split']==split:self.episodes.append((Path(root),eid))
+        for root, markers in roots:
+            for eid, marker in markers:
+                if json.loads(marker['meta_json'])['split']==split:self.episodes.append((root,eid))
         if not self.episodes:raise ValueError('no video episodes in requested split')
         self.iterator=self._iterate()
     def _iterate(self):
@@ -90,20 +76,6 @@ class _Frames:
                 finally:stream.close()
     def batch(self,n):return [next(self.iterator) for _ in range(n)]
     def close(self):self.iterator.close()
-
-
-def _optimize(model,optimizer,scaler,loss,clip):
-    import torch
-    if not torch.isfinite(loss):raise ValueError('nonfinite training loss')
-    params=[p for p in model.parameters() if p.requires_grad]
-    if scaler is not None:
-        scaler.scale(loss).backward();scaler.unscale_(optimizer)
-        grad=float(torch.nn.utils.clip_grad_norm_(params,clip));before=scaler.get_scale();scaler.step(optimizer);scaler.update();skipped=int(scaler.get_scale()<before)
-    else:
-        loss.backward();grad=float(torch.nn.utils.clip_grad_norm_(params,clip))
-        if not math.isfinite(grad):raise ValueError('nonfinite training gradient')
-        optimizer.step();skipped=0
-    return dict(loss=float(loss.detach()),grad_norm=grad,skipped=skipped)
 
 
 class VisionPretrainer:
@@ -130,7 +102,7 @@ class VisionPretrainer:
                 x=torch.as_tensor(batch.copy(),device=self.device,dtype=torch.float32)/255
                 losses.append(self.vision.reconstruction_loss(x,weight=1.)['loss']*len(batch)/len(frames))
             loss=torch.stack(losses).sum()
-        return _optimize(self.vision,self.optimizer,self.scaler,loss,5.)
+        return optimizer_step(self.vision,self.optimizer,self.scaler,loss,5.)
     def save_checkpoint(self,path,*,metadata=None):return save_vision_checkpoint(self.vision,path,dim=self.dim,metadata=metadata)
     def close(self):self.frames.close()
 
@@ -196,22 +168,39 @@ class IDMTrainer:
         for game,root in roots.items():
             ds=LeGamerWindowDataset(root,split=split,ffmpeg=ffmpeg,cache_bytes=cache_bytes);self.datasets[game]=ds
             for eid,ep in ds.episodes.items():
-                frames=ep['replay'].frames;eligible=filter_idle_ticks(ep['signals'],keep_idle_ratio=keep_idle_ratio,rng=self.rng).kept_indices
+                frames=ep['replay'].frames
                 times=np.array([f['available_ns'] for f in frames])
-                label_times=np.array([r['decision_ns'] for r in ep['signals']])
-                for tick in eligible:
-                    row=ep['signals'][tick]
-                    if row['labeler_version'] not in ('raw-v1','window-labeled-v1'):continue # do not self-train IDM on its pseudo labels
-                    obj=json.loads(row['action_json']);obj['commands']=tuple(obj['commands']);action=ActionStep(**obj)
-                    if action.text is not None or action.kind!='STATE':continue
+                label_times = np.empty(len(ep['signals']), dtype=np.int64)
+                binding_runs = np.empty(len(label_times), dtype=np.intp)
+                previous_binding = None
+                run = 0
+                for tick, signal in enumerate(ep['signals']):
+                    binding = (signal.get('input_epoch'), signal.get('control_source'))
+                    if binding != previous_binding:
+                        run += 1
+                        previous_binding = binding
+                    label_times[tick] = signal['decision_ns']
+                    binding_runs[tick] = run
+                def add_reference(row, action, _active):
+                    # Do not self-train IDM on its pseudo labels.
+                    if row['labeler_version'] not in ('raw-v1','window-labeled-v1'):
+                        return
+                    if action.text is not None or action.kind!='STATE':
+                        return
                     i=int(np.searchsorted(times,row['decision_ns'],side='right')-1)
                     if 0<i<len(frames)-1:
                         lo=max(0,int(np.searchsorted(label_times,frames[i-1]['available_ns'],side='right')-1))
                         hi=int(np.searchsorted(label_times,frames[i+1]['available_ns'],side='right'))
-                        binding=(row.get('input_epoch'),row.get('control_source'))
-                        if any((r.get('input_epoch'),r.get('control_source'))!=binding for r in ep['signals'][lo:hi]):continue
-                        mask=tuple(row.get('supported',(True,)+(False,)*62));support|=np.array(mask);profiles.add(ep['replay'].meta.profile)
+                        # The target tick is inside [lo, hi), so one run must cover both ends.
+                        if binding_runs[lo] != binding_runs[hi - 1]:
+                            return
+                        mask = tuple(row.get('supported',(True,)+(False,)*62))
+                        support[:] |= np.array(mask)
+                        profiles.add(ep['replay'].meta.profile)
                         self.refs.append((game,eid,i,action,mask))
+
+                filter_idle_ticks(ep['signals'], keep_idle_ratio=keep_idle_ratio,
+                                  rng=self.rng, _on_keep=add_reference)
         if not self.refs:raise ValueError('no labeled interior triplets; record more frames or retain idle ticks')
         if len(profiles)!=1:raise ValueError('IDM must not mix UI pixels with raw device counts')
         self.model.action_profile=profiles.pop();self.model.command_support.copy_(torch.tensor(support,device=self.device))
@@ -230,9 +219,9 @@ class IDMTrainer:
             loss+=F.cross_entropy(out['wheel'].float(),torch.tensor([target.wheel_y+1],device=self.device))
             channel_loss=F.cross_entropy(out['commands'].float().reshape(-1,4),torch.tensor(target.commands,device=self.device),reduction='none')
             mask=torch.tensor(support,device=self.device);loss+=(channel_loss*mask).sum()/mask.sum().clamp_min(1)
-        return _optimize(self.model,self.optimizer,self.scaler,loss,5.)
+        return optimizer_step(self.model,self.optimizer,self.scaler,loss,5.)
     def save_checkpoint(self,path):
-        return _atomic_checkpoint(dict(format='legamer-idm-v1',vision_backend='hit_learned',dim=self.model.dim,
+        return save_checkpoint_atomic(dict(format='legamer-idm-v1',vision_backend='hit_learned',dim=self.model.dim,
                                        freeze_vision=self.model.freeze_vision,action_profile=self.model.action_profile,state_dict={k:v.detach().cpu() for k,v in self.model.state_dict().items()}),path)
 
 
@@ -254,8 +243,8 @@ def pseudo_label_dataset(idm,input_root,output_root,*,min_confidence=.75,ffmpeg=
     if not math.isfinite(min_confidence) or not 0<=min_confidence<=1:raise ValueError('confidence threshold must be in[0,1]')
     source=Path(input_root).resolve();dest=Path(output_root).resolve()
     if source.is_relative_to(dest) or dest.is_relative_to(source):raise ValueError('pseudo output must be separate from input')
-    roots=discover_game_roots(source);result=[]
-    for game,root in roots.items():
+    games=list(_discover_games(source));result=[]
+    for game,root,markers in games:
         from ..dataset.mixed import resolve_game_folder
         target=resolve_game_folder(dest,game)
         if target.exists() and any(target.iterdir()):raise ValueError('pseudo output game root must be empty')
@@ -264,11 +253,12 @@ def pseudo_label_dataset(idm,input_root,output_root,*,min_confidence=.75,ffmpeg=
         try:
             info=json.loads((root/'meta/info.json').read_text(encoding='utf8'));info['labeler_version']='idm-pseudo-v1';write_json(target/'meta/info.json',info)
             if (root/'meta/tasks.parquet').exists():shutil.copy2(root/'meta/tasks.parquet',target/'meta/tasks.parquet')
-            for eid in list_episodes(root):
-                replay=ReplayEnv(root,eid,ffmpeg=ffmpeg)
+            for eid,marker in markers:
+                signals,checksum=_read_verified_signals(root,eid,marker)
+                replay=ReplayEnv(root,eid,ffmpeg=ffmpeg,_marker=marker,_signal_checksum=checksum)
                 if replay.source_kind!='video_import':raise ValueError('pseudo labeling expects video-unlabeled-v1 imports')
                 if getattr(idm,'action_profile',replay.meta.profile)!=replay.meta.profile:raise ValueError('IDM and video action profiles differ')
-                signals=pq.read_table(root/'signals'/f'{eid}.parquet').to_pylist()
+                signals=signals.to_pylist()
                 if any(r['labeler_version']!='video-unlabeled-v1' or r['loss_mask'] for r in signals):raise ValueError('source episode is not unlabeled video')
                 stage=target/'.pending'/eid;stage.mkdir(parents=True,exist_ok=False);accepted={};stream=replay.observations();triple=[]
                 try:
@@ -284,14 +274,14 @@ def pseudo_label_dataset(idm,input_root,output_root,*,min_confidence=.75,ffmpeg=
                         if tick<len(signals) and signals[tick]['decision_ns']==at:accepted[tick]=(action,confidence,f[center+1]['available_ns'])
                         triple.pop(0)
                 finally:stream.close()
-                held=[False]*63;kept=0;pending=[]
+                held=[False]*63;kept=0;pending=deque()
                 channel_support=idm.command_support.detach().cpu().tolist() if hasattr(idm,'command_support') else [True]*63
                 for row in signals:
                     # Inferred held state is usable only once the future witness
                     # frame of the PREVIOUS prediction is causally available.
-                    ready=[x for x in pending if x[0]<=row['decision_ns']]
-                    pending=[x for x in pending if x[0]>row['decision_ns']]
-                    for _,prior in ready:
+                    # Canonical ticks enqueue witnesses in frame availability order.
+                    while pending and pending[0][0] <= row['decision_ns']:
+                        _, prior = pending.popleft()
                         for c,code in enumerate(prior.commands):
                             if code==1:held[c]=True
                             elif code in (2,3):held[c]=False
@@ -304,16 +294,34 @@ def pseudo_label_dataset(idm,input_root,output_root,*,min_confidence=.75,ffmpeg=
                             row['action_json']=json.dumps(asdict(action));row['loss_mask']=True;row['unsupported_reason']=None;kept+=1
                             pending.append((future_ns,action))
                     if not row['loss_mask']:row['unsupported_reason']='idm_missing_or_low_confidence'
-                assets=json.loads(replay.marker['assets_json'])
-                for rel in assets:
-                    out=stage/rel;out.parent.mkdir(parents=True,exist_ok=True)
-                    if rel==f'signals/{eid}.parquet':write_table(out,signals)
-                    else:shutil.copy2(root/rel,out)
-                marker=dict(replay.marker);marker['assets_json']=json.dumps({rel:digest(stage/rel) for rel in assets});marker['pseudo_json']=json.dumps(dict(labeler_version='idm-pseudo-v1',min_confidence=min_confidence,accepted=kept,total=len(signals)))
+                assets = json.loads(replay.marker['assets_json'])
+                signal_asset = f'signals/{eid}.parquet'
+                for rel, expected in assets.items():
+                    if rel == signal_asset:
+                        continue
+                    out = stage/rel
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(root/rel, out)
+                    # Replay already verified the source frame pixels and index.
+                    if digest(out) != expected:
+                        raise ValueError('copied asset checksum mismatch: '+rel)
+                write_table(stage/signal_asset, signals)
+                assets[signal_asset] = digest(stage/signal_asset)
+                marker = dict(replay.marker)
+                marker['assets_json'] = json.dumps(assets)
+                marker['pseudo_json'] = json.dumps(dict(labeler_version='idm-pseudo-v1',min_confidence=min_confidence,accepted=kept,total=len(signals)))
+                saved_signals, _ = _read_verified_signals(stage, eid, marker)
+                if saved_signals.num_rows != len(signals) or any(
+                    saved != expected for saved, expected in zip(_ArrowRows(saved_signals), signals)
+                ):
+                    raise ValueError('derived signals round-trip mismatch')
+                del saved_signals
+                p = stage/'episode.parquet'
+                write_table(p, [marker])
                 for rel in assets:
                     out=target/rel;out.parent.mkdir(parents=True,exist_ok=True);os.replace(stage/rel,out)
-                p=stage/'episode.parquet';write_table(p,[marker]);final=target/'meta/episodes'/f'{eid}.parquet';final.parent.mkdir(parents=True,exist_ok=True);os.replace(p,final)
-                ReplayEnv(target,eid,ffmpeg=ffmpeg).validate();result.append(dict(game=game,episode_id=eid,accepted=kept,total=len(signals)))
+                final=target/'meta/episodes'/f'{eid}.parquet';final.parent.mkdir(parents=True,exist_ok=True);os.replace(p,final)
+                result.append(dict(game=game,episode_id=eid,accepted=kept,total=len(signals)))
                 for directory in sorted((p for p in stage.rglob('*') if p.is_dir()),key=lambda p:len(p.parts),reverse=True):
                     if not any(directory.iterdir()):directory.rmdir()
                 if not any(stage.iterdir()):stage.rmdir()

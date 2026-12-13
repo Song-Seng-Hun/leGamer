@@ -65,6 +65,25 @@ def test_tick_math_overlap_outcome_and_atomic_posthoc(tmp_path):
     loss=FeedbackEvent('e',0,'posthoc',0.,outcome='loss',event_tag='episode_summary')
     assert np.all(compute_tick_weights(signals,[win,loss])==0)
     root=tmp_path/'data';eid=record(root);before=originals(root)
+    from legamer.dataset.voice_goals import GoalSegment, read_episode_goals, write_episode_goals
+
+    goal = GoalSegment(eid, 0, 1, 'open door', 'manual_timeline')
+    for folder, read, write in (
+        ('feedback', read_episode_feedback, write_episode_feedback),
+        ('goals', read_episode_goals, write_episode_goals),
+    ):
+        assert read(root, 'uncommitted') == read(root, eid) == []
+        with pytest.raises(ValueError, match='committed episode'):
+            write(root, 'uncommitted', [])
+        for bad in ('../outside', 'a' * 65, None):
+            with pytest.raises(ValueError, match='unsafe episode ID'):
+                read(root, bad)
+            with pytest.raises(ValueError, match='unsafe episode ID'):
+                write(root, bad, [])
+        assert not (root / folder).exists()
+    assert write_episode_goals(root, eid, [goal]) == root / 'goals' / f'{eid}.parquet'
+    assert read_episode_goals(root, eid) == [asdict(goal)]
+
     events=[FeedbackEvent(eid,0,'posthoc',1.,score=55.,outcome='win',event_tag='episode_summary')]
     path=write_episode_feedback(root,eid,events);assert len(read_episode_feedback(root,eid))==1
     with pytest.raises(ValueError):write_episode_feedback(root,eid,[FeedbackEvent('wrong',0,'hotkey',0.)])

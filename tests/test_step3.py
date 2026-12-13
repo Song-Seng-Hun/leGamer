@@ -127,7 +127,22 @@ def test_native_owned_window_smoke(tmp_path):
     canvas.create_rectangle(70,60,240,180,fill='#a0a0a0',outline='')
     try:
         root.update_idletasks();root.update();backend=Win32Backend();hwnd=int(backend.u.GetAncestor(root.winfo_id(),2))
-        matches=[w for w in backend.list_windows() if w['hwnd']==hwnd]
+        # The recorder Windows UI excludes its own process. Check both the
+        # exclusion and positive enumeration from a separate recorder process.
+        assert all(window['hwnd'] != hwnd for window in backend.list_windows())
+        src = Path(__file__).resolve().parents[1] / 'src'
+        enumerate_windows = (
+            "import json,sys;sys.path.insert(0,sys.argv[1]);"
+            "from legamer.capture.backend import Win32Backend;"
+            "print(json.dumps([w for w in Win32Backend().list_windows() if w['hwnd']==int(sys.argv[2])]))"
+        )
+        listed = subprocess.run(
+            [sys.executable, '-I', '-B', '-X', 'utf8', '-c', enumerate_windows, str(src), str(hwnd)],
+            capture_output=True, text=True, encoding='utf8', timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        assert listed.returncode == 0, listed.stderr
+        matches = json.loads(listed.stdout)
         assert len(matches)==1 and matches[0]['pid']==os.getpid()
         clock=QPCClock()
         for _ in range(10):

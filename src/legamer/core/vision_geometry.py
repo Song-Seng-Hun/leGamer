@@ -2,6 +2,7 @@
 from dataclasses import dataclass,asdict
 import numpy as np
 from PIL import Image
+from .recording_profile import stage,measure
 
 RECIPE='aspect-letterbox-448x768-v1'
 
@@ -25,17 +26,26 @@ class LetterboxTransform:
     def canvas_to_source(self,x,y):
         h,w=self.source_hw;rh,rw=self.resized_hw;l,t,_,_=self.pad_ltrb
         return (x-l)*w/rw,(y-t)*h/rh
+    @stage("letterbox_resize_chw")
     def apply(self,image):
         if image.dtype!=np.uint8 or image.shape!=(3,*self.source_hw):raise ValueError('geometry requires matching uint8 CHW')
-        rh,rw=self.resized_hw;ch,cw=self.canvas_hw;l,t,_,_=self.pad_ltrb
-        resized=np.asarray(Image.fromarray(image.transpose(1,2,0)).resize((rw,rh),Image.Resampling.BILINEAR))
-        out=np.zeros((ch,cw,3),dtype=np.uint8);out[t:t+rh,l:l+rw]=resized
-        return out.transpose(2,0,1).copy()
+        return self._apply_rgb_hwc(image.transpose(1, 2, 0))
+    @stage("letterbox_resize_hwc")
     def apply_hwc(self,image):
         """RGB HWC ingress for capture: resize before the only CHW copy (canvas size)."""
         if image.dtype!=np.uint8 or image.shape!=(*self.source_hw,3):raise ValueError('geometry requires matching uint8 RGB HWC')
-        rh,rw=self.resized_hw;ch,cw=self.canvas_hw;l,t,_,_=self.pad_ltrb
-        resized=np.asarray(Image.fromarray(image).resize((rw,rh),Image.Resampling.BILINEAR))
-        out=np.zeros((ch,cw,3),dtype=np.uint8);out[t:t+rh,l:l+rw]=resized
-        return out.transpose(2,0,1).copy()
+        return self._apply_rgb_hwc(image)
+
+    def _apply_rgb_hwc(self, image):
+        rh, rw = self.resized_hw
+        ch, cw = self.canvas_hw
+        left, top, _, _ = self.pad_ltrb
+        with measure('resize_filter'):
+            resized = np.asarray(Image.fromarray(image).resize((rw, rh), Image.Resampling.BILINEAR))
+        with measure('letterbox_canvas'):
+            canvas = np.zeros((ch, cw, 3), dtype=np.uint8)
+            canvas[top:top + rh, left:left + rw] = resized
+        with measure('canvas_chw_copy'):
+            return canvas.transpose(2, 0, 1).copy()
+
     def metadata(self):return dict(recipe=RECIPE,**asdict(self))

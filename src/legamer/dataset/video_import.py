@@ -8,7 +8,7 @@ from ..core.schema import EpisodeMeta,FrameRecord
 from ..core.profiles import ActionProfile
 from .mixed import aspect_fit_even,resolve_game_folder
 from .recorder import EpisodeRecorder
-from .video import ffmpeg_path,video_settings,MIN_PSNR_DB
+from .video import ffmpeg_path,video_settings,MIN_PSNR_DB,_read_rgb_frame,_video_process
 
 
 def _is_scene_cut(previous, frame, threshold):
@@ -81,24 +81,13 @@ class _VideoSegment(EpisodeRecorder):
 
 
 def _decoded_video(path,exe,width,height,fps):
-    process=subprocess.Popen([exe,'-hide_banner','-loglevel','error','-nostdin','-threads','1','-i',str(path),
-                              '-vf',f'fps={fps},scale={width}:{height}','-an','-f','rawvideo','-pix_fmt','rgb24','-threads','1','pipe:1'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
-    size=width*height*3
-    try:
-        while True:
-            parts=[];remaining=size
-            while remaining:
-                block=process.stdout.read(remaining)
-                if not block:break
-                parts.append(block);remaining-=len(block)
-            if not parts:break
-            if remaining:raise ValueError('truncated source video frame')
-            yield np.frombuffer(b''.join(parts),dtype=np.uint8).reshape(height,width,3).copy()
-        if process.wait(timeout=30):raise RuntimeError('source video decoding failed')
-    finally:
-        process.stdout.close()
-        if process.poll() is None:process.kill()
-        process.wait(timeout=10)
+    args = [exe,'-hide_banner','-loglevel','error','-nostdin','-threads','1','-i',str(path),
+            '-vf',f'fps={fps},scale={width}:{height}','-an','-f','rawvideo','-pix_fmt','rgb24','-threads','1','pipe:1']
+    with _video_process(args) as process:
+        while (frame := _read_rgb_frame(process.stdout, width, height, truncated='truncated source video frame')) is not None:
+            yield frame.copy()
+        if process.wait(timeout=30):
+            raise RuntimeError('source video decoding failed')
 
 
 def import_video_to_episodes(video_path,output_root,*,game_name,max_long_side=768,fps=None,cut_threshold=32.0,
@@ -129,8 +118,9 @@ def import_video_to_episodes(video_path,output_root,*,game_name,max_long_side=76
         if segment is not None:episodes.append(segment.finalize());segment=None
         else:dropped+=len(pending)
         pending=[]
+    frames=_decoded_video(source,exe,w,h,fps)
     try:
-        for index,image in enumerate(_decoded_video(source,exe,w,h,fps)):
+        for index,image in enumerate(frames):
             count=index+1
             cut = _is_scene_cut(previous, image, cut_threshold)
             if cut or (segment is not None and len(segment.frames)>=max_segment_frames):flush();start=index
@@ -146,7 +136,10 @@ def import_video_to_episodes(video_path,output_root,*,game_name,max_long_side=76
             previous=image
         flush()
     finally:
-        if segment is not None:segment.close()
+        try:
+            frames.close()
+        finally:
+            if segment is not None:segment.close()
     if not episodes:raise ValueError('no source scene met min_segment_frames')
     return dict(root=str(root),episodes=episodes,source_frames=count,dropped_frames=dropped,width=w,height=h,fps=fps)
 

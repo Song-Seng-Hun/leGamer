@@ -51,15 +51,56 @@ def test_discount_advantage_empty_normalize_clip_and_outcome():
     assert win[0]>win[-1] and np.isfinite(win).all()
 
 
+@pytest.mark.parametrize('order', [(0, 1, 2, 3, 4), (4, 2, 0, 3, 1)])
+def test_bc_and_rl_feedback_windows_include_both_ends_and_duplicate_ticks(order):
+    from legamer.dataset.feedback import compute_tick_weights
+
+    times = [0, 1_000_000, 2_000_000, 2_000_000, 3_000_000]
+    signals = [dict(decision_ns=times[i]) for i in order]
+    events = [FeedbackEvent('e', 2_000_000, 'posthoc', 2., window_ms=1),
+              FeedbackEvent('e', 2_000_000, 'posthoc', -1.),
+              FeedbackEvent('e', 0, 'posthoc', 0., outcome='win', event_tag='episode_summary')]
+    weights = np.array([1.5, 4.5, 3., 3., 1.5])[list(order)]
+    rewards = np.array([1., 3., 2., 2., 1.])[list(order)]
+    np.testing.assert_array_equal(compute_tick_weights(iter(signals), events, max_weight=10.), weights)
+    np.testing.assert_allclose(compute_episode_advantages(signals, events, gamma=0., normalize=False),
+                               rewards - rewards.mean(), atol=1e-7)
+
+
 @pytest.mark.parametrize('mode',['awr','ppo_clip'])
-def test_actual_cpu_modes_update_learned_only_and_keep_lm(tmp_path,mode):
+def test_actual_cpu_modes_update_learned_only_and_keep_lm(tmp_path,mode,monkeypatch):
+    from copy import deepcopy
     import torch
+    from legamer.adapters.trainer import MixedGameTrainer
+
+    init_trainer = MixedGameTrainer.__init__
+    sampled = []
+    expected = []
+
+    def capture_initial_sampler(self, *args, **kwargs):
+        init_trainer(self, *args, **kwargs)
+        mixed = self.mixed
+        games, probabilities = mixed.games, mixed.probabilities
+        sample = mixed.sample
+        rng = deepcopy(self.rng)
+        expected.extend(sample(rng) for _ in range(2))
+
+        def record_sample(rng):
+            assert mixed.games is games and mixed.probabilities is probabilities
+            ref = sample(rng)
+            sampled.append(ref)
+            return ref
+
+        mixed.sample = record_sample
+
+    monkeypatch.setattr(MixedGameTrainer, '__init__', capture_initial_sampler)
     root=tmp_path/'data';data(root);actor=policy();lm_id=id(actor.lm)
     frozen={k:v.clone() for k,v in actor.lm.state_dict().items()};before={k:v.clone() for k,v in actor.learned_state_dict().items()}
     roots={'game':root};kwargs={}
     if mode=='awr':
         second=tmp_path/'other-data';data(second);roots['other']=second;kwargs['weighting']={'game':1.,'other':3.}
     result=finetune_bc_policy_rl(actor,roots,out_dir=tmp_path/mode,mode=mode,steps=2,max_kl=1000.,lr=5e-4,recon_weight=.02,trainer_kwargs=kwargs)
+    assert sampled == expected
     if mode=='awr':assert result['sampling_probabilities']=={'game':.25,'other':.75}
     assert result['steps_completed']==2 and result['updates_applied']==2 and all(np.isfinite(result[k]) for k in ('mean_loss','mean_kl','mean_advantage'))
     assert id(actor.lm)==lm_id and all(torch.equal(v,actor.lm.state_dict()[k]) for k,v in frozen.items()) and not any(p.requires_grad or p.grad is not None for p in actor.lm.parameters())

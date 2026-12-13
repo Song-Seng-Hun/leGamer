@@ -37,8 +37,44 @@ def test_mic_flac_exact_pcm_and_compression(tmp_path):
     finally:audio.discard()
 
 
+def test_mic_block_recovery_detects_last_sample_and_truncated_spool(tmp_path,monkeypatch):
+    import soundfile as sf
+    from legamer.runtime import voice_capture
+
+    monkeypatch.setattr(voice_capture, 'PCM_BLOCK_BYTES', 8)
+    samples = np.arange(16, dtype='<i2')
+    marker(tmp_path,'e')
+    audio = RecordingAudioSidecar(Mic(samples.tobytes()),spool_dir=tmp_path/'spool',
+                                  clock=lambda:0,background=False)
+    try:
+        audio.pump()
+        crop = dict(start_ns=125_000,end_ns=1_125_000)
+        dest = audio.commit(tmp_path,'e',**crop)
+        assert decode(dest) == samples[2:].tobytes()
+        meta = json.loads(dest.with_suffix('.json').read_text())
+        assert (meta['frames'],meta['short_tail_samples'],meta['audio_start_ns']) == (14,2,125_000)
+        assert audio.commit(tmp_path,'e',replay=True,**crop) == dest
+        tampered = samples[2:].copy()
+        tampered[-1] += 1
+        sf.write(dest,tampered,16000,subtype='PCM_16')
+        with pytest.raises(ValueError,match='PCM does not match'):
+            audio.commit(tmp_path,'e',replay=True,**crop)
+        assert audio.path.is_file() and dest.is_file()
+        marker(tmp_path,'truncated')
+        with audio.path.open('r+b') as raw:
+            raw.truncate(30)
+        with pytest.raises(RuntimeError,match='truncated microphone spool'):
+            audio.commit(tmp_path,'truncated',**crop)
+        assert audio.path.stat().st_size == 30 and audio.meta_path.is_file()
+        assert not list(dest.parent.glob('*truncated*'))
+    finally:
+        audio.discard()
+
+
 @pytest.mark.parametrize('width',[1,2,3,4])
-def test_game_native_pcm_roundtrip_and_success_cleanup(tmp_path,width):
+def test_game_native_pcm_roundtrip_and_success_cleanup(tmp_path,width,monkeypatch):
+    from legamer.runtime import game_audio
+    monkeypatch.setattr(game_audio,'PCM_BLOCK_BYTES',4096)
     # Full-width signed values, including low bits of32-bit samples: no24-bit truncation.
     values=[((i*1234567)%(1<<(8*width-1)))-(1<<(8*width-2)) for i in range(16000)]
     raw=bytes((i%256 for i in range(16000))) if width==1 else b''.join(v.to_bytes(width,'little',signed=True) for v in values)
@@ -51,6 +87,40 @@ def test_game_native_pcm_roundtrip_and_success_cleanup(tmp_path,width):
     game.finish([('e',0,1_000_000_000)]);dest=tmp_path/'game_audio/e.flac'
     assert decode(dest,width)==raw and not game.path.exists()
     info=json.loads(dest.with_suffix('.json').read_text());assert (info['channels'],info['sample_width'],info['sample_rate'],info['codec'],info['file'])==(2,width,8000,'flac','e.flac')
+
+
+@pytest.mark.parametrize('truncated',[False,True])
+def test_game_wasapi_float32_waveex_preserves_exact_frames(tmp_path,truncated,monkeypatch):
+    from legamer.runtime import game_audio
+    monkeypatch.setattr(game_audio,'PCM_BLOCK_BYTES',8)
+    import soundfile as sf
+    samples=np.array([[0.1,-0.0],[1.25,-1.5],[0.0,0.2],[-0.9,0.3]],dtype='<f4')
+
+    class Capture:
+        def __init__(self,**kw):self.path=Path(kw['output_path'])
+        def start(self):pass
+        def stop(self):
+            sf.write(self.path,samples,8000,format='WAVEX',subtype='FLOAT')
+            if truncated:
+                data=self.path.read_bytes()
+                self.path.write_bytes(data[:-4])
+
+    game=ProcessGameAudio(42,tmp_path,lambda:0,capture_factory=Capture)
+    marker(tmp_path,'e')
+    segments=(('e',125_000,375_000),)
+    game.stop_capture();game.prepare_finalization(segments)
+    original=game.path.read_bytes()
+    dest=tmp_path/'game_audio/e.wav'
+    if truncated:
+        with pytest.raises(ValueError,match='truncated float WAV'):game.finalize(segments)
+        assert game.path.read_bytes()==original and game.job_path.is_file() and not dest.exists()
+    else:
+        game.finalize(segments)
+        decoded,rate=sf.read(dest,dtype='float32')
+        assert decoded.tobytes()==samples[1:3].tobytes() and rate==8000
+        assert not game.path.exists() and not game.job_path.exists()
+        info=json.loads(dest.with_suffix('.json').read_text())
+        assert (info['codec'],info['sample_format'],info['audio_start_ns'],info['video_end_ns'])==('wav','float32',125_000,375_000)
 
 
 def test_game_compression_smaller_than_wav(tmp_path):
@@ -72,26 +142,28 @@ def test_encoder_failure_cleans_temp_keeps_game_raw_and_no_wav_fallback(tmp_path
         def stop(self):
             with wave.open(self.path,'wb') as out:out.setnchannels(1);out.setsampwidth(2);out.setframerate(16000);out.writeframes(b'\1\0'*16000)
     game=ProcessGameAudio(42,tmp_path,lambda:0,capture_factory=Capture);marker(tmp_path,'e')
-    original=subprocess.run
-    def fail(args,**kw):
-        if '-c:a' in args:return subprocess.CompletedProcess(args,1,stderr=b'fixture failure')
-        return original(args,**kw)
-    monkeypatch.setattr(subprocess,'run',fail)
+    import soundfile as sf
+    def fail(*args,**kw):raise sf.LibsndfileError(0,'fixture failure')
+    monkeypatch.setattr(sf,'SoundFile',fail)
     with pytest.raises(RuntimeError,match='FLAC'):game.finish([('e',0,1_000_000_000)])
     assert game.path.is_file() and not (game.folder/'e.flac').exists() and not (game.folder/'e.wav').exists() and not list(game.folder.glob('*.tmp.flac'))
 
 
-def test_stt_mixed_flac_preferred_legacy_wav_retained(tmp_path):
+def test_stt_mixed_flac_and_wav_rejects_ambiguous_episode(tmp_path):
     from test_stt_batch import episode,VAD,STT
     from legamer.tools.stt_batch import run_batch
     pcm=np.full(32000,6000,dtype='<i2');wav=episode(tmp_path,'both',pcm);episode(tmp_path,'legacy',pcm)
     subprocess.run([ffmpeg_path(),'-hide_banner','-loglevel','error','-i',str(wav),'-c:a','flac',str(wav.with_suffix('.flac'))],check=True,
                    **({'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {}))
+    with pytest.raises(ValueError, match='ambiguous microphone source'):
+        run_batch(tmp_path,dry_run=True)
+    backup = wav.with_suffix('.original.wav')
+    wav.rename(backup)
     plans=run_batch(tmp_path,dry_run=True);assert len(plans)==2 and plans[0]['audio'].endswith('both.flac')
     result=run_batch(tmp_path,vad_factory=VAD,stt_factory=lambda *a:STT(),write_goals=True)
-    assert len(result)==2 and json.loads((tmp_path/'audio/both.stt.json').read_text())['audio_relpath']=='audio/both.flac'
-    assert json.loads((tmp_path/'audio/legacy.stt.json').read_text())['audio_relpath']=='audio/legacy.wav'
-    assert wav.is_file()
+    assert len(result)==2 and json.loads((tmp_path/'audio/both.stt.json').read_text(encoding='utf8'))['audio_relpath']=='audio/both.flac'
+    assert json.loads((tmp_path/'audio/legacy.stt.json').read_text(encoding='utf8'))['audio_relpath']=='audio/legacy.wav'
+    assert backup.is_file()
 
 
 def test_partial_game_commit_error_preserves_raw_and_first_clip(tmp_path,monkeypatch):
@@ -103,13 +175,13 @@ def test_partial_game_commit_error_preserves_raw_and_first_clip(tmp_path,monkeyp
             with wave.open(self.path,'wb') as out:out.setnchannels(1);out.setsampwidth(2);out.setframerate(16000);out.writeframes(raw)
     game=ProcessGameAudio(42,tmp_path,lambda:0,capture_factory=Capture)
     for eid in ('one','two'):marker(tmp_path,eid)
-    original=subprocess.run;encodes=[]
-    def run(args,**kwargs):
-        if '-c:a' in args:
-            encodes.append(args)
-            if len(encodes)==2:return subprocess.CompletedProcess(args,1,stderr=b'fixture second failure')
-        return original(args,**kwargs)
-    monkeypatch.setattr(subprocess,'run',run)
+    import soundfile as sf
+    original=sf.SoundFile;encodes=[]
+    def run(*args,**kwargs):
+        encodes.append(args)
+        if len(encodes)==2:raise sf.LibsndfileError(0,'fixture second failure')
+        return original(*args,**kwargs)
+    monkeypatch.setattr(sf,'SoundFile',run)
     with pytest.raises(RuntimeError,match='FLAC'):game.finish([('one',0,1_000_000_000),('two',1_000_000_000,2_000_000_000)])
     assert game.path.is_file() and (game.folder/'one.json').is_file() and (game.folder/'one.flac').is_file()
     assert not (game.folder/'two.flac').exists() and not (game.folder/'two.json').exists()
@@ -121,9 +193,14 @@ def test_mic_encode_and_flac_decode_are_headless_and_failure_retains_pcm(tmp_pat
     original=subprocess.run;calls=[]
     def run(args,**kwargs):
         calls.append((args,kwargs))
-        if '-c:a' in args and 'bad-' in args[-1]:return subprocess.CompletedProcess(args,1,stderr=b'fixture failure')
         return original(args,**kwargs)
     monkeypatch.setattr(subprocess,'run',run)
+    import soundfile as sf
+    native=sf.SoundFile
+    def encode(file,*args,**kwargs):
+        if 'bad-' in str(file):raise sf.LibsndfileError(0,'fixture failure')
+        return native(file,*args,**kwargs)
+    monkeypatch.setattr(sf,'SoundFile',encode)
     try:
         audio.pump();p=audio.commit(tmp_path,'e',start_ns=0,end_ns=1_000_000_000)
         assert len(read_mic_audio(p))==16000

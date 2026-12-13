@@ -3,19 +3,51 @@ import ctypes as C,threading,queue
 from types import SimpleNamespace
 import numpy as np
 import pytest
+from PIL import Image
+from legamer.core.recording_profile import RecordingProfile, profile_scope
 from legamer.capture.backend import WindowState
 from legamer.capture.modern import NativeFrames,ModernCaptureBackend,BlackFrameDetector
 from legamer.core.vision_geometry import LetterboxTransform
 
 
-@pytest.mark.parametrize('hw',[(1080,1920),(31,49),(1,1)])
-@pytest.mark.parametrize('strided',[False,True])
-def test_hwc_matches_existing_chw_pixels(hw,strided):
-    h,w=hw;rgb=np.random.default_rng(7).integers(0,256,(h,w*2,3),dtype=np.uint8)[:,::2] if strided else np.random.default_rng(7).integers(0,256,(h,w,3),dtype=np.uint8)
-    transform=LetterboxTransform.from_source(hw)
-    assert np.array_equal(transform.apply_hwc(rgb),transform.apply(rgb.transpose(2,0,1)))
-    for bad in (rgb.astype(np.float32),rgb[:,:,:2]):
-        with pytest.raises(ValueError):transform.apply_hwc(bad)
+@pytest.mark.parametrize('hw,resized_hw,pad_xy', [
+    ((1080, 1920), (432, 768), (0, 8)),
+    ((31, 49), (448, 708), (30, 0)),
+    ((40, 40), (448, 448), (160, 0)),
+    ((96, 53), (448, 247), (260, 0)),
+    ((1, 1), (448, 448), (160, 0)),
+])
+@pytest.mark.parametrize('strided', [False, True])
+def test_hwc_and_chw_match_letterbox_pixels(hw, resized_hw, pad_xy, strided, tmp_path):
+    height, width = hw
+    step = 2 if strided else 1
+    rgb = np.random.default_rng(7).integers(
+        0, 256, (height, width * step, 3), dtype=np.uint8,
+    )[:, ::step]
+    chw = rgb.transpose(2, 0, 1)
+    transform = LetterboxTransform.from_source(hw)
+    resized_height, resized_width = resized_hw
+    left, top = pad_xy
+    expected = np.zeros((3, 448, 768), dtype=np.uint8)
+    resized = Image.fromarray(rgb).resize((resized_width, resized_height), Image.Resampling.BILINEAR)
+    expected[:, top:top + resized_height, left:left + resized_width] = np.asarray(resized).transpose(2, 0, 1)
+
+    profile = RecordingProfile(tmp_path / 'profile.json')
+    with profile_scope(profile):
+        for result in (transform.apply_hwc(rgb), transform.apply(chw)):
+            np.testing.assert_array_equal(result, expected)
+            assert result.flags.c_contiguous
+    assert {name: sample['count'] for name, sample in profile.samples.items()} == {
+        'letterbox_resize_hwc': 1, 'letterbox_resize_chw': 1,
+        'resize_filter': 2, 'letterbox_canvas': 2, 'canvas_chw_copy': 2,
+    }
+
+    for bad in (rgb.astype(np.float32), rgb[:, :, :2]):
+        with pytest.raises(ValueError, match='geometry requires matching uint8 RGB HWC'):
+            transform.apply_hwc(bad)
+    for bad in (chw.astype(np.float32), chw[:2]):
+        with pytest.raises(ValueError, match='geometry requires matching uint8 CHW'):
+            transform.apply(bad)
 
 
 def source(raw,state):
@@ -113,6 +145,7 @@ def test_dxgi_bgr_snapshot_keeps_colors_when_native_buffer_is_reused():
     bgr=np.empty((24,32,3),np.uint8);bgr[:]=[7,49,201]
     frames=iter((SimpleNamespace(to_bgr=lambda:bgr),None,None))
     obj=NativeFrames.__new__(NativeFrames);obj.target_kind='monitor';obj.latest=None;obj.at=0.;obj.closed=False;obj.control=None
+    obj.lock=threading.Lock();obj.ready=threading.Event()
     obj.capture=SimpleNamespace(acquire_frame=lambda **kw:next(frames))
     first=obj.grab_hwc(state);assert np.all(first==[201,49,7])
     bgr[:]=0;assert np.array_equal(obj.grab_hwc(state),first) and np.array_equal(obj.grab(state),first.transpose(2,0,1))

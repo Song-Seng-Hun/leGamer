@@ -57,6 +57,34 @@ def sample(size=(32,32),contract=None):
         target_steps=tuple(ActionStepV2(str(i),i*50) for i in range(4)),action_loss_mask=np.ones(4,dtype=bool),channel_label_mask=((True,)*112,)*4,training_capabilities=(True,)*112,motion=MotionSpec(),
         **({'deployment_contract':contract.to_dict()} if contract else {}))
 
+def test_gpu_clip_cache_reuses_normalized_frames_and_checks_capture_binding():
+    import torch
+    from legamer.runtime.async_backends import _CudaVisionClip
+
+    cache = _CudaVisionClip(torch)
+    source = np.arange(8*3*4*4, dtype=np.uint8).reshape(8,3,4,4)
+
+    def prepare(indices, target='a', dtype=torch.float32):
+        indices = tuple(indices)
+        pixels = source[list(indices)]
+        item = dict(images=pixels, frame_ids=indices, frame_capture_ns=indices,
+                    frame_available_ns=indices, frame_target_versions=(target,)*4,
+                    episode_id='ep', target_version=target)
+        out = cache.prepare(item, torch.device('cpu'), dtype)
+        assert torch.equal(out, torch.as_tensor(pixels).to(dtype).div(255.))
+        return out
+
+    original = prepare((0,0,1,2))
+    assert prepare((0,0,1,2)) is original
+    prepare((1,2,4,4))
+    assert torch.equal(original, torch.as_tensor(source[[0,0,1,2]]).float().div(255.))
+    source[4].fill(255)  # Reused IDs must not authorize pixels from another capture target.
+    prepare((1,2,4,4), target='b')
+    prepare((1,2,4,4), target='b', dtype=torch.float16)
+    fallback = dict(images=source[:4])
+    assert cache.prepare(fallback, torch.device('cpu'), torch.float16) is fallback['images']
+
+
 def test_platon_real_forward_backward_forecast_fork_reset_and_no_lm_copy():
     import torch
     p=make_policy();s=sample();before={k:v.clone() for k,v in p.lm.state_dict().items()}
@@ -93,7 +121,7 @@ def test_ordered_chunk_sampler_never_crosses_episodes():
     from legamer.adapters.trainer import MixedGameTrainer
     from legamer.dataset.mixed import TickReference
     ref=TickReference('game',None,'ui_client_px','b',1,50,None,None,True)
-    t=object.__new__(MixedGameTrainer);t.stateful=True;t.chunk_steps=3;t.burn_in=3;t.rng=np.random.default_rng(1)
+    t=object.__new__(MixedGameTrainer);t.stateful=True;t.chunk_steps=3;t.burn_in=3;t.frame_stack=1;t.rng=np.random.default_rng(1)
     t.mixed=SimpleNamespace(sample=lambda rng:ref)
     class DS:
         index=[('a',0),('a',1),('b',0),('b',1),('b',2)]
@@ -134,6 +162,16 @@ def test_ordered_real_training_burnin_detach_and_temporal_replay(tmp_path):
             for at in (60,110,160,210,260,310):
                 clock.t=origin+at*1_000_000;observer.emit('move',value=(1.,0.));session.poll()
     p=make_policy();trainer=MixedGameTrainer(p,dict(game=root),chunk_steps=2,burn_in=1,drop_prob=.5,recon_weight=0.,frame_stack=4,training_capabilities=(True,)*112,keep_idle_ratio=1.)
+    assert trainer.datasets['game'].cache.budget == 128 * 1024 * 1024
+    options = dict(training_capabilities=(True,) * 112, keep_idle_ratio=1.)
+    short = MixedGameTrainer(p, dict(game=root), **options)
+    assert all(ep['replay'].indexed_video for ep in short.datasets['game'].episodes.values())
+    assert short.datasets['game'].cache.budget == 32 * 1024 * 1024
+    assert not hasattr(short.mixed.games['game'][0], 'action')
+    random = MixedGameTrainer(p, dict(game=root), stateful=False, **options)
+    assert random.datasets['game'].cache.budget == 128 * 1024 * 1024
+    explicit = MixedGameTrainer(p, dict(game=root), cache_bytes=16 * 1024 * 1024, **options)
+    assert explicit.datasets['game'].cache.budget == 16 * 1024 * 1024
     visits=[];original=p.features
     def observe(item):
         visits.append((item['episode_id'],item['decision_ns'],torch.is_grad_enabled(),item['goal_text']))
@@ -147,6 +185,14 @@ def test_ordered_real_training_burnin_detach_and_temporal_replay(tmp_path):
         assert p._state_bundle['central_memory'].grad_fn is None
     # Exact recorded/live 4-frame trace comparison, without importing future frames.
     ds=trainer.datasets['game'];eid=ds.episode_ids[0];episode=ds.episodes[eid]
+    clips = ds.load_chunk([0, 0, 1])
+    assert np.shares_memory(clips[0]['images'], clips[1]['images'])
+    for clip, index in zip(clips, (0, 0, 1)):
+        reference = ds[index]
+        np.testing.assert_array_equal(clip['images'], reference['images'])
+        np.testing.assert_array_equal(clip['action_loss_mask'], reference['action_loss_mask'])
+        assert clip['frame_ids'] == reference['frame_ids']
+    assert not np.shares_memory(clips[0]['images'], ds[0]['images'])
     ring=RecentFrameStack(frame_size=p.frame_size);j=0
     for i,(which,tick) in enumerate(ds.index):
         if which!=eid:continue
@@ -156,6 +202,11 @@ def test_ordered_real_training_burnin_detach_and_temporal_replay(tmp_path):
         live=ring.snapshot(s['decision_ns'])
         assert np.array_equal(live['images'],s['images']) and live['frame_ids']==s['frame_ids']
         assert max(s['frame_available_ns'])<=s['decision_ns']
+
+    path=next((root/'signals').glob('*.parquet'))
+    path.write_bytes(path.read_bytes()+b'changed')
+    with pytest.raises(ValueError,match='asset checksum/path mismatch'):
+        MixedGameTrainer(p,dict(game=root),**options)
 
 def test_with_audio_explicit_inputs_and_shared_instruction_mailbox():
     import torch
@@ -167,8 +218,9 @@ def test_with_audio_explicit_inputs_and_shared_instruction_mailbox():
     runtime=AsyncPipeline(BackendSpec('test_temporal_runtime:FakeCapture'),BackendSpec('test_temporal_runtime:FakePolicy'),BackendSpec('test_temporal_runtime:FakeActuator',dict(audit='unused')),config=AsyncConfig(width=8,height=8))
     try:
         runtime.set_instruction('[USER] stop',source='user',ttl_ns=10,now_ns=100)
-        assert _instruction(runtime.slots,runtime.config,109,0)['goal_text']=='[USER] stop'
-        assert _instruction(runtime.slots,runtime.config,110,0)['goal_text']==''
+        active=_instruction(runtime.slots[3],109)
+        assert active['goal_text']=='[USER] stop' and active['goal_source']=='user'
+        assert _instruction(runtime.slots[3],110)==dict(active,goal_text='',goal_source=None)
     finally:runtime.stop()
 
 
@@ -182,7 +234,24 @@ def test_real_backend_checkpoint_loader_fake_live_and_protection_failure(tmp_pat
     torch.save(dict(model=p.lm.state_dict(),config=asdict(p.lm.cfg),step=5),lm_path)
     torch.save(p.checkpoint_payload(),artifact)
     backend=HNetPolicyBackend(lm_path,device='cpu',architecture='unified_platon',action_format='action-v2',vision_config=p.vision.cfg.to_dict(),policy_checkpoint=artifact,deployment_contract=c.to_dict())
-    s=sample((448,768),c);backend.prewarm(s);chunk=backend.predict_chunk(s,commit_prefix=4)
+    from hnets.action_codec import encode_chunk as encode_hnet_chunk
+    from legamer.core.codec import decode_chunk, encode_chunk
+
+    predict_chunk = backend.policy.predict_chunk
+    emitted = []
+
+    def record_chunk(*args, **kwargs):
+        chunk = predict_chunk(*args, **kwargs)
+        emitted.append(chunk)
+        return chunk
+
+    s=sample((448,768),c);backend.prewarm(s)
+    monkeypatch.setattr(backend.policy, 'predict_chunk', record_chunk)
+    chunk=backend.predict_chunk(s,commit_prefix=4)
+    assert chunk is emitted[0]
+    wire = encode_chunk(chunk)
+    assert wire == encode_chunk(decode_chunk(encode_hnet_chunk(emitted[0])))
+    assert decode_chunk(wire) == chunk
     assert backend.validated_artifact and chunk.action_format=='action-v2' and len(chunk.steps)==4
     assert backend.policy._state_bundle['tick']==1
     backend.close()

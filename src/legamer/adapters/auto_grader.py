@@ -77,13 +77,18 @@ def _normalized(values):
 
 
 def grade_episode_offline(dataset_root,episode_id,rules,*,embedder=None,roi_detector=None,sample_stride=5,ffmpeg=None,write_sidecar=True):
-    rules=tuple(rules)
+    return _grade_episode(dataset_root, episode_id, tuple(rules), {}, embedder=embedder,
+                          roi_detector=roi_detector, sample_stride=sample_stride, ffmpeg=ffmpeg,
+                          write_sidecar=write_sidecar)
+
+
+def _grade_episode(dataset_root,episode_id,rules,references,*,embedder=None,roi_detector=None,sample_stride=5,ffmpeg=None,write_sidecar=True):
     if not rules or len({r.name for r in rules})!=len(rules) or type(sample_stride) is not int or sample_stride<1 or (embedder is None)==(roi_detector is None):raise ValueError('unique rules, positive stride, exactly one offline backend required')
-    replay=ReplayEnv(dataset_root,episode_id,ffmpeg=ffmpeg);references={};by_name={r.name:r for r in rules}
+    replay=ReplayEnv(dataset_root,episode_id,ffmpeg=ffmpeg);by_name={r.name:r for r in rules}
     if roi_detector is not None:
         if not {t.name for t in roi_detector.templates}<=set(by_name):raise ValueError('ROI names require grade rules')
         roi_detector.reset()
-    else:
+    elif not references:
         for rule in rules:
             vectors=[]
             if rule.prompts:vectors.append(_normalized(embedder.embed_texts(rule.prompts)))
@@ -117,5 +122,8 @@ def grade_episode_offline(dataset_root,episode_id,rules,*,embedder=None,roi_dete
 
 
 def grade_dataset_offline(dataset_root,rules,**kwargs):
-    rows=[grade_episode_offline(dataset_root,eid,rules,**kwargs) for eid in list_episodes(dataset_root)]
+    episode_ids = list_episodes(dataset_root)
+    references = {}
+    rules = tuple(rules) if episode_ids else ()
+    rows = [_grade_episode(dataset_root, eid, rules, references, **kwargs) for eid in episode_ids]
     return dict(episodes=len(rows),events=sum(r['matched_events'] for r in rows),positive=sum(r['positive'] for r in rows),negative=sum(r['negative'] for r in rows),details=rows)

@@ -197,10 +197,12 @@ class SafeExecutionController:
             if reason is None and self.driver.dry_run:reason='dry_run'
             if reason is None:
                 try:
-                    forecast=copy.deepcopy(self.core);forecast.submit(chunk);begin=len(forecast.history)
-                    forecast.advance(chunk.start_ms+chunk.steps[chunk.commit_prefix-1].offset_ms)
+                    # Keep live state and pending input cleanup, but start the forecast's audit list empty.
+                    forecast=copy.deepcopy(self.core,{id(self.core.history):[]})
+                    forecast.submit(chunk)
+                    effects=forecast.advance(chunk.start_ms+chunk.steps[chunk.commit_prefix-1].offset_ms)
                     x,y=self.cursor;w,h,_,_=self.binding.geometry;forecast_carry=self.carry
-                    for e in forecast.history[begin:]:
+                    for e in effects:
                         if e.kind=='text':raise ActionConflict('unsupported_text')
                         if e.kind=='move':
                             delta,forecast_carry=quantize_motion(e.value,forecast_carry) if self.is_v2 else (e.value,forecast_carry)

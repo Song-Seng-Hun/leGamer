@@ -56,7 +56,7 @@ def test_audio_flac_commit_crop_discard_and_source_failure(tmp_path):
     before=hashlib.sha256(path.read_bytes()).hexdigest()
     with pytest.raises(ValueError):audio.commit(root,eid)
     audio.discard();assert source.stopped and audio.path.is_file() and audio.meta_path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()==before
-    cancelled=RecordingAudioSidecar(FakeAudioSource(),spool_dir=tmp_path/'cancel',background=False);cancelled.pump();cancelled.discard();assert not (tmp_path/'cancel').exists()
+    cancelled=RecordingAudioSidecar(FakeAudioSource(),spool_dir=tmp_path/'cancel',background=False);cancelled.pump();cancelled.discard();assert not list((tmp_path/'cancel').iterdir())
     from legamer.runtime.voice_capture import WindowsMicSource
     from types import SimpleNamespace
     native=WindowsMicSource.__new__(WindowsMicSource);native.running=True;native.buffers=[(None,SimpleNamespace(flags=1))]
@@ -65,7 +65,7 @@ def test_audio_flac_commit_crop_discard_and_source_failure(tmp_path):
         def read_pcm16(self):raise OSError('mic disconnected')
     source=Broken();failed=RecordingAudioSidecar(source,spool_dir=tmp_path/'error')
     assert failed.stop_event.wait(.03)==False
-    failed.discard();assert source.stopped and not (tmp_path/'error').exists() and failed.error is not None
+    failed.discard();assert source.stopped and not list((tmp_path/'error').iterdir()) and failed.error is not None
 
 
 def test_session_fake_mic_optin_commit_cancel_and_disabled(tmp_path):
@@ -77,6 +77,7 @@ def test_session_fake_mic_optin_commit_cancel_and_disabled(tmp_path):
     ctrl.select_target(123);ctrl.start();ctrl.poll();ctrl.stop();assert not sources
     ctrl=SessionController(tmp_path/'enabled',backend=b,clock_factory=lambda:c,record_audio=True,audio_source_factory=factory)
     ctrl.select_target(123);ctrl.start();ctrl.poll();eid=ctrl.session.segment.episode_id;c.t+=100_000_000;ctrl.poll();ctrl.stop()
+    assert ctrl.wait_audio_finalizers(15)
     path=tmp_path/'enabled/audio'/f'{eid}.flac';assert path.is_file() and sources[-1].stopped
     from legamer.tools.stt_batch import read_mic_audio
     assert len(read_mic_audio(path))>0
@@ -122,8 +123,11 @@ def test_voice_trainer_tick_goal_before_dropout_and_defaults(tmp_path):
     _,fallback=plain._next_sample()
     write_episode_goals(root,eid,[GoalSegment(eid,0,10**12,'spoken override','voice_whisper')])
     trainer=MixedGameTrainer(policy,{'game':root},keep_idle_ratio=1.,drop_prob=0.,use_voice_goals=True,seed=3)
-    _,sample=trainer._next_sample();assert sample['decision_ns']==fallback['decision_ns'] and sample['goal_text']=='[SYS2] spoken override'
+    _,sample=trainer._next_sample()
+    assert sample['decision_ns']==fallback['decision_ns']
+    assert (sample['goal_text'],sample['goal_source'])==('[USER] spoken override','user')
     assert 'spoken override' not in fallback['goal_text']
     row=trainer.train_step();assert np.isfinite(row['loss']) and not any(p.grad is not None for p in policy.lm.parameters())
     dropped=MixedGameTrainer(policy,{'game':root},keep_idle_ratio=1.,drop_prob=1.,use_voice_goals=True)
-    assert dropped._next_sample()[1]['goal_text']==''
+    _,sample=dropped._next_sample()
+    assert (sample['goal_text'],sample['goal_source'])==('',None)

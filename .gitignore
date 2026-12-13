@@ -40,6 +40,8 @@ outputs/
 *.onnx
 
 # Local config & secrets
+private/
+**/dialogue_augmentation/
 .env
 .env.*
 local-host.md

@@ -40,25 +40,40 @@ class InferenceHUD:
         self.border=CaptureBorder(protection);self.border.set_label(label)   # no hover-dodge here: AI output stays fully visible
         if area is not None:self.border.set_area(area)
         self.overlays=(self.goal,self.text,self.actions)+((self.border,) if show_border else ());self.version=-1;self.text_ns=-1
+        self._pending_snapshot=None;self._snapshot_ns=-1;self._closed=False
     def show(self):
         for overlay in self.overlays:
             if overlay is self.actions and not self.show_actions:continue
             if not overlay.show_protected():
                 self.close();raise RuntimeError('inference HUD capture protection failed: '+overlay.protection_error)
+        self._closed=False;self._snapshot_ns=-1
+
+    def queue_snapshot(self,event):
+        if self._closed or not self.show_actions:return
+        pending=self._pending_snapshot
+        if pending is None or event['sampled_ns']>=pending['sampled_ns']:
+            self._pending_snapshot=event
+
+    def flush_snapshot(self):
+        event=self._pending_snapshot
+        self._pending_snapshot=None
+        if event is not None:self.feed(event)
+
     def feed(self,event):
         kind=event['kind'];now=event.get('at_ns',time.monotonic_ns())
         if kind in ('instruction','instruction_cleared') and event['instruction_version']>=self.version:
-            self.goal.text=format_goal(event['goal_text'],event.get('goal_source'))[0];self.version=event['instruction_version']
+            self.goal.text=format_goal(event['goal_text'],event.get('goal_source'))[0];self.version=event['instruction_version'];self.goal.update()
         elif kind=='talk' and now>=self.text_ns:
-            self.text_ns=now;self.subtitle.text=event.get('text','')[-512:];self.subtitle.visible=bool(self.subtitle.text)
-        elif kind=='snapshot' and self.show_actions:
+            self.text_ns=now;self.subtitle.text=event.get('text','')[-512:];self.subtitle.visible=bool(self.subtitle.text);self.text.update()
+        elif kind=='snapshot' and self.show_actions and not self._closed and event['sampled_ns']>=self._snapshot_ns:
             names=CHANNELS_V2 if event['action_format']=='action-v2' else CHANNELS
             if len(names)!=len(event['held']):raise ValueError('HUD channel registry mismatch')
             self.inputs.set_pressed({k for k,v in zip(names,event['held']) if v},event['sampled_ns'])
             self.inputs.motion(*event['motion'],event['sampled_ns'])
+            self._snapshot_ns=event['sampled_ns'];self.actions.update()
         elif kind in ('error','stopped','deadman','stale_observation','expired_action_edge','expired_horizon','missed_phase'):self.close()
-        for overlay in self.overlays:overlay.update()
     def close(self):
+        self._closed=True;self._pending_snapshot=None
         self.inputs.clear();self.subtitle.text='';self.subtitle.visible=False;self.goal.text=''
         for overlay in self.overlays:overlay.hide()
         self.border.hide()
@@ -100,12 +115,14 @@ def run_inference_hud(runtime,seconds):
     app=QApplication.instance() or QApplication([]);area=inference_area(runtime)
     hud=InferenceHUD(area=area,label=inference_label(runtime,area));hud.show();prior=runtime.event_listener
     def receive(event):
-        hud.feed(event)
+        if event['kind']=='snapshot':hud.queue_snapshot(event)
+        else:hud.feed(event)
         if prior is not None:prior(event)
     runtime.event_listener=receive;deadline=time.monotonic()+seconds;timer=QTimer();timer.setInterval(30)
     def tick():
         runtime._drain()
         if runtime.stop_event.is_set() or time.monotonic()>=deadline or any(p.exitcode is not None for p in runtime.processes.values()):app.quit()
+        else:hud.flush_snapshot()
     timer.timeout.connect(tick);timer.start()
     try:app.exec()
     finally:timer.stop();hud.close();runtime.event_listener=prior

@@ -80,11 +80,63 @@ def test_video_import_cut_geometry_timestamps_and_unlabeled(tmp_path):
     assert labels[4]['held_before'][0]
 
 
-def test_pretrain_checkpoint_policy_idm_and_shape_guard(tmp_path):
+def test_shared_optimizer_step_keeps_cpu_nonfinite_policies():
+    import torch
+    from legamer.adapters.optimizer_step import optimizer_step
+
+    model=torch.nn.Linear(1,1,bias=False)
+    weight=model.weight
+    optimizer=torch.optim.SGD(model.parameters(),lr=.1)
+    before=weight.detach().clone()
+    with pytest.raises(ValueError,match='nonfinite training loss'):
+        optimizer_step(model,optimizer,None,weight.sum()*float('nan'),1.)
+    assert weight.grad is None
+    with pytest.raises(ValueError,match='nonfinite training gradient'):
+        optimizer_step(model,optimizer,None,(weight-before).sqrt().sum(),1.)
+    assert torch.equal(weight,before)
+
+    optimizer.zero_grad(set_to_none=True)
+    result=optimizer_step(model,optimizer,None,(weight-before).sqrt().sum(),1.,check_finite=False)
+    assert result['skipped']==0 and np.isinf(result['grad_norm'])
+
+
+@pytest.mark.parametrize('check_finite',[False,True])
+def test_shared_optimizer_step_unscales_clips_and_skips(check_finite):
+    import torch
+    from legamer.adapters.optimizer_step import optimizer_step
+
+    model=torch.nn.Linear(1,1,bias=False)
+    weight=model.weight
+    optimizer=torch.optim.SGD(model.parameters(),lr=.1)
+    scaler=torch.amp.GradScaler('cpu',init_scale=32)
+    before=weight.detach().clone()
+    result=optimizer_step(model,optimizer,scaler,2*weight.sum(),1.,check_finite=check_finite)
+    assert result['skipped']==0 and result['grad_norm']==pytest.approx(2.)
+    torch.testing.assert_close(weight,before-.1)
+
+    optimizer.zero_grad(set_to_none=True)
+    before=weight.detach().clone()
+    result=optimizer_step(model,optimizer,scaler,(weight-before).sqrt().sum(),1.,check_finite=check_finite)
+    assert result['skipped']==1 and scaler.get_scale()==16
+    assert torch.equal(weight,before)
+
+
+def test_pretrain_checkpoint_policy_idm_and_shape_guard(tmp_path,monkeypatch):
     import torch
     from legamer.adapters.vpt import VisionPretrainer,load_vision_checkpoint,save_vision_checkpoint,HiTInverseDynamicsModel,export_policy_vision_checkpoint
     torch.set_num_threads(1);torch.manual_seed(11);root,result=imported(tmp_path)
-    trainer=VisionPretrainer(root,dim=64,batch_size=2,lr=1e-3)
+    seen_markers = []
+    read_table = pq.read_table
+
+    def count_markers(path, *args, **kwargs):
+        if isinstance(path, (str, Path)) and Path(path).parent.name == 'episodes':
+            seen_markers.append(Path(path).stem)
+        return read_table(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pq, 'read_table', count_markers)
+        trainer=VisionPretrainer(root,dim=64,batch_size=2,lr=1e-3)
+    assert seen_markers == sorted(result['episodes'])
     replay=ReplayEnv(result['root'],result['episodes'][0]);image=next(replay.observations()).image
     x=torch.tensor(image.copy(),dtype=torch.float32)[None]/255
     with torch.no_grad():before=float(trainer.vision.reconstruction_loss(x,weight=1.)['loss'])
@@ -131,15 +183,47 @@ def test_idm_frozen_training_pseudo_provenance_and_mixed_bc(tmp_path):
     # pixels must not attribute another controller's action to the current label.
     from legamer.dataset.recorder import digest,write_table
     hroot=tmp_path/'human'/'example';heid=list_episodes(hroot)[0];sig=hroot/'signals'/f'{heid}.parquet'
-    records=pq.read_table(sig).to_pylist();boundary=records[len(records)//2]['decision_ns']
-    for row in records:row['input_epoch']=0 if row['decision_ns']<boundary else 1
+    records=pq.read_table(sig).to_pylist();boundary=records[-1]['decision_ns']
+    first_action = json.loads(records[0]['action_json'])
+    records[0]['action_json'] = json.dumps(asdict(ActionStep(first_action['step_id'], first_action['offset_ms'])))
+    for tick, row in enumerate(records):
+        row['input_epoch'] = 0 if row['decision_ns'] < boundary else 1
+        row['control_source'] = 'policy' if tick == len(records)//2 else 'demo'
     write_table(sig,records);marker_path=hroot/'meta/episodes'/f'{heid}.parquet';marker=pq.read_table(marker_path).to_pylist()[0]
     assets=json.loads(marker['assets_json']);assets[f'signals/{heid}.parquet']=digest(sig);marker['assets_json']=json.dumps(assets);write_table(marker_path,[marker])
-    bounded=IDMTrainer(tmp_path/'human',dim=64,vision_checkpoint=eye,freeze_vision=True,keep_idle_ratio=1.)
+    from legamer.dataset.mixed import filter_idle_ticks
+    seed, idle_ratio = 23, .5
+    bounded=IDMTrainer(tmp_path/'human',dim=64,vision_checkpoint=eye,freeze_vision=True,keep_idle_ratio=idle_ratio,seed=seed)
     assert len(bounded.refs)<len(trainer.refs)
     for game,eid,i,_,_ in bounded.refs:
         frame_rows=bounded.datasets[game].episodes[eid]['replay'].frames
         assert not (frame_rows[i-1]['available_ns']<boundary<=frame_rows[i+1]['available_ns'])
+
+    # Compare the complete candidate order with the former per-triplet scan.
+    replay = bounded.datasets['example'].episodes[heid]['replay']
+    frame_times = [row['available_ns'] for row in replay.frames]
+    label_times = [row['decision_ns'] for row in records]
+    expected = []
+    rng = np.random.default_rng(seed)
+    selected = filter_idle_ticks(records, keep_idle_ratio=idle_ratio, rng=rng)
+    assert selected.idle_total > 0 and selected.idle_kept < selected.idle_total
+    for tick in selected.kept_indices:
+        row = records[tick]
+        index = int(np.searchsorted(frame_times, row['decision_ns'], side='right') - 1)
+        if not 0 < index < len(frame_times) - 1:
+            continue
+        lo = max(0, int(np.searchsorted(label_times, frame_times[index - 1], side='right') - 1))
+        hi = int(np.searchsorted(label_times, frame_times[index + 1], side='right'))
+        binding = row['input_epoch'], row['control_source']
+        if any((candidate['input_epoch'], candidate['control_source']) != binding for candidate in records[lo:hi]):
+            continue
+        data = json.loads(row['action_json'])
+        data['commands'] = tuple(data['commands'])
+        action = ActionStep(**data)
+        if action.text is None and action.kind == 'STATE':
+            expected.append(('example', heid, index, action, tuple(row.get('supported', (True,) + (False,) * 62))))
+    assert bounded.refs == expected
+    assert bounded.rng.bit_generator.state == rng.bit_generator.state
     before={str(p.relative_to(source)):hashlib.sha256(p.read_bytes()).hexdigest() for p in source.rglob('*') if p.is_file()}
     with pytest.raises(ValueError,match='separate'):pseudo_label_dataset(idm,source,source)
     out=tmp_path/'pseudo';stats=pseudo_label_dataset(idm,source,out,min_confidence=0.)
@@ -165,6 +249,108 @@ def test_idm_frozen_training_pseudo_provenance_and_mixed_bc(tmp_path):
     both=MixedGameTrainer(policy,{'recorded':tmp_path/'human'/'example','pseudo':out/'demo'},keep_idle_ratio=1.,drop_prob=0.,recon_weight=.1)
     assert set(both.mixed.game_names)=={'recorded','pseudo'}
     assert np.isfinite(both.train_step()['loss'])
+
+
+def test_pseudo_label_button_order_and_causal_held_before(tmp_path, monkeypatch):
+    from legamer.adapters.vpt import pseudo_label_dataset
+    from legamer.core.codec import ActionStep, CHANNELS
+
+    channel = CHANNELS.index('A')
+
+    class ScriptedIDM:
+        def __init__(self):
+            self.predictions = iter(((1, .9), (2, .9), (1, .9), (3, .9), (1, .2), (1, .9)))
+
+        def predict_step(self, frames, *, dt_seconds):
+            code, confidence = next(self.predictions, (0, .9))
+            commands = [0] * len(CHANNELS)
+            commands[channel] = code
+            return ActionStep('fixture', 0, commands=tuple(commands)), confidence
+
+    source, _ = imported(tmp_path)
+    out = tmp_path/'pseudo'
+    decoded = []
+    observations = ReplayEnv.observations
+
+    def count_decode(replay):
+        decoded.append(replay.root)
+        return observations(replay)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ReplayEnv, 'observations', count_decode)
+        result, = pseudo_label_dataset(ScriptedIDM(), source, out)
+    assert len(decoded) == 1 and decoded[0].is_relative_to(source)
+    assert ReplayEnv(out/result['game'], result['episode_id']).validate()['frames_valid']
+    signal = out/result['game']/'signals'/f"{result['episode_id']}.parquet"
+    rows = pq.read_table(signal).to_pylist()
+    assert [row['held_before'][channel] for row in rows[:8]] == [
+        False, False, True, False, True, False, False, True,
+    ]
+    assert [json.loads(rows[tick]['action_json'])['commands'][channel]
+            for tick in (1, 2, 3, 4, 6)] == [1, 2, 1, 3, 1]
+    assert all(rows[tick]['label_available_ns'] == rows[tick+1]['decision_ns'] for tick in range(1, 7))
+    assert not rows[5]['loss_mask'] and rows[5]['action_json'] is None
+
+
+@pytest.mark.parametrize('corrupt', ['video', 'frame index', 'signals'])
+def test_pseudo_labels_reject_damaged_staged_assets_before_publish(tmp_path, monkeypatch, corrupt):
+    from legamer.adapters import vpt
+    from legamer.core.codec import ActionStep
+    from legamer.dataset import recorder
+
+    class IdleIDM:
+        def predict_step(self, *args, **kwargs):
+            return ActionStep('idle', 0), .9
+
+    source, _ = imported(tmp_path)
+    out = tmp_path/'pseudo'
+    expected_error = 'copied asset checksum mismatch'
+    if corrupt == 'signals':
+        write_table = recorder.write_table
+
+        def altered_signals(path, rows):
+            assert path.parent.name == 'signals'
+            changed = list(rows)
+            changed[0] = dict(changed[0], loss_mask=True)
+            write_table(path, changed)
+
+        monkeypatch.setattr(recorder, 'write_table', altered_signals)
+        expected_error = 'derived signals round-trip mismatch'
+    else:
+        copy = vpt.shutil.copy2
+        suffix = '.mp4' if corrupt == 'video' else '.parquet'
+
+        def altered_copy(src, dst):
+            result = copy(src, dst)
+            if dst.parent.name == 'screen' and dst.suffix == suffix:
+                with dst.open('ab') as file:
+                    file.write(b'copy changed')
+            return result
+
+        monkeypatch.setattr(vpt.shutil, 'copy2', altered_copy)
+
+    with pytest.raises(ValueError, match=expected_error):
+        vpt.pseudo_label_dataset(IdleIDM(), source, out)
+    assert not list(out.glob('*/meta/episodes/*.parquet'))
+    assert not list(out.glob('*/videos/screen/*.mp4'))
+    assert not list(out.glob('*/.writer.lock'))
+
+
+def test_pseudo_label_rejects_corrupt_signals_before_idm(tmp_path):
+    from legamer.adapters.vpt import pseudo_label_dataset
+
+    class Never:
+        def predict_step(self, *args, **kwargs):
+            pytest.fail('corrupt signals reached IDM')
+
+    source, result = imported(tmp_path)
+    signal = Path(result['root'])/'signals'/f"{result['episodes'][0]}.parquet"
+    content = signal.read_bytes()
+    signal.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
+    out = tmp_path/'pseudo'
+    with pytest.raises(ValueError, match='asset checksum/path mismatch'):
+        pseudo_label_dataset(Never(), source, out)
+    assert not list(out.glob('*/meta/episodes/*.parquet'))
 
 
 @pytest.mark.skipif(os.environ.get('LEGAMER_GPU_TEST')!='1',reason='explicit CUDA FP16 smoke only')

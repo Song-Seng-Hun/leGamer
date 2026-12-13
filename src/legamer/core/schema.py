@@ -146,10 +146,13 @@ def _revisions(rows, id_field, group_fields, supersedes_field):
     return groups
 
 
+def _text_revision_groups(rows):
+    return _revisions(rows,'text_event_id',('episode_id','utterance_id','derivation_run_id'),'supersedes_text_event_id')
+
+
 def asof_text(rows,episode_id,decision_ns,view=DataView.LIVE_ASOF):
     ns(decision_ns); view=DataView(view)
-    rows=tuple(rows)
-    groups=_revisions(rows,'text_event_id',('episode_id','utterance_id','derivation_run_id'),'supersedes_text_event_id')
+    groups=_text_revision_groups(tuple(rows))
     selected=[]
     for (ep,_,_),items in groups.items():
         if ep!=episode_id: continue

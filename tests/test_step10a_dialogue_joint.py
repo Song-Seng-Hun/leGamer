@@ -106,11 +106,35 @@ def test_joint_updates_native_context_base_frozen_and_reload(tmp_path,monkeypatc
     from legamer.adapters.dialogue_trainer import JointDialogueTrainer,load_joint_checkpoint
     from legamer.adapters.dialogue_lora import extract_lora_state_dict,freeze_lm_base_keep_lora
     root=tmp_path/'data';data(root);actor=policy();before={k:v.clone() for k,v in actor.lm.state_dict().items()}
-    trainer=JointDialogueTrainer(actor,{'game':root},dialogue_jsonl=chat_file(tmp_path/'chat.jsonl'),dialogue_ratio=.5,keep_idle_ratio=1.,drop_prob=0.,max_bytes=96)
+    from legamer.adapters.trainer import MixedGameTrainer
+
+    init_game = MixedGameTrainer.__init__
+    finalized = {}
+
+    def capture_sampler(self, *args, **kwargs):
+        init_game(self, *args, **kwargs)
+        finalized.update(games=self.mixed.games, probabilities=self.mixed.probabilities,
+                         ordered=[ref for refs in self.mixed.games.values() for ref in refs])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MixedGameTrainer, '__init__', capture_sampler)
+        trainer=JointDialogueTrainer(actor,{'game':root},dialogue_jsonl=chat_file(tmp_path/'chat.jsonl'),dialogue_ratio=.5,keep_idle_ratio=1.,drop_prob=0.,max_bytes=96)
+    assert trainer.game.mixed.games is finalized['games']
+    assert trainer.game.mixed.probabilities is finalized['probabilities']
+    assert trainer.references == finalized['ordered']
     learned={k:v.clone() for k,v in actor.learned_state_dict().items()};lora=extract_lora_state_dict(actor);original=actor.session.consume_text;contexts=[]
     def consume(*a,**kw):contexts.append(bool((actor.session.center_state or {}).get('has_vision',False)));return original(*a,**kw)
     monkeypatch.setattr(actor.session,'consume_text',consume)
+    lookups=[]
+    class CountedTimeline(list):
+        def __iter__(self):
+            lookups.append(None)
+            return super().__iter__()
+    for episodes in trainer.rows.values():
+        for eid,timeline in episodes.items():
+            episodes[eid]=CountedTimeline(timeline)
     rows=[trainer.train_step(kind=kind) for kind in ('game','chat','game','chat')]
+    assert len(lookups)==2
     assert all(np.isfinite(row[key]) for row in rows for key in ('loss','action_loss','recon_loss','speak_gate_loss','text_loss'))
     assert rows[0]['action_loss']>0 and rows[0]['text_loss']>0 and rows[0]['speak_gate_loss']>0 and rows[1]['action_loss']==rows[1]['recon_loss']==0
     assert True in contexts and False in contexts
@@ -144,6 +168,39 @@ def test_game_only_delegates_identically_and_chat_never_calls_vision(tmp_path,mo
     active=JointDialogueTrainer(b,{'game':root},dialogue_jsonl=chat_file(tmp_path/'chat.jsonl'),dialogue_ratio=1.,keep_idle_ratio=1.,drop_prob=0.)
     def forbidden(*a,**kw):raise AssertionError('chat must not encode vision')
     monkeypatch.setattr(b,'features',forbidden);assert active.train_step()['kind']=='chat'
+
+
+def test_joint_gradscaler_skip_allows_next_update(tmp_path):
+    from legamer.adapters.dialogue_trainer import JointDialogueTrainer
+
+    class SkippingScaler:
+        value = 32.
+
+        def scale(self, loss):
+            return loss
+
+        def unscale_(self, optimizer):
+            pass
+
+        def get_scale(self):
+            return self.value
+
+        def step(self, optimizer):
+            if self.value == 16.:
+                optimizer.step()
+
+        def update(self):
+            self.value = 16.
+
+    root = tmp_path / 'data'
+    data(root)
+    trainer = JointDialogueTrainer(policy(), {'game': root}, keep_idle_ratio=1., drop_prob=0.)
+    trainer.game.scaler = SkippingScaler()
+    assert trainer.train_step(kind='game')['skipped'] == 1
+    with pytest.raises(ValueError, match='refusing nonfinite checkpoint'):
+        trainer.save_checkpoint(tmp_path / 'skipped.pt')
+    assert trainer.train_step(kind='game')['skipped'] == 0
+    assert trainer.save_checkpoint(tmp_path / 'resumed.pt').is_file()
 
 
 def test_inference_silence_forced_reply_byte_budget_and_zero_mask(tmp_path):

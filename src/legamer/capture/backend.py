@@ -113,6 +113,14 @@ def is_ignored_shell_process(name):
     return os.path.basename(name).lower() in SHELL_PROCESS_NAMES
 
 
+def _automatic_tracking_attributes(attributes):
+    """Taskbar/app eligibility for automatic metadata/audio, not manual choice."""
+    style=attributes.get('ex_style',0)
+    if style is None or style&(0x08000000|0x20) or attributes.get('cloaked',False) is not False:return False
+    # APPWINDOW explicitly requests an app button, including an owned app.
+    return bool(style&0x00040000) or (attributes.get('owner',0)==0 and not style&0x80)
+
+
 class Win32Backend:
     """PrintWindow to private DIB. A failed render is a drop, never a screen fallback."""
     def __init__(self,*,max_long_side=None,frame_size=None):
@@ -122,13 +130,18 @@ class Win32Backend:
         self.max_long_side=max_long_side;self.frame_size=frame_size
         self.u=C.WinDLL('user32',use_last_error=True);self.g=C.WinDLL('gdi32',use_last_error=True)
         self.k=C.WinDLL('kernel32',use_last_error=True)
+        self.dwm=C.WinDLL('dwmapi',use_last_error=True)
+        self.dwm.DwmGetWindowAttribute.argtypes=[W.HWND,W.DWORD,C.c_void_p,W.DWORD]
+        self.dwm.DwmGetWindowAttribute.restype=W.LONG  # HRESULT
+        self.get_ex_style=getattr(self.u,'GetWindowLongPtrW' if C.sizeof(C.c_void_p)==8 else 'GetWindowLongW')
+        self.get_ex_style.argtypes=[W.HWND,C.c_int];self.get_ex_style.restype=C.c_ssize_t
         self.k.OpenProcess.argtypes=[W.DWORD,W.BOOL,W.DWORD];self.k.OpenProcess.restype=W.HANDLE
         self.k.CloseHandle.argtypes=[W.HANDLE];self.k.CloseHandle.restype=W.BOOL
         self.k.QueryFullProcessImageNameW.argtypes=[W.HANDLE,W.DWORD,W.LPWSTR,C.POINTER(W.DWORD)]
         self.k.QueryFullProcessImageNameW.restype=W.BOOL
         signatures={
             'IsWindow':([W.HWND],W.BOOL),'IsWindowVisible':([W.HWND],W.BOOL),'IsIconic':([W.HWND],W.BOOL),
-            'GetForegroundWindow':([],W.HWND),'GetClientRect':([W.HWND,C.POINTER(W.RECT)],W.BOOL),
+            'GetWindow':([W.HWND,W.UINT],W.HWND),'GetForegroundWindow':([],W.HWND),'GetClientRect':([W.HWND,C.POINTER(W.RECT)],W.BOOL),
             'ClientToScreen':([W.HWND,C.POINTER(W.POINT)],W.BOOL),
             'GetWindowThreadProcessId':([W.HWND,C.POINTER(W.DWORD)],W.DWORD),
             'GetClassNameW':([W.HWND,W.LPWSTR,C.c_int],C.c_int),
@@ -188,31 +201,40 @@ class Win32Backend:
         If the foreground window is self or Windows shell (e.g. taskbar clicked to start recording),
         walks visible non-minimized windows in Z-order and prefers windows overlapping monitor_rect.
         """
-        def valid_name(pid):
-            if not pid or pid==os.getpid():return ''
-            name=self.process_name(int(pid))
-            return '' if is_ignored_shell_process(name) else name
+        candidate=self.foreground_window()
+        if candidate is None:candidate=self.topmost_window(monitor_rect=monitor_rect)
+        return self.process_name(candidate.state.pid) if candidate is not None else ''
 
-        hwnd=self.u.GetForegroundWindow()
-        if hwnd:
-            pid=W.DWORD();self.u.GetWindowThreadProcessId(hwnd,C.byref(pid))
-            name=valid_name(pid.value)
-            if name:return name
+    def _tracking_attributes(self,hwnd):
+        C.set_last_error(0)
+        style=self.get_ex_style(hwnd,-20)  # GWL_EXSTYLE; 0 is also valid.
+        if style==0 and C.get_last_error():style=None
+        cloaked=W.DWORD()
+        hr=self.dwm.DwmGetWindowAttribute(hwnd,14,C.byref(cloaked),C.sizeof(cloaked))
+        C.set_last_error(0)
+        owner=self.u.GetWindow(hwnd,4)  # GW_OWNER, not the parent/ancestor.
+        owner=None if not owner and C.get_last_error() else int(owner or 0)
+        return dict(ex_style=style,cloaked=bool(cloaked.value) if hr==0 else None,owner=owner)
 
-        # EnumWindows enumerates top-level windows in Z-order (front to back).
-        candidates=[]
+    def topmost_window(self,*,monitor_rect=None):
+        """Metadata/audio target in Z-order; never an admission for window capture.
+
+        Ignore own UI and shell/minimized/empty windows. With a monitor rectangle,
+        prefer an overlapping candidate, matching the existing folder-name rule.
+        """
+        first=None
         for row in self.list_windows():
-            if row.get('minimized'):continue
+            if row['pid']<=0 or row['pid']==os.getpid() or not row.get('visible',True) or row.get('minimized'):continue
+            if not _automatic_tracking_attributes(row):continue
             w,h,ox,oy=row['client_rect']
-            if w<2 or h<2:continue
-            name=valid_name(row['pid'])
-            if not name:continue
-            if monitor_rect is not None:
-                ml,mt,mr,mb=monitor_rect
-                overlaps=not (ox+w<=ml or ox>=mr or oy+h<=mt or oy>=mb)
-                if overlaps:return name
-            candidates.append(name)
-        return candidates[0] if candidates else ''
+            if w<2 or h<2 or is_ignored_shell_process(self.process_name(row['pid'])):continue
+            state=WindowState(row['hwnd'],row['pid'],foreground=False,width=w,height=h,origin_x=ox,origin_y=oy)
+            candidate=ForegroundWindow(state,row['title'],'topmost')
+            if first is None:first=candidate
+            if monitor_rect is None:return candidate
+            ml,mt,mr,mb=monitor_rect
+            if not (ox+w<=ml or ox>=mr or oy+h<=mt or oy>=mb):return candidate
+        return first
 
     def foreground_window(self):
         """Foreground metadata only; no Z-order fallback and no screenshot."""
@@ -222,6 +244,7 @@ class Win32Backend:
         # Do not issue cross-thread WM_GETTEXT to our own GUI while it waits on I/O shutdown.
         if state.pid==os.getpid() or state.rejection(state.pid):return None
         if is_ignored_shell_process(self.process_name(state.pid)):return None
+        if not _automatic_tracking_attributes(self._tracking_attributes(hwnd)):return None
         kind=C.create_unicode_buffer(256)
         if not self.u.GetClassNameW(hwnd,kind,len(kind)):return None
         if capture_foreground(ForegroundWindow(state,'',kind.value)) is None:return None
@@ -234,11 +257,13 @@ class Win32Backend:
         result=[]
         def visit(hwnd,unused):
             state=self.status(hwnd)
-            if state.visible:
+            if state.visible and state.pid!=os.getpid():
+                # Never synchronously request our GUI title while it waits for I/O.
                 size=self.u.GetWindowTextLengthW(hwnd)+1;title=C.create_unicode_buffer(size)
                 self.u.GetWindowTextW(hwnd,title,size)
                 result.append(dict(hwnd=int(hwnd),title=title.value,pid=state.pid,
-                    client_rect=state.geometry,visible=state.visible,minimized=state.minimized))
+                    client_rect=state.geometry,visible=state.visible,minimized=state.minimized,
+                    **self._tracking_attributes(hwnd)))
             return True
         callback=self.callback_type(visit)
         if not self.u.EnumWindows(callback,0):raise C.WinError(C.get_last_error())

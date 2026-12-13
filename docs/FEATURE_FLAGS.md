@@ -4,9 +4,14 @@ Apply BACKLOG section 9: use proven benefits on their owning route; retain an ov
 
 | Option | Default | Selection and when to override |
 | --- | --- | --- |
+| `augment_dialogue init/plan/run/export` | Explicit offline | Initializes ignored generic persona/game profiles; plans without inference; runs only on a selected local/API endpoint with bounded attempts; exports explicitly approved language targets. `--images` requires an image-capable main model; text-only models need `--vision-url`/`--vision-model` for screen-grounded fills. No remote fallback or automatic trainer switch. See `LLM_DIALOGUE_AUGMENTATION.md`. |
+| `train_joint_dialogue.py --dialogue-targets` | Absent | Select reviewed LLM-derived self/assistant targets with source provenance in the legacy joint trainer. Preserves user instructions and uncovered replies; current split only. These persona texts are not literal source-audio transcripts. |
+| `plan_speech_fill` / `speech_fill/plan.json` | Absent | Run explicitly after confirmed STT when preparing sparse broadcast-commentary augmentation. Pending empty windows mask speech losses only; no generated text or runtime scheduler. Defaults: silence >=20s, edges 3–6s, windows 2–5s, rests 8–15s, total <=25%. Seed fixes placement; `--dry-run` previews and `--overwrite` explicitly replaces stale plans. See `SPEECH_FILL.md`. |
 | `HNetBCPolicy.realtime_accel` | `"auto"` | Native H-nets CUDA graphs and first-committed-step action decode run automatically on CUDA + policy eval + no_grad. CPU, train, and gradient-enabled calls use plain native execution. Use `"off"` for controlled A/B or capture diagnostics. Capture errors propagate; there is no silent fallback. |
 | `BoundedSession.checkpoint_center` | `True` | CUDA gradient-enabled training recomputes the native center append during backward to save activation memory. No effect on CPU/no_grad. Disable only for gradient parity checks or when activation memory is ample. |
 | `profile_latency` | `False` | Enable only when collecting synchronized CUDA stage timings; synchronizations affect throughput. |
+| `legamer_tray.py --profile-recording` / `LEGAMER_CAPTURE_PROFILE=1` | Off | Enable for a diagnostic recording to measure CPU capture/preprocess/spool/seal stages, queue pressure and process resources. Writes `<dataset>/performance/<session>.json`; no additional media capture. Nested/async timings overlap, profiling adds overhead, CPU excludes FFmpeg children. See `RECORDING_PROFILE.md`. |
+| Native vision DLL / `LEGAMER_NO_NATIVE_VISION` | On when installed for WGC/DXGI | Exact Pillow11.3 bilinear preprocessing and packed input/output copies on the owning recording path. No extra capture or hooks. Set `LEGAMER_NO_NATIVE_VISION=1` only for controlled reference A/B/diagnostics. Without the DLL/custom/GDI sources, the existing Python converter remains the required implementation. HDR keeps the existing quantization. See `NATIVE_VISION.md`. |
 | `max_center_tokens` | `256` | Native rolling KV budget. S/conv/Lattice memory persists while expired attention keys are evicted and rebased. Raise only after measuring latency/VRAM; not equivalent to unbounded attention. |
 | `horizon` | `4` | Learned action trajectory horizon. Auto inference executes one committed step with native prefix decode; text-ready states retain full future payload validation. Training still uses the full horizon. |
 | `vision_backend` | `"hit_learned"` | Default own-HiT vision (`LearnedHiTPrecisionBridge`, learned stride-4/8/16 hierarchy + native 16:9 768x432 support + training-only U-Net RGB reconstruction). Legacy `"hit_precision"` (for old B_hit checkpoints), `"conv_precision"` (positive control), and `"hit"` (Step 2–6 regression tests) remain explicit overrides. No external pretrained backbone. |
@@ -167,3 +172,57 @@ only for separately trained typed pen8 data; native PT_PEN execution is refused.
 System1 device switching is host-disarmed by default; use the explicit host gate
 and whitelist for a single-owner pair session. Gamepad/VR are non-live contracts.
 See [ACTION_DEVICES.md](ACTION_DEVICES.md) for schemas, masks and limitations.
+
+
+### Tray video and process tracking
+The production tray always records the whole leftmost monitor. The game/audio
+tracking menu pins a selected process or follows the foreground automatically;
+an absent/closed tracked window never pauses monitor video. Process audio is
+disabled while no process is tracked; the microphone remains continuous. A
+stable process change seals an episode before changing process-audio ownership.
+The recording directory stays fixed; `window_tracking_json` frame metadata and
+the session journal record tracking changes. Manual game names remain primary.
+`capture_target` preferences and old monitor/active_window commands are retained
+as tracking aliases. A selected HWND is intentionally not persisted at restart.
+The explicit window-only SessionController injection (no monitor_backend) remains
+for existing API/tests; CaptureSession window-client privacy gates are unchanged.
+Remove that branch only when its external API consumers migrate to monitor video.
+Changed errors are recorded locally in `diagnostics/recorder_errors.jsonl` under
+the output root, so pythonw tooltip truncation does not hide the actual cause.
+
+
+Tray tracking priority: selected live foreign process -> eligible foreground ->
+topmost visible non-shell foreign window in Z-order -> ordinary monitor fallback.
+All choices keep monitor video; no candidate is not an error or a video gate.
+Process audio waits without a candidate; it never falls back to a system mix.
+Folder-name fallback uses the same native topmost selector. See RECORDING_PROFILE.md
+for preserving the existing recording format/range when enabling profiling.
+
+Automatic foreground/Z-order tracking excludes NOACTIVATE, TRANSPARENT and
+DWM-cloaked windows, including candidates whose native style/cloak query failed.
+It also requires an unowned non-TOOLWINDOW app, or explicit APPWINDOW style;
+owned status cards without APPWINDOW are skipped even when clicked.
+TOPMOST or LAYERED alone does not exclude an ordinary app. Explicit manual
+selection is unchanged. These filters affect metadata/process-audio selection,
+never the full-monitor video field of view.
+
+
+Recording readiness: normal tray startup prewarms pure CPU dependencies and
+codec capability probes; the record toggle is enabled after readiness. No
+screen/input/mic source is created before record intent. GUI auto-game delay is
+zero by default; explicit library delay remains supported. Start chime/mic order
+is preserved. Successful FFmpeg probes are reused only for unchanged executable
+identity+size+timestamps+mode; failed checks and explicit-path rejection keep their
+normal behavior. All-frame exact integer quality/integrity gates stay enabled.
+
+
+## Native PCM16 FLAC (automatic recording path)
+
+PCM16 mic and game clips use SoundFile/libsndfile directly, with integer samples,
+format/frame-count verification, fsync and atomic rename. No per-clip subprocess
+and no codec-failure fallback. Capture/UI extras require soundfile>=0.13,<0.14;
+install those extras before recording. Pure codec import is warmed best-effort before UI
+readiness; a missing package/DLL cannot disable video-only recording. Missing
+native FLAC support prevents microphone activation at its strict preflight.
+8/24/32bit game audio keeps the FFmpeg path (full32bit precision required).
+FFmpeg preflight remains for the recorder/video contract. No new user flag.

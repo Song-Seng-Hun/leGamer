@@ -1,11 +1,13 @@
 """Live stale-suffix handling uses fake drivers/clocks only."""
 from dataclasses import replace
+from types import SimpleNamespace
 import copy,json
 import numpy as np
 import pytest
 from legamer.runtime.chunk_runner import plan_phase
 from legamer.runtime.async_pipeline import AsyncConfig
-from legamer.core.action_v2 import ActionChunkV2,ActionStepV2,MotionSpec
+from legamer.runtime.instruction_slot import InstructionSlot
+from legamer.core.action_v2 import ActionChunkV2,ActionStepV2,ActionStateV2,MotionSpec
 from test_action_v2_execution import setup,chunk,cmds
 
 def test_policy_leads_edges_and_horizon():
@@ -73,7 +75,7 @@ def test_masked_middle_row_retains_tbptt_gradient(monkeypatch):
         def reset_memory(self,*a):self.h=torch.tensor(0.)
         def features(self,item):self.h=self.h+self.w*item['x']
         def detach_memory(self):self.h=self.h.detach()
-    p=Policy();t=object.__new__(mod.MixedGameTrainer);t.policy=p;t.optimizer=torch.optim.SGD([p.w],lr=0.);t.use_cuda=False;t.grad_clip=100.;t.use_quality_weights=False;t.recon_weight=0.
+    p=Policy();t=object.__new__(mod.MixedGameTrainer);t.policy=p;t.optimizer=torch.optim.SGD([p.w],lr=0.);t.use_cuda=False;t.scaler=None;t.grad_clip=100.;t.use_quality_weights=False;t.recon_weight=0.
     rows=[dict(x=1.,action_loss_mask=np.array([True])),dict(x=3.,action_loss_mask=np.array([False])),dict(x=0.,action_loss_mask=np.array([True]))]
     t._ordered_samples=lambda:([('g',s) for s in rows],0)
     def loss(policy,item,**kw):
@@ -87,13 +89,11 @@ def test_masked_middle_row_retains_tbptt_gradient(monkeypatch):
 @pytest.mark.parametrize('case',['expired','late_chunk','click requires released channel: LMB','hard','stale_instruction'])
 def test_actuator_drops_do_not_refresh_or_starve_deadman(monkeypatch,case):
     import queue,threading
-    from types import SimpleNamespace
     import legamer.runtime.async_pipeline as ap
     from legamer.core.codec import encode_chunk
     from legamer.core.action_v2 import ActionStateV2
     now=[190_000_000 if case=='expired' else 30_000_000]
     monkeypatch.setattr(ap.time,'monotonic_ns',lambda:now[0])
-    monkeypatch.setattr(ap,'_actuator_snapshot',lambda b:SimpleNamespace(to_dict=lambda:{}))
     p=ActionChunkV2('p',tuple(ActionStepV2(str(i),i*50,commands=cmds('F5',1) if i==0 else (0,)*112) for i in range(4)),4,capabilities=(True,)*112)
     payload=json.dumps(dict(chunk=encode_chunk(p),instruction_version=0,goal_text='',produced_ns=10_000_000,state_sampled_ns=0,state_valid=True,deployment_contract=None,observation_capture_ns=0,frame_seq=1,target_version='runtime')).encode()
     class Slot:
@@ -112,16 +112,66 @@ def test_actuator_drops_do_not_refresh_or_starve_deadman(monkeypatch,case):
         def tick(self):self.ticks+=1;now[0]+=200_000_000;return True
         def stop(self,reason):self.reason=reason
     b=Backend();stop=threading.Event();ready=threading.Event();ready.set();events=queue.Queue()
-    if case=='hard':
-        with pytest.raises(RuntimeError,match='rejected plan'):ap._actuator_loop(b,AsyncConfig(timing_policy='live_suffix'),(None,Slot(),Slot()),stop,ready,events,[0]*4)
-        return
-    slots=(None,Slot(),Slot())
+    instruction=InstructionSlot()
     if case=='stale_instruction':
-        slots=(*slots,object());monkeypatch.setattr(ap,'_instruction',lambda *a:dict(goal_text='new',instruction_version=2))
+        instruction.inject('new',source='user',now_ns=now[0])
+    snapshot=json.dumps(instruction.snapshot(now[0])).encode()
+    slots=(None,Slot(),Slot(),SimpleNamespace(read=lambda:(1,snapshot)))
+    if case=='hard':
+        with pytest.raises(RuntimeError,match='rejected plan'):ap._actuator_loop(b,AsyncConfig(timing_policy='live_suffix'),slots,stop,ready,events,[0]*4)
+        return
     ap._actuator_loop(b,AsyncConfig(timing_policy='live_suffix'),slots,stop,ready,events,[0]*4)
     assert stop.is_set() and b.reason=='deadman' and b.ticks==2
     kinds=[v['kind'] for v in list(events.queue)]
     assert ('expired_horizon_dropped' if case=='expired' else 'stale_instruction' if case=='stale_instruction' else 'plan_dropped') in kinds
+
+@pytest.mark.parametrize('v2', [False, True])
+def test_post_tick_state_observation_is_shared_between_hud_and_model(v2):
+    import queue
+    import threading
+    from dataclasses import replace
+    from legamer.core.codec import ActionState
+    from legamer.core.deployment import ActuatorSnapshot
+    from legamer.runtime.async_pipeline import _actuator_loop
+
+    stop=threading.Event()
+    events=queue.Queue()
+    state=ActionStateV2() if v2 else ActionState()
+    confirmed=ActionStepV2('confirmed',0,dx=7,dy=-2) if v2 else None
+
+    class Backend:
+        reads=0
+        def state(self):
+            self.reads+=1
+            return replace(state,last_executed=(float(self.reads),0.,0.))
+
+        def confirmed_step(self,now_ns):
+            return confirmed
+
+        def tick(self):
+            stop.set()
+
+    class Slot:
+        def read(self,after=0):
+            return None
+
+        def write(self,encoded):
+            self.packets.append(ActuatorSnapshot.from_dict(json.loads(encoded)))
+
+    backend=Backend()
+    slot=Slot()
+    slot.packets=[]
+    snapshot=json.dumps(InstructionSlot().snapshot(0)).encode()
+    slots=(None,Slot(),slot,SimpleNamespace(read=lambda:(1,snapshot)))
+    _actuator_loop(backend,AsyncConfig(),slots,stop,threading.Event(),events,[0]*4)
+    assert backend.reads==2  # Initial publication and one observation after the tick.
+    initial,post_tick=slot.packets
+    hud=events.get_nowait()
+    assert hud['sampled_ns']==post_tick.sampled_ns>=initial.sampled_ns
+    assert hud['held']==list(post_tick.state.held)
+    assert hud['motion']==list(post_tick.state.last_executed[:2])==([7,-2] if v2 else [2.,0.])
+    assert post_tick.committed_step==confirmed
+
 
 @pytest.mark.parametrize('edge',[False,True])
 def test_real_suffix_backend_only_drops_legality_when_edges_were_skipped(edge):
@@ -163,7 +213,7 @@ def test_real_platon_middle_mask_keeps_gradient_burnin_and_tail_do_not(monkeypat
     import torch
     from test_align3 import make_policy,sample
     from legamer.adapters.trainer import MixedGameTrainer
-    p=make_policy();t=object.__new__(MixedGameTrainer);t.policy=p;t.optimizer=torch.optim.SGD([v for v in p.parameters() if v.requires_grad],lr=0.);t.use_cuda=False;t.grad_clip=100.;t.use_quality_weights=False;t.recon_weight=0.
+    p=make_policy();t=object.__new__(MixedGameTrainer);t.policy=p;t.optimizer=torch.optim.SGD([v for v in p.parameters() if v.requires_grad],lr=0.);t.use_cuda=False;t.scaler=None;t.grad_clip=100.;t.use_quality_weights=False;t.recon_weight=0.
     rows=[]
     for i in range(5):
         s=sample();s['decision_ns']+=i*50_000_000;s['committed_step']=ActionStepV2('observed',0);s['action_loss_mask']=np.full(4,i in (1,3),dtype=bool);rows.append(('g',s))

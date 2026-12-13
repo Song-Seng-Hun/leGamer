@@ -182,7 +182,7 @@ def test_v2_tray_controller_and_cli_expose_same_recording_contract(tmp_path,targ
         for at in (110,160,210):clock.t=origin+at*1000000;ctrl.poll()
     finally:ctrl.stop()
     data=LeGamerWindowDataset(tmp_path,split='train',action_format='action-v2',frame_stack=4)
-    assert data.deployment_contract==DeploymentContract.for_capture('window_client' if target=='window' else 'monitor')
+    assert data.deployment_contract==DeploymentContract.for_capture('monitor')
     from legamer.dataset import ReplayEnv,list_episodes
     marker=json.loads(ReplayEnv(tmp_path,list_episodes(tmp_path)[0]).marker['capture_json'])
     assert marker.get('capture_target','window_client')==data.deployment_contract.capture_target
@@ -264,6 +264,8 @@ def test_supported_authority_is_not_a_neural_input():
 
 def test_actual_tiny_backend_artifact_load_and_source_curriculum(tmp_path):
     import torch
+    import pickle
+    from unittest.mock import patch
     from dataclasses import asdict
     from test_action_v2_head import make_policy,sample
     from legamer.runtime.async_backends import HNetPolicyBackend
@@ -274,24 +276,84 @@ def test_actual_tiny_backend_artifact_load_and_source_curriculum(tmp_path):
     backend=HNetPolicyBackend(lm,device='cpu',vision_config=asdict(p.vision.cfg),policy_checkpoint=policy,action_format='action-v2',deployment_contract=c.to_dict())
     try:
         assert backend.validated_artifact and backend.policy.artifact_verified
-        s=sample();s['deployment_contract']=c.to_dict();s['goal_source']='user';backend.prewarm(s)
-        assert backend.predict_chunk(s,commit_prefix=1).action_format=='action-v2'
+        s=sample();s['deployment_contract']=c.to_dict();s['goal_source']='user'
+        with patch.object(DeploymentContract,'from_dict',wraps=DeploymentContract.from_dict) as parse:
+            backend.prewarm(s)
+            assert backend.predict_chunk(s,commit_prefix=1).action_format=='action-v2'
+            assert not parse.called
+        assert s['deployment_contract']==c.to_dict()
+        wrong=c.to_dict();wrong['capability_limits']=[int(value) for value in c.capability_limits]
+        assert wrong==s['deployment_contract']
+        with pytest.raises(ValueError,match='capability limits'):
+            backend.predict_chunk(dict(s,deployment_contract=wrong),commit_prefix=1)
+        with pytest.raises(ValueError,match='deployment contract mismatch'):
+            backend.prewarm(dict(s,deployment_contract=replace(c,recording_crf=21).to_dict()))
     finally:backend.close()
     assert apply_condition_dropout('legacy',drop_prob=0)=='[SYS2] legacy'
     assert apply_condition_dropout('[USER] move',drop_prob=0)=='[USER] move'
     assert apply_condition_dropout('[USER] move',stage='thinking',drop_prob=0)=='[SELF] move'
     raw=c.to_dict();raw['frame_size']=tuple(raw['frame_size']);raw['capability_limits']=tuple(raw['capability_limits']);raw['motion']['axis_range']=tuple(raw['motion']['axis_range'])
-    assert AsyncConfig(deployment_contract=raw).deployment_contract==c.to_dict()
+    config=AsyncConfig(deployment_contract=raw)
+    assert config.deployment_contract==c.to_dict()
+    restored=pickle.loads(pickle.dumps(config))
+    assert restored.checked_deployment==c
+    assert restored.deployment_contract==c.to_dict()
+
+
+@pytest.mark.parametrize('case', ['warmup_format', 'expired', 'one_ns_before_expiry'])
+def test_model_loop_keeps_warmup_format_and_live_expiry_boundaries(monkeypatch, case):
+    from threading import Event
+    from types import SimpleNamespace
+    from legamer.core.codec import ActionState
+    from legamer.runtime import async_pipeline as owned
+
+    now = 1_000_000_000
+    max_age = 60_000_000
+    age = max_age - int(case == 'one_ns_before_expiry')
+    state = ActionState() if case == 'warmup_format' else ActionStateV2()
+    snapshot = ActuatorSnapshot(state, now - age)
+    stop, ready = Event(), Event()
+    calls = []
+
+    def prewarm(sample):
+        calls.append('prewarm')
+
+    def predict(sample, **kwargs):
+        calls.append('predict')
+        assert sample['state_sampled_ns'] == now - age
+        stop.set()
+
+    backend = SimpleNamespace(action_format='action-v2', prewarm=prewarm, predict_chunk=predict)
+    frames = SimpleNamespace(read=lambda *a, **kw: (1, dict(decision_ns=now, frame_capture_ns=(now,))))
+    monkeypatch.setattr(owned, '_read_state', lambda _: snapshot)
+    monkeypatch.setattr(owned, '_instruction', lambda *a: dict(goal_text='', goal_source=None, instruction_version=0))
+    monkeypatch.setattr(owned, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+    args = (backend, AsyncConfig(width=8, height=8, deadman_ms=60), (frames, None, None, None),
+            stop, ready, SimpleNamespace(put_nowait=lambda _: None), [0]*4)
+
+    if case == 'warmup_format':
+        with pytest.raises(ValueError, match='initial actuator typed format mismatch'):
+            owned._model_loop(*args)
+        assert calls == [] and not ready.is_set()
+    elif case == 'expired':
+        with pytest.raises(ValueError, match='stale actuator state'):
+            owned._model_loop(*args)
+        assert calls == ['prewarm'] and ready.is_set()
+    else:
+        owned._model_loop(*args)
+        assert calls == ['prewarm', 'predict'] and ready.is_set()
 
 
 def test_transient_state_contention_retries_without_fabricated_state(monkeypatch):
     import numpy as np,multiprocessing as mp
+    from types import SimpleNamespace
     import legamer.runtime.async_pipeline as owned
+    from legamer.runtime.instruction_slot import InstructionSlot
     from legamer.core.frame_stack import RecentFrameStack
     now=time.monotonic_ns();clip=RecentFrameStack(frame_size=(8,8)).push(np.zeros((3,8,8),dtype=np.uint8),capture_ns=now,available_ns=now,frame_seq=0)
-    packet=owned._pack_frame(clip,frame_seq=0,capture_ts_ns=now,dt_ms=50,deployment_contract=None)
+    packet=dict(clip,frame_seq=0,capture_ts_ns=now,dt_ms=50,deployment_contract=None)
     class Slot:
-        def read(self,*a):return (1,packet)
+        def read(self,*a,clip_cache=None):return (1,packet)
     class Backend:
         def prewarm(self,sample):pass
         def predict_chunk(self,sample,**kw):stop.set();self.called=True
@@ -300,5 +362,7 @@ def test_transient_state_contention_retries_without_fabricated_state(monkeypatch
     monkeypatch.setattr(owned,'_read_state',lambda slot:next(reads))
     class Events:
         def put_nowait(self,event):pass
-    owned._model_loop(backend,AsyncConfig(width=8,height=8),(Slot(),None,None),stop,ready,Events(),[0]*4)
+    instruction=json.dumps(InstructionSlot().snapshot(now)).encode()
+    slots=(Slot(),None,None,SimpleNamespace(read=lambda:(1,instruction)))
+    owned._model_loop(backend,AsyncConfig(width=8,height=8),slots,stop,ready,Events(),[0]*4)
     assert backend.called

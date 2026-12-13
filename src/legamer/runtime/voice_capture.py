@@ -4,31 +4,86 @@ AudioFrameSource.read_pcm16 must be nonblocking and return contiguous PCM16 byte
 A CPU worker spools across slow video seals; commit crops by the capture clock.
 """
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import Protocol
 from uuid import uuid4
 import os,time,threading,json,subprocess
-from ..dataset.feedback import _episode_id
+from ..core.episode_id import validate_episode_id
+from ..core.atomic_json import write_json_atomic
+from ..core.recording_profile import measure,stage
+from ..dataset.episode_marker import read_episode_marker
 
 
-def encode_pcm_flac(data,dest,*,sample_rate,channels,sample_width,ffmpeg):
-    """Publish one lossless PCM clip atomically; caller owns metadata/spool cleanup."""
+PCM_BLOCK_BYTES=64*1024
+
+
+def _read_pcm_blocks(read_frames,frames,frame_bytes,*,block_bytes,track):
+    block_frames=max(1,block_bytes//frame_bytes)
+    for start in range(0,frames,block_frames):
+        count=min(block_frames,frames-start)
+        block=read_frames(count)
+        if len(block)!=count*frame_bytes:
+            raise RuntimeError(f'truncated {track} spool; raw source retained')
+        yield block
+
+
+@stage("audio_encode")
+def encode_pcm_flac(data,dest,*,sample_rate,channels,sample_width,ffmpeg,frame_count=None):
+    """Atomic lossless publication: native PCM16; FFmpeg for8/24/32bit.
+
+    Pass PCM bytes directly or an iterable of frame-aligned blocks with its
+    frame_count. The PCM16 path avoids a child process for each mic/game clip. Codec errors
+    fail visibly; no codec fallback or precision reduction. Other widths retain
+    FFmpeg because libsndfile FLAC cannot preserve full32-bit input.
+    """
     from ..dataset.video import _NO_WINDOW
     formats={1:'u8',2:'s16le',3:'s24le',4:'s32le'}
     if sample_width not in formats:raise ValueError('unsupported PCM sample width')
+    if type(sample_rate) is not int or sample_rate<=0 or type(channels) is not int or channels<=0:
+        raise ValueError('invalid PCM format')
+    frame_bytes=channels*sample_width
+    streamed=frame_count is not None
+    if streamed:
+        if type(frame_count) is not int or frame_count<0:raise ValueError('invalid PCM frame count')
+        blocks=data
+    else:
+        frame_count,remainder=divmod(len(data),frame_bytes)
+        if remainder:raise ValueError('invalid PCM frame alignment')
+        blocks=(data,)
     temp=dest.parent/f'.{dest.stem}-{uuid4().hex}.tmp.flac'
     args=[ffmpeg,'-hide_banner','-loglevel','error','-f',formats[sample_width],'-ar',str(sample_rate),'-ac',str(channels),'-i','pipe:0',
           '-c:a','flac','-compression_level','5','-bits_per_raw_sample',str(sample_width*8),
           *(['-strict','experimental'] if sample_width==4 else []),'-f','flac',str(temp)]
     try:
-        result=subprocess.run(args,input=data,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=120,
-                              **_NO_WINDOW)
-        if result.returncode:raise RuntimeError('FLAC encoding failed: '+result.stderr.decode('utf-8',errors='replace')[-600:])
+        if sample_width==2:
+            import soundfile as sf
+            import numpy as np
+            try:
+                with sf.SoundFile(str(temp),'w',samplerate=sample_rate,channels=channels,format='FLAC',subtype='PCM_16',compression_level=5/8) as encoder:
+                    for block in blocks:
+                        pcm=np.frombuffer(block,dtype='<i2').reshape(-1,channels).astype(np.int16,copy=False)
+                        encoder.write(pcm)
+            except sf.LibsndfileError as error:raise RuntimeError('FLAC encoding failed: '+str(error)) from error
+        else:
+            process_options=dict(stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=120,**_NO_WINDOW)
+            if streamed:
+                # Preserve the existing precise FFmpeg format and timeout. A
+                # seekable scratch input avoids a feeder thread or RAM-sized pipe payload.
+                with TemporaryFile(dir=dest.parent) as raw:
+                    for block in blocks:
+                        if len(block)%frame_bytes:raise ValueError('invalid PCM frame alignment')
+                        raw.write(block)
+                    raw.seek(0)
+                    result=subprocess.run(args,stdin=raw,**process_options)
+            else:
+                result=subprocess.run(args,input=data,**process_options)
+            if result.returncode:raise RuntimeError('FLAC encoding failed: '+result.stderr.decode('utf-8',errors='replace')[-600:])
         with temp.open('r+b') as out:
             header=out.read(42)
             if len(header)!=42 or header[:4]!=b'fLaC' or header[4]&127 or header[5:8]!=b'\x00\x00\x22':raise RuntimeError('FLAC encoding produced invalid STREAMINFO')
             stream=int.from_bytes(header[18:26],'big')
             actual=(stream>>44,((stream>>41)&7)+1,((stream>>36)&31)+1,stream&((1<<36)-1))
-            if actual[0]!=sample_rate or actual[1]!=channels or actual[2]<sample_width*8 or actual[3]!=len(data)//(channels*sample_width):
+            if actual[0]!=sample_rate or actual[1]!=channels or actual[2]<sample_width*8 or actual[3]!=frame_count:
                 raise RuntimeError('FLAC encoding changed PCM format or sample count')
             os.fsync(out.fileno())
         os.replace(temp,dest)
@@ -44,15 +99,26 @@ class AudioFrameSource(Protocol):
 
 
 class RecordingAudioSidecar:
-    def __init__(self,source,*,spool_dir,clock=time.monotonic_ns,background=True,ffmpeg=None):
+    def __init__(self,source,*,spool_dir,clock=time.monotonic_ns,background=True,ffmpeg=None,live_preview=None,defer_preview=False,defer_exports=False):
         from ..dataset.video import ffmpeg_path
-        try:self.ffmpeg=ffmpeg_path(ffmpeg)
-        except RuntimeError as error:raise OSError('microphone FLAC encoder unavailable: '+str(error)) from error
-        self.source=source;self.clock=clock;self.lock=threading.Lock();self.stop_event=threading.Event();self.error=None;self.commit_failed=False;self.closed=False;self.thread=None;self.frames=0
+        try:
+            self.ffmpeg=ffmpeg_path(ffmpeg)
+            import soundfile as sf
+            if not sf.check_format('FLAC','PCM_16'):raise RuntimeError('native PCM16 FLAC unsupported')
+        except (ImportError,OSError,RuntimeError) as error:raise OSError('microphone FLAC encoder unavailable: '+str(error)) from error
+        from .audio_exports import AudioExportQueue,MAX_SEGMENT_EXPORTS
+        self.audio_exports=AudioExportQueue(max_pending=0 if defer_exports else MAX_SEGMENT_EXPORTS,
+                                            defer=self._defer_episode)
+        self.retain_for_recovery=False;self.episodes_only=False;self.deferred_lock=threading.Lock()
+        self.live_preview=live_preview
+        self.preview_deferred=defer_preview and live_preview is not None
+        self.source=source;self.clock=clock;self.lock=threading.Lock();self.stop_event=threading.Event();self.error=None;self.commit_failed=False;self.closed=False;self.capture_stopped=False;self.thread=None;self.frames=0
+        self.session_export=None;self.episode_exports=[]
         self.rms_db=-120.;self.peak=0.;self.last_loud_ns=time.monotonic_ns()
         self.folder=Path(spool_dir);self.folder.mkdir(parents=True,exist_ok=True);self.path=self.folder/(uuid4().hex+'.pcm');self.fp=self.path.open('x+b');self.meta_path=self.path.with_suffix('.json')
         try:
-            self.source.start();self.origin_ns=clock()
+            with measure('microphone_device_start'):
+                self.source.start();self.origin_ns=clock()
             temp_meta=self.meta_path.with_suffix('.json.tmp')
             try:
                 with temp_meta.open('x',encoding='utf8') as out:
@@ -60,13 +126,22 @@ class RecordingAudioSidecar:
                 os.replace(temp_meta,self.meta_path)
             finally:
                 if temp_meta.exists():temp_meta.unlink()
+            if not self.preview_deferred:self.start_live_preview()
             if background:self.thread=threading.Thread(target=self._run,name='legamer-mic-spool',daemon=True);self.thread.start()
         except BaseException:
+            if self.live_preview is not None:self.live_preview.close()
             try:self.source.stop()
             finally:
                 self.fp.close();self.path.unlink()
                 if self.meta_path.exists():self.meta_path.unlink()
             raise
+    def start_live_preview(self):
+        self.preview_deferred=False
+        if self.live_preview is not None:
+            start_preview=getattr(self.live_preview,'arm_on_speech',None)
+            if start_preview is None:start_preview=getattr(self.live_preview,'start_background',self.live_preview.start)
+            start_preview()
+
     def pump(self):
         if self.error is not None:raise RuntimeError('microphone spool failed') from self.error
         data=self.source.read_pcm16()
@@ -79,9 +154,11 @@ class RecordingAudioSidecar:
                 self.fp.seek(0,2);self.fp.write(data);self.fp.flush();self.frames+=len(data)//2
                 self.rms_db=db;self.peak=float(np.abs(samples).max())
                 if db>-45:self.last_loud_ns=time.monotonic_ns()
+            if self.live_preview is not None:self.live_preview.feed(data)
         return len(data)//2
     def meter(self):
-        with self.lock:return dict(rms_db=self.rms_db,peak=self.peak,device=getattr(self.source,'device_name','마이크 (장치명 확인 불가)'),too_quiet=time.monotonic_ns()-self.last_loud_ns>3_000_000_000,error=str(self.error) if self.error else '')
+        # Approximate UI telemetry; never wait on spool disk I/O.
+        return dict(rms_db=self.rms_db,peak=self.peak,device=getattr(self.source,'device_name','마이크 (장치명 확인 불가)'),too_quiet=time.monotonic_ns()-self.last_loud_ns>3_000_000_000,error=str(self.error) if self.error else '')
     def _run(self):
         try:
             while not self.stop_event.wait(.01):self.pump()
@@ -91,54 +168,286 @@ class RecordingAudioSidecar:
                 self.source.stop()
                 if self.error is None:self.pump()
             except Exception as error:self.error=error
-    def commit(self,dataset_root,episode_id,*,start_ns=None,end_ns=None):
+            finally:
+                if self.live_preview is not None:self.live_preview.close()
+    def commit(self,dataset_root,episode_id,*,start_ns=None,end_ns=None,replay=False):
         try:
             if self.closed:raise RuntimeError('audio sidecar is closed')
-            root=Path(dataset_root);eid=_episode_id(episode_id);marker=root/'meta/episodes'/f'{eid}.parquet'
+            root=Path(dataset_root).resolve();eid=validate_episode_id(episode_id);marker=root/'meta/episodes'/f'{eid}.parquet'
             if not marker.is_file():raise ValueError('audio requires a committed episode')
             if start_ns is None or end_ns is None:
-                import pyarrow.parquet as pq
-                meta=json.loads(pq.read_table(marker).to_pylist()[0]['meta_json']);start_ns=meta['start_ns'];end_ns=meta['end_ns']
+                meta = json.loads(read_episode_marker(marker)['meta_json'])
+                start_ns, end_ns = meta['start_ns'], meta['end_ns']
             if type(start_ns) is not int or type(end_ns) is not int or not 0<=start_ns<=end_ns:raise ValueError('invalid audio crop clock')
             # Wait for at most one native 100ms capture buffer, without polling a model.
             needed=max(0,(end_ns-self.origin_ns)*16000//1_000_000_000);deadline=time.monotonic()+.25
-            while self.thread and self.frames<needed and self.error is None and time.monotonic()<deadline:time.sleep(.01)
+            while self.thread and self.thread.is_alive() and self.frames<needed and self.error is None and time.monotonic()<deadline:time.sleep(.01)
             if self.error is not None:raise RuntimeError('microphone spool failed') from self.error
             first=max(0,(start_ns-self.origin_ns)*16000//1_000_000_000)
             folder=root/'audio';folder.mkdir(exist_ok=True);dest=folder/f'{eid}.flac';metadata=folder/f'{eid}.json'
-            if dest.exists() or (folder/f'{eid}.wav').exists() or metadata.exists():raise ValueError('audio already committed')
-            with self.lock:
-                stop=min(self.frames,needed);first=min(first,stop);self.fp.seek(first*2);data=self.fp.read((stop-first)*2)
-            if not data:raise ValueError('no microphone samples cover this episode')
+            wav=folder/f'{eid}.wav'
+            already_exists=dest.exists() or wav.exists() or metadata.exists()
+            if already_exists and not (replay and dest.is_file() and metadata.is_file() and not wav.exists()):
+                raise ValueError('audio already committed')
+            # A separate read handle cannot move the writer's seek position.
+            stop=min(self.frames,needed);first=min(first,stop)
+            frames=stop-first
+            if not frames:raise ValueError('no microphone samples cover this episode')
+            # FLAC starts at the actual cropped sample, which may be later than video.
+            info=dict(format='legamer-mic-v1',codec='flac',file=dest.name,audio_start_ns=self.origin_ns+first*1_000_000_000//16000,video_start_ns=start_ns,video_end_ns=end_ns,sample_rate=16000,frames=frames,short_tail_samples=max(0,needed-stop),continuous_recording_id=self.path.stem)
+            exported=dict(dataset_root=str(root),episode_id=eid,first_sample=first,stop_sample=stop)
+            if already_exists:
+                import soundfile as sf
+                saved=json.loads(metadata.read_text(encoding='utf8'))
+                if any(saved.get(key)!=value for key,value in info.items()):
+                    raise ValueError('existing audio metadata does not match microphone recovery')
+                with self.path.open('rb') as raw, sf.SoundFile(str(dest)) as decoded:
+                    if ((decoded.format,decoded.subtype,decoded.samplerate,decoded.channels,decoded.frames)
+                            != ('FLAC','PCM_16',16000,1,frames)):
+                        raise ValueError('existing audio PCM does not match microphone recovery')
+                    raw.seek(first*2)
+                    blocks=_read_pcm_blocks(lambda count:raw.read(count*2),frames,2,
+                                            block_bytes=PCM_BLOCK_BYTES,track='microphone')
+                    for block in blocks:
+                        if bytes(decoded.buffer_read(len(block)//2,dtype='int16'))!=block:
+                            raise ValueError('existing audio PCM does not match microphone recovery')
+                if exported not in self.episode_exports:self.episode_exports.append(exported)
+                return dest
             try:
-                encode_pcm_flac(data,dest,sample_rate=16000,channels=1,sample_width=2,ffmpeg=self.ffmpeg)
-                # FLAC starts at the actual cropped sample, which may be later than video.
-                info=dict(format='legamer-mic-v1',codec='flac',file=dest.name,audio_start_ns=self.origin_ns+first*1_000_000_000//16000,video_start_ns=start_ns,video_end_ns=end_ns,sample_rate=16000,frames=len(data)//2,short_tail_samples=max(0,needed-stop))
+                with self.path.open('rb') as raw:
+                    raw.seek(first*2)
+                    blocks=_read_pcm_blocks(lambda count:raw.read(count*2),frames,2,
+                                            block_bytes=PCM_BLOCK_BYTES,track='microphone')
+                    encode_pcm_flac(blocks,dest,sample_rate=16000,channels=1,sample_width=2,
+                                    ffmpeg=self.ffmpeg,frame_count=frames)
                 tmp=folder/f'.{eid}-{uuid4().hex}.json.tmp'
                 try:
                     with tmp.open('x',encoding='utf8') as f:json.dump(info,f);f.flush();os.fsync(f.fileno())
                     os.replace(tmp,metadata)
                 finally:
                     if tmp.exists():tmp.unlink()
-            except BaseException:
+            except Exception:
                 if dest.exists() and not metadata.exists():dest.unlink()
+                if not replay:self._defer_episode(root, eid, start_ns, end_ns)
                 raise
+            self.episode_exports.append(exported)
             return dest
         except BaseException:
             self.commit_failed=True
             raise
-    def discard(self):
-        if self.closed:return
-        self.stop_event.set()
-        if self.thread:
-            self.thread.join(2)
-            if self.thread.is_alive():raise RuntimeError('audio source violated nonblocking read contract; spool retained')
-        else:self.source.stop()
+    def queue_commit(self,root,episode_id,*,start_ns,end_ns):
+        self.audio_exports.submit(self.commit,root,episode_id,start_ns,end_ns)
+
+    @property
+    def deferred_path(self):
+        return self.path.with_suffix('.exports.jsonl')
+
+    def _defer_episode(self,root,episode_id,start_ns,end_ns):
+        record=dict(dataset_root=str(Path(root).resolve()),episode_id=validate_episode_id(episode_id),start_ns=start_ns,end_ns=end_ns)
+        try:
+            with self.deferred_lock,self.deferred_path.open('a',encoding='utf8') as out:
+                out.write(json.dumps(record)+'\n');out.flush();os.fsync(out.fileno())
+        except BaseException:
+            self.commit_failed=True
+            raise
+
+    def _export_deferred_episodes(self):
+        journal=self.deferred_path
+        if not journal.exists():return
+        temp=journal.with_suffix('.retry.tmp')
+        failed=0
+        try:
+            with journal.open(encoding='utf8') as source,temp.open('w',encoding='utf8') as pending:
+                for line in source:
+                    try:
+                        record = json.loads(line)
+                        self.commit(record['dataset_root'], record['episode_id'],
+                                    start_ns=record['start_ns'], end_ns=record['end_ns'], replay=True)
+                    except Exception as error:
+                        failed+=1
+                        self.commit_failed=True
+                        self.audio_exports.record_error('deferred microphone export: '+str(error))
+                        pending.write(line)
+                if failed:pending.flush();os.fsync(pending.fileno())
+            if failed:os.replace(temp,journal)
+            else:
+                journal.unlink()
+                self.audio_exports.deferred_exported()
+        except Exception as error:
+            self.commit_failed=True
+            self.audio_exports.record_error('deferred microphone journal: '+str(error))
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def retain_unqueued_finalization(self):
+        """The stopped source already has a recovery manifest, so release its writer."""
+        self.commit_failed=True
+        self.audio_exports.close(wait=False)
         self.fp.close();self.closed=True
-        if not self.commit_failed:
-            self.path.unlink();self.meta_path.unlink()
-        if self.folder.exists() and not any(self.folder.iterdir()):self.folder.rmdir()
+
+    def prepare_finalization(self,segments,*,episodes_only=False):
+        """Persist recovery clock/exports before the existing audio queue owns us."""
+        if not self.capture_stopped:raise RuntimeError('stop microphone before queuing')
+        self.episodes_only=episodes_only
+        try:
+            info=json.loads(self.meta_path.read_text(encoding='utf8'))
+            info.update(finalization='episode_exports_pending' if episodes_only else 'continuous_export_pending',frames=self.frames,episode_exports=list(self.episode_exports),pending_episode_exports=self.audio_exports.descriptors())
+            if segments:
+                info['recovery_segments'] = [dict(episode_id=eid, start_ns=start, end_ns=end)
+                                             for eid, start, end in segments]
+            if self.deferred_path.exists():info['deferred_episode_exports']=self.deferred_path.name
+            write_json_atomic(self.meta_path, info)
+        except BaseException:
+            self.retain_unqueued_finalization()
+            raise
+    def finalize(self,segments):
+        """Background queue: publish continuous source, then close/retain raw."""
+        try:
+            if self.retain_for_recovery:
+                self.commit_failed=True;self.audio_exports.close();result=None
+            elif self.episodes_only:
+                self.audio_exports.close()
+                self._export_deferred_episodes()
+                result=None
+            else:result=self.commit_session()
+            errors=self.audio_exports.take_errors()
+            if errors:raise RuntimeError(('continuous source saved; ' if result is not None else '')+'episode audio export failed: '+'; '.join(errors))
+            return result
+        finally:self.discard(replay_deferred=False)
+
+    def commit_session(self):
+        """Keep a continuous clock while silencing audio outside committed video."""
+        if self.session_export is not None:return self.session_export
+        if not self.capture_stopped:
+            self.commit_failed=True;raise RuntimeError('stop microphone before publishing continuous audio')
+        self.audio_exports.close()  # Background finalizer drains clips before releasing source.
+        self._export_deferred_episodes()
+        prior_failure=self.commit_failed;self.commit_failed=True
+        if self.error is not None:raise RuntimeError('microphone spool failed; retained for recovery') from self.error
+        if not self.frames or not self.episode_exports:
+            self.commit_failed=prior_failure
+            return None
+        import hashlib
+        import numpy as np
+        import soundfile as sf
+        folder=self.folder.parent/'audio_sessions';folder.mkdir(exist_ok=True)
+        dest=folder/(self.path.stem+'.flac');meta=dest.with_suffix('.json');temp=folder/('.'+self.path.stem+'.tmp.flac');temp_meta=meta.with_suffix('.json.tmp')
+        spans = sorted((item['first_sample'], item['stop_sample']) for item in self.episode_exports)
+        coverage = []
+        for first, stop in spans:
+            if coverage and first <= coverage[-1][1]:
+                coverage[-1] = (coverage[-1][0], max(stop, coverage[-1][1]))
+            else:
+                coverage.append((first, stop))
+        published = False
+        try:
+            if dest.exists() or meta.exists():raise ValueError('continuous microphone audio already exists')
+            with self.path.open('rb') as raw,sf.SoundFile(str(temp),'w',samplerate=16000,channels=1,format='FLAC',subtype='PCM_16',compression_level=5/8) as out:
+                pcm_hash=hashlib.sha256();count=0;cursor=0
+                blocks = _read_pcm_blocks(lambda n: raw.read(n * 2), self.frames, 2,
+                                          block_bytes=PCM_BLOCK_BYTES, track='microphone')
+                for block in blocks:
+                    end = count + len(block) // 2
+                    masked = bytearray(len(block))
+                    while cursor < len(coverage):
+                        first, stop = coverage[cursor]
+                        if first >= end:
+                            break
+                        left = 2 * (max(first, count) - count)
+                        right = 2 * (min(stop, end) - count)
+                        masked[left:right] = block[left:right]
+                        if stop > end:
+                            break
+                        cursor += 1
+                    pcm_hash.update(masked)
+                    out.write(np.frombuffer(masked,dtype='<i2'))
+                    count = end
+                if raw.read(1):raise RuntimeError('continuous microphone sample count changed')
+            if sf.info(temp).frames!=count:raise RuntimeError('continuous microphone sample count changed')
+            with temp.open('r+b') as encoded:os.fsync(encoded.fileno())
+            audio_hash=hashlib.sha256()
+            with temp.open('rb') as encoded:
+                for block in iter(lambda:encoded.read(65536),b''):audio_hash.update(block)
+            info=dict(format='legamer-mic-session-v1',recording_id=self.path.stem,file=dest.name,sample_rate=16000,channels=1,frames=count,
+                audio_start_ns=self.origin_ns,audio_end_ns=self.origin_ns+count*1_000_000_000//16000,
+                pcm_sha256=pcm_hash.hexdigest(),audio_sha256=audio_hash.hexdigest(),
+                gap_policy='silence_outside_committed_crops',episode_exports=list(self.episode_exports))
+            with temp_meta.open('x',encoding='utf8') as out:json.dump(info,out);out.flush();os.fsync(out.fileno())
+            os.replace(temp,dest);published=True
+            os.replace(temp_meta,meta);self.session_export=dest;self.commit_failed=prior_failure
+            return dest
+        except BaseException:
+            self.commit_failed=True
+            if published:dest.unlink(missing_ok=True)
+            raise
+        finally:
+            if temp.exists():temp.unlink()
+            if temp_meta.exists():temp_meta.unlink()
+
+    def stop_capture(self):
+        """Stop physical input before slow video drain, retaining the readable spool."""
+        if self.closed or self.capture_stopped:return
+        self.stop_event.set()
+        try:
+            if self.thread:
+                self.thread.join(2)
+                if self.thread.is_alive():raise RuntimeError('audio source violated nonblocking read contract; spool retained')
+            else:
+                self.source.stop()
+                if self.error is None:self.pump()
+            self.capture_stopped=True
+        finally:
+            if self.live_preview is not None:self.live_preview.close()
+    def discard(self,*,replay_deferred=True):
+        if self.closed:return
+        self.stop_capture();self.audio_exports.close()
+        try:
+            if replay_deferred and not self.retain_for_recovery and self.deferred_path.exists():
+                self._export_deferred_episodes()
+                if self.deferred_path.exists():self.prepare_finalization((),episodes_only=True)
+        finally:
+            self.fp.close();self.closed=True
+        if not self.commit_failed and not self.deferred_path.exists():
+            self.path.unlink(missing_ok=True);self.meta_path.unlink(missing_ok=True)
+        # Shared spool directory outlives individual jobs: never race the next mkdir/open.
     close=discard
+
+    @classmethod
+    def recover_episode(cls, spool, dataset_root, episode_id):
+        """Recover a committed crop from a stopped spool, with the recorder closed."""
+        path = Path(spool)
+        if path.suffix != '.pcm' or path.parent.name != '.audio-pending':
+            raise ValueError('expected a PCM file in .audio-pending')
+        info = json.loads(path.with_suffix('.json').read_text(encoding='utf8'))
+        if (info.get('format'), info.get('sample_rate'), info.get('channels'), info.get('sample_width')) != (
+                'legamer-mic-spool-v1', 16000, 1, 2):
+            raise ValueError('unsupported microphone spool format')
+        origin, frames = info.get('origin_ns'), info.get('frames')
+        if (type(origin) is not int or origin < 0 or type(frames) is not int or frames <= 0
+                or path.stat().st_size != 2 * frames):
+            raise ValueError('microphone spool requires a complete finalization clock')
+        # These existing references identify the segment and monotonic epoch;
+        # a clock overlap alone is insufficient across independent recordings.
+        root = Path(dataset_root).resolve()
+        eid = validate_episode_id(episode_id)
+        references = info.get('episode_exports', []) + info.get('pending_episode_exports', [])
+        journal = path.with_suffix('.exports.jsonl')
+        if journal.exists():
+            with journal.open(encoding='utf8') as pending:
+                references += [json.loads(line) for line in pending]
+        if (not any(ref['episode_id'] == eid and Path(ref['dataset_root']).resolve() == root
+                    for ref in references)
+                and not (root == path.parent.parent.resolve()
+                         and any(ref['episode_id'] == eid for ref in info.get('recovery_segments', [])))):
+            raise ValueError('episode is not linked to this microphone spool')
+        audio = cls.__new__(cls)
+        audio.path = path
+        audio.origin_ns = origin
+        audio.frames = frames
+        audio.closed = audio.commit_failed = False
+        audio.error = audio.thread = audio.ffmpeg = None
+        audio.episode_exports = []
+        return audio.commit(root, eid, replay=True)
 
 
 class WindowsMicSource:
@@ -196,3 +505,17 @@ class WindowsMicSource:
             data,header=self.buffers[(self.index+i)%len(self.buffers)];chunks.append(data.raw[:header.recorded])
             self._check(self.api.waveInUnprepareHeader(self.handle,self.C.byref(header),self.C.sizeof(header)))
         self.tail=b''.join(chunks);self._check(self.api.waveInClose(self.handle));self.handle=self.C.c_void_p();self.running=False;self.buffers=[]
+
+
+if __name__ == '__main__':
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser(description='Recover one committed microphone crop with the recorder closed.')
+    parser.add_argument('spool', type=Path)
+    parser.add_argument('dataset_root', type=Path)
+    parser.add_argument('episode_id')
+    args = parser.parse_args()
+    try:
+        print(RecordingAudioSidecar.recover_episode(args.spool, args.dataset_root, args.episode_id))
+    except (OSError, ValueError, RuntimeError) as error:
+        parser.exit(1, f'{error}\n')

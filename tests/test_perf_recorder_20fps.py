@@ -27,6 +27,7 @@ def setup_backend(kind,raw,state=None):
 
 @pytest.mark.parametrize('kind',['window','monitor'])
 def test_static_cache_skips_resize_and_color_but_polls_dxgi_and_owns_output(monkeypatch,kind):
+    monkeypatch.setenv('LEGAMER_NO_NATIVE_VISION','1')  # Characterize supported Python-only installations.
     raw=np.random.default_rng(5).integers(16,256,(48,64,4),dtype=np.uint8)
     backend,obj,meta,state,updates,timeouts=setup_backend(kind,raw)
     calls=[];colors=[];apply=LetterboxTransform.apply_hwc;grab=modern.NativeFrames.grab_hwc
@@ -83,6 +84,7 @@ def test_color_conversion_is_exact_for_strided_client_crop(monkeypatch,channels,
 
 
 def test_seq_is_the_sampled_frame_not_a_later_callback(monkeypatch):
+    monkeypatch.setenv('LEGAMER_NO_NATIVE_VISION','1')  # Exercise the RGB compatibility converter race.
     raw=np.full((24,32,4),40,np.uint8);backend,obj,meta,state,_,_=setup_backend('window',raw)
     cv2=pytest.importorskip('cv2');original=cv2.cvtColor;once=[True]
     def convert(image,code):

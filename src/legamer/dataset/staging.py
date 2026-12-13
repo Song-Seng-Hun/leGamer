@@ -7,16 +7,16 @@ from uuid import uuid4
 import json
 import math
 import os
-import re
 import shutil
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-from .mixed import discover_game_roots
+from .mixed import _discover_games
 from .recorder import digest
-from .replay import list_episodes, _required_episode_assets
+from .replay import _read_marker_with_digest, _required_episode_assets
 from ..core.profiles import ActionProfile
+from ..core.episode_id import validate_episode_id
 
 FORMAT = 'legamer-staging-v1'
 
@@ -42,17 +42,25 @@ def _separate(left, right):
         raise ValueError('source and destination must not overlap')
 
 
+def _read_staging_marker(path):
+    root = path.parents[2]
+    checked = _path(root, path.relative_to(root).as_posix())
+    return _read_marker_with_digest(checked)
+
+
 def _games(root, games, allowed_profiles=None):
-    found = discover_game_roots(root)
+    found = {name: (game, markers) for name, game, markers in
+             _discover_games(root, marker_reader=_read_staging_marker)}
     selected = set(found) if games is None else set(games)
     if selected - set(found): raise ValueError('unknown games: ' + ', '.join(sorted(selected-set(found))))
     profiles = None if allowed_profiles is None else {ActionProfile(p).value for p in allowed_profiles}
     result = {}
     for name in sorted(selected):
-        game = _path(root, name) if found[name] != root else root
-        if game.resolve() != found[name].resolve(): raise ValueError('invalid game root')
+        discovered, markers = found[name]
+        game = _path(root, name) if discovered != root else root
+        if game.resolve() != discovered.resolve(): raise ValueError('invalid game root')
         info = json.loads(_path(game, 'meta/info.json').read_text(encoding='utf8'))
-        if profiles is None or info.get('profile') in profiles: result[name] = (game, info)
+        if profiles is None or info.get('profile') in profiles: result[name] = (game, info, markers)
     if not result: raise ValueError('no committed games match filters')
     return result
 
@@ -71,24 +79,15 @@ def _sidecars(root):
     return index
 
 
-def _episode(root, eid, sidecars, *, include_audio=True, verify_source=True):
-    if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', eid): raise ValueError('unsafe episode ID')
+def _episode(root, eid, marker_snapshot, sidecars, *, include_audio=True):
+    validate_episode_id(eid)
     marker = f'meta/episodes/{eid}.parquet'
-    rows = pq.read_table(_path(root, marker)).to_pylist()
-    if len(rows)!=1 or rows[0].get('episode_id')!=eid or rows[0].get('finalized') is not True:
-        raise ValueError('invalid episode marker')
-    assets = json.loads(rows[0]['assets_json'])
+    row, marker_hash = marker_snapshot
+    assets = json.loads(row['assets_json'])
     if not isinstance(assets, dict) or not _required_episode_assets(eid) <= assets.keys():
         raise ValueError('incomplete episode manifest')
-    checksums = {}
-    for relative, expected in assets.items():
-        path = _path(root, relative)
-        if path.name.split('.',1)[0] != eid or not path.is_file():
-            raise ValueError('source asset checksum/ownership mismatch: '+relative)
-        checksums[relative] = digest(path) if verify_source else expected
-        if verify_source and checksums[relative]!=expected:
-            raise ValueError('source asset checksum/ownership mismatch: '+relative)
-    files = set(assets) | set(sidecars.get(eid, ())) | {marker}
+    checksums = {**assets, marker: marker_hash}
+    files = set(checksums) | set(sidecars.get(eid, ()))
     if not include_audio:
         optional_audio = {p for p in files if p not in assets and
                           (p.split('/')[0]=='audio' or Path(p).suffix.lower() in ('.wav','.flac','.mp3','.m4a','.ogg'))}
@@ -96,14 +95,28 @@ def _episode(root, eid, sidecars, *, include_audio=True, verify_source=True):
     inventory = {}
     for relative in sorted(files):
         path = _path(root, relative)
+        if relative in assets and (path.name.split('.',1)[0] != eid or not path.is_file()):
+            raise ValueError('source asset checksum/ownership mismatch: '+relative)
         if not path.is_file(): raise ValueError('missing episode file: '+relative)
-        inventory[relative] = dict(size=path.stat().st_size,
-                                   sha256=checksums[relative] if relative in checksums else digest(path) if verify_source else None)
+        if relative in assets and checksums[relative] is None:
+            raise ValueError('source asset checksum/ownership mismatch: '+relative)
+        inventory[relative] = dict(size=path.stat().st_size, sha256=checksums.get(relative))
     times = pq.read_table(_path(root,f'signals/{eid}.parquet'), columns=['decision_ns']).column(0).to_pylist()
     if (len(times)<2 or any(type(t) is not int or t<0 for t in times)
             or any(b<=a for a,b in zip(times,times[1:]))): raise ValueError('invalid/zero episode duration: '+eid)
     return dict(episode_id=eid, seconds=(times[-1]-times[0])/1e9, files=inventory,
                 bytes=sum(v['size'] for v in inventory.values()), mtime_ns=_path(root,marker).stat().st_mtime_ns)
+
+
+def _verify_episode(root, episode):
+    for relative, record in episode['files'].items():
+        path = _path(root, relative)
+        if not path.is_file() or path.stat().st_size != record['size']:
+            raise ValueError('source asset size/ownership mismatch: '+relative)
+        checksum = digest(path)
+        if record['sha256'] is not None and checksum != record['sha256']:
+            raise ValueError('source asset checksum/ownership mismatch: '+relative)
+        record['sha256'] = checksum
 
 
 def _metadata(source, target=None):
@@ -180,11 +193,13 @@ def _copy_episode(source, target, episode, *, verify=True):
 def archive_game_episodes(source_root, archive_root, *, games=None, verify_sha256=True, prune_source=False):
     source=Path(source_root).resolve();archive=Path(archive_root).resolve();_separate(source,archive)
     plan=[]
-    for name,(game,info) in _games(source,games).items():
+    for name,(game,_,markers) in _games(source,games).items():
         target=_path(archive,name);metadata=_metadata(game,target)
         index=_sidecars(game)
-        episodes=[_episode(game,eid,index) for eid in list_episodes(game)]
-        for episode in episodes:_preflight_target(target,episode)
+        episodes=[_episode(game,eid,marker,index) for eid,marker in markers]
+        for episode in episodes:
+            _verify_episode(game,episode)
+            _preflight_target(target,episode)
         plan.append((name,game,target,metadata,episodes))
     result=dict(copied_episodes=0,skipped_episodes=0,pruned_episodes=0,games={})
     for name,game,target,metadata,episodes in plan:
@@ -224,15 +239,16 @@ def stage_from_archive(archive_root, staging_root, *, seconds_per_game=3600., ga
     if set(limits)-set(available):raise ValueError('game_seconds refers to an unselected game')
     rng=np.random.default_rng(seed);plan=[];manifest=dict(format=FORMAT,created_at=datetime.now(timezone.utc).isoformat(),
         archive_root=str(archive),staging_root=str(staging),seed=seed,selection=selection,games={},files={})
-    for name,(game,info) in available.items():
-        index=_sidecars(game);episodes=[_episode(game,eid,index,include_audio=include_audio,verify_source=False) for eid in list_episodes(game)]
+    for name,(game,info,markers) in available.items():
+        index=_sidecars(game);episodes=[_episode(game,eid,marker,index,include_audio=include_audio) for eid,marker in markers]
         if selection=='random':rng.shuffle(episodes)
         elif selection=='newest':episodes.sort(key=lambda e:(-e['mtime_ns'],e['episode_id']))
         else:episodes.sort(key=lambda e:e['episode_id'])
         selected=[];seconds=0.;goal=limits.get(name,seconds_per_game)
         for episode in episodes:
             if seconds>=goal:break
-            selected.append(_episode(game,episode['episode_id'],index,include_audio=include_audio));seconds+=episode['seconds']
+            _verify_episode(game,episode)
+            selected.append(episode);seconds+=episode['seconds']
         if not selected:continue
         metadata=_metadata(game)
         manifest['games'][name]=dict(episode_ids=[e['episode_id'] for e in selected],seconds=seconds,

@@ -23,6 +23,8 @@ class FakeCapture:
 
 
 class FakePolicy:
+    accepts_reused_clip = True
+
     def __init__(self,delay=.13,crash='',stall_after=0):self.delay=delay;self.crash=crash;self.stall_after=stall_after;self.calls=0;self.warmed=False
     def prewarm(self,sample):
         assert sample['images'].shape==(4,3,8,8);self.warmed=True;time.sleep(.02)
@@ -108,6 +110,11 @@ def test_recording_replay_window_and_jitter_share_temporal_contract(tmp_path):
     ds=LeGamerWindowDataset(tmp_path,split='train',frame_stack=4,tick_stride_range=(1,3),seed=5)
     same=LeGamerWindowDataset(tmp_path,split='train',frame_stack=4,tick_stride_range=(1,3),seed=5)
     assert ds.index==same.index
+    ordered = list(ds.index)
+    assert ds.index[-1] == ordered[-1] and ds.index[::-2] == ordered[::-2]
+    assert dict(ds.tick_lookup) == {key: i for i, key in enumerate(ordered)}
+    with pytest.raises(KeyError):
+        _ = ds.tick_lookup[ordered[-1][0], ordered[-1][1] + 1]
     assert any(b[1]-a[1]>1 for a,b in zip(ds.index,ds.index[1:]) if a[0]==b[0])
     for eid,episode in ds.episodes.items():
         decoded={r['frame_id']:obs.image for r,obs in zip(episode['replay'].frames,episode['replay'].observations())}
@@ -120,7 +127,9 @@ def test_recording_replay_window_and_jitter_share_temporal_contract(tmp_path):
             live=ring.snapshot(sample['decision_ns'])
             assert sample['frame_ids']==live['frame_ids'] and np.array_equal(sample['images'],live['images'])
             assert np.diff(sample['frame_requested_ns']).tolist()==[FRAME_PERIOD_NS]*3
-            assert sample['state'].dt==ds.tick_dt[eid,tick]/1e9
+            previous = ordered[index - 1] if index else None
+            tick_delta = tick - previous[1] if previous and previous[0] == eid else 1
+            assert sample['state'].dt == ds.tick_dt[eid, tick] / 1e9 == tick_delta * FRAME_PERIOD_NS / 1e9
         replay=episode['replay'];clips=list(replay.temporal_observations())
         assert clips[0]['images'].shape==(4,3,256,256) and len(clips)==len(replay.frames)
 
@@ -162,6 +171,44 @@ def _runtime(tmp_path,**policy):
     return runtime,audit
 
 
+@pytest.mark.parametrize("reuse_clip", [False, True])
+def test_frame_ring_matches_causal_stack_after_jitter_and_wrap(reuse_clip):
+    import multiprocessing as mp
+    from legamer.runtime.async_pipeline import SharedFrameRing, _ModelClipCache
+
+    cache = _ModelClipCache() if reuse_clip else None
+    ring=SharedFrameRing(AsyncConfig(width=8,height=8),mp.get_context('spawn'))
+    legacy=RecentFrameStack(frame_size=(8,8))
+    producer=RecentFrameStack(frame_size=(8,8))
+    previous=None
+    try:
+        for seq,available_ms in enumerate((0,20,30,70,95,101,144,167,209,300,600,650,703,754)):
+            image=np.full((3,8,8),seq,np.uint8)
+            now=available_ms*1_000_000+1
+            version='first' if seq<10 else 'changed'
+            stamps=dict(capture_ns=now-1,available_ns=now,frame_seq=seq,target_version=version)
+            expected=legacy.push(image,**stamps)
+            snapshot=legacy.snapshot(now)
+            for key,value in expected.items():
+                if isinstance(value,np.ndarray):np.testing.assert_array_equal(snapshot[key],value)
+                else:assert snapshot[key]==value
+            ring.publish_capture(producer,image,frame_id=str(seq),**stamps)
+            assert all(frame.image is None for frame in (*producer.slots,producer.latest))
+            image.fill(254)
+            if seq%3==1:continue  # The model may skip publications.
+            published,received=ring.read(clip_cache=cache)
+            assert published==seq+1 and ring.read(published,clip_cache=cache) is None
+            assert received.pop('frame_seq')==seq
+            assert received.pop('capture_ts_ns')==stamps['capture_ns']
+            assert received.keys()==expected.keys()
+            for key,value in expected.items():
+                if isinstance(value,np.ndarray):np.testing.assert_array_equal(received[key],value)
+                else:assert received[key]==value
+            if previous is None:previous=received['images']
+        assert np.all(previous==0)  # Owned consumer output survives ring wrap and source mutation.
+    finally:ring.close(unlink=True)
+
+
 def _start_ready(runtime):
     runtime.start()
     if not runtime.ready.wait(10):
@@ -177,6 +224,27 @@ def _assert_clean(runtime,result,audit):
     state=json.loads(audit.read_text());assert state['owned']==[] and state['foreign_A']
     assert not any(row['kind']=='up' and row['channel']=='A' for row in state['calls'])
     return state
+
+
+class HangingClosePolicy(FakePolicy):
+    def close(self):
+        time.sleep(10)
+
+
+def test_forced_model_shutdown_reaps_children_and_shared_memory(tmp_path):
+    for i in range(3):
+        audit=tmp_path/f'stop-{i}.json'
+        runtime=AsyncPipeline(BackendSpec(FakeCapture),BackendSpec(HangingClosePolicy),
+            BackendSpec(FakeActuator,dict(audit=str(audit))),
+            config=AsyncConfig(width=8,height=8,horizon=8,join_timeout_s=.75))
+        _start_ready(runtime)
+        result=runtime.stop()
+        assert result['terminated']==['model'] and result['cleanup_confirmed']
+        assert all(p.exitcode is not None and not p.is_alive() for p in runtime.processes.values())
+        assert runtime.stop() is result
+        for name in runtime.shared_names:
+            with pytest.raises(FileNotFoundError):SharedMemory(name=name)
+        assert json.loads(audit.read_text())['owned']==[]
 
 
 def test_real_spawn_shm_latest_replace_continuation_and_cleanup(tmp_path):

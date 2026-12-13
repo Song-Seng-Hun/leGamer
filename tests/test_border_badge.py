@@ -55,7 +55,7 @@ def test_border_tick_follows_controller_label(tray,state,label):
 
 
 def test_demo_target_switch_drops_stale_label(tray):
-    tray.action('save');tray.action('active_window');tray.border_tick();assert tray.border.label=='활성 창 대기 중'
+    tray.action('save');tray.action('active_window');tray.border_tick();assert tray.border.label=='추적 창 없음'
     tray.action('monitor');tray.border_tick();assert tray.border.label=='모니터 전체'
 
 
@@ -167,3 +167,28 @@ def test_cursor_beyond_margin_does_not_dodge(tray):
     tray.cursor_pos=lambda:near(subtitle.geometry(),DODGE_MARGIN+5)   # ~35 px outside
     for _ in range(5):tray.preview_tick()
     assert tray.dodge[subtitle]==1 and subtitle.windowOpacity()==1
+
+
+def test_recording_badge_distinguishes_video_window_and_folder(tray):
+    from legamer.ui.border import capture_area
+
+    state=dict(tray.state,status='recording',active=True,target_kind='monitor',
+               recording_monitor_area=(-1280,-200,1280,1024),tracking_pid=42,
+               tracked_window_title='Chrome · '+('긴 탭 제목 '*30),active_game_name='chrome')
+    assert capture_area(state,None,None)==(-1280,-200,1280,1024)
+    tray.apply_state(state)
+    tray.border_tick()
+    text,_=tray.border.badge_text()
+    scope,window=text.splitlines()
+    assert scope=='영상: 이 모니터 전체 · 저장: chrome'
+    assert window.startswith('추적 창: Chrome') and window.endswith('…')
+    tray.cursor_pos=lambda:badge_center(tray)
+    for _ in range(12):
+        tray.dodge_tick()
+    assert tray.border.badge_opacity>=.75
+    tray.apply_state(dict(state,tracked_window_title='',tracking_process_name=''))
+    tray.border_tick()
+    assert tray.border.detail=='추적 창: PID 42'
+    tray.apply_state(dict(state,tracking_pid=None))
+    tray.border_tick()
+    assert tray.border.detail=='추적 창: 없음'

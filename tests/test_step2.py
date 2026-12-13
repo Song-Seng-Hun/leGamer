@@ -25,7 +25,26 @@ def test_asof_padding_age_and_no_future():
     with pytest.raises(ValueError): ObservationAssembler(offsets_ns=(-10,1))
 
 
-def test_dataset_live_equivalence_masks_and_train_stats(tmp_path):
+def test_frame_lookup_preserves_ties_and_causal_target_runs():
+    rows = [
+        FrameRecord('first','ep','screen',0,0,0,'same'),
+        FrameRecord('middle','ep','screen',1,50_000_000,50_000_000,'other'),
+        FrameRecord('late_tie','ep','screen',2,50_000_000,50_000_000,'same'),
+        FrameRecord('future','ep','screen',3,60_000_000,100_000_000,'next'),
+    ]
+    get_image = lambda _: np.zeros((3,8,8),dtype=np.uint8)
+    unordered = [rows[2], rows[0], rows[3], rows[1]]
+    result = ObservationAssembler(frame_stack=4).assemble('ep',99_000_000,unordered,get_image)
+    assert result['frame_ids']==('late_tie',)*4
+    assert result['frame_pad_mask'].tolist()==[True,True,True,False]
+    assert result['frame_sample_ns']==(50_000_000,)*4
+
+    result = ObservationAssembler(offsets_ns=(-10**30,-49_000_000)).assemble('ep',99_000_000,unordered,get_image)
+    assert result['frame_ids']==(None,'late_tie')
+    assert result['target_version']=='same'
+
+
+def test_dataset_live_equivalence_masks_and_train_stats(tmp_path,monkeypatch):
     for split,seed in [('train',0),('eval',101)]:
         e=SyntheticUIEnv(); e.reset(seed,split,'drag')
         with EpisodeRecorder(tmp_path,e) as writer:
@@ -38,7 +57,19 @@ def test_dataset_live_equivalence_masks_and_train_stats(tmp_path):
     with EpisodeRecorder(tmp_path,e) as writer:
         writer.record_events(tuple(Event(t,k,'LMB') for t,k in [(0,'down'),(10,'up'),(20,'down'),(30,'up')]))
         collision_episode=writer.finalize()
-    train=LeGamerWindowDataset(tmp_path,split='train',horizon=4,cache_bytes=4*1024*1024)
+    validated = []
+    validate = FrameRecord.__post_init__
+
+    def count_validation(frame):
+        validate(frame)
+        validated.append((frame.episode_id, frame.frame_id))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FrameRecord, '__post_init__', count_validation)
+        train=LeGamerWindowDataset(tmp_path,split='train',horizon=4,cache_bytes=4*1024*1024)
+    indexed = [(frame.episode_id, frame.frame_id)
+               for episode in train.episodes.values() for frame in episode['frame_index'].rows]
+    assert indexed and validated == indexed
     collision_index=next(i for i,(eid,tick) in enumerate(train.index) if eid==collision_episode and tick==0)
     assert not train[collision_index]['action_loss_mask'][0]
     evaluate=LeGamerWindowDataset(tmp_path,split='eval',horizon=4)
@@ -55,6 +86,18 @@ def test_dataset_live_equivalence_masks_and_train_stats(tmp_path):
     train[0]; train[0]
     assert train.cache.decoder_opens==opens
     assert train.cache.bytes_used<=train.cache.budget
+    training_replay = train.episodes[collision_episode]['replay']
+    assert 'raw' not in vars(training_replay) and 'outcomes' not in vars(training_replay)
+    from legamer.dataset.replay import ReplayEnv
+    standalone = ReplayEnv(tmp_path, collision_episode)
+    assert training_replay.raw == standalone.raw and training_replay.outcomes == standalone.outcomes
+    del training_replay.raw
+    raw_path = tmp_path / 'raw' / 'events' / f'{collision_episode}.jsonl'
+    raw = raw_path.read_bytes()
+    raw_path.write_bytes(raw + b' ')
+    with pytest.raises(ValueError, match='asset checksum/path mismatch'):
+        _ = training_replay.raw
+    raw_path.write_bytes(raw)
     stats=train.compute_stats()
     assert stats['split']=='train' and stats['episode_ids']==train.episode_ids
     with pytest.raises(ValueError): evaluate.compute_stats()
@@ -129,3 +172,37 @@ def test_rollout_has_no_oracle_input_and_cleans_callback_failure():
         return ActionStep('hold',0,commands=tuple(commands))
     with pytest.raises(RuntimeError,match='model failure'):rollout(e,predict)
     assert not e._left_down
+
+
+def test_supervised_v1_label_with_missing_commands_fails_in_both_readers(tmp_path):
+    import json
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from legamer.dataset.mixed import filter_idle_ticks
+    from legamer.dataset.recorder import digest
+    from test_step9f_quality_feedback import record
+
+    eid = record(tmp_path)
+    signal_path = tmp_path / 'signals' / f'{eid}.parquet'
+    signals = pq.read_table(signal_path)
+    rows = signals.to_pylist()
+    row = next(row for row in rows if row['loss_mask'])
+    label = json.loads(row['action_json'])
+    del label['commands']
+    row['action_json'] = json.dumps(label)
+
+    with pytest.raises(ValueError, match='requires a commands array'):
+        filter_idle_ticks(rows, keep_idle_ratio=1)
+
+    pq.write_table(pa.Table.from_pylist(rows, schema=signals.schema), signal_path)
+    marker_path = tmp_path / 'meta/episodes' / f'{eid}.parquet'
+    marker = pq.read_table(marker_path)
+    updated = marker.to_pylist()
+    assets = json.loads(updated[0]['assets_json'])
+    assets[f'signals/{eid}.parquet'] = digest(signal_path)
+    updated[0]['assets_json'] = json.dumps(assets)
+    pq.write_table(pa.Table.from_pylist(updated, schema=marker.schema), marker_path)
+    dataset = LeGamerWindowDataset(tmp_path, split='train')
+    index = next(i for i, ref in enumerate(dataset.index) if ref == (eid, row['tick_index']))
+    with pytest.raises(ValueError, match='requires a commands array'):
+        dataset[index]

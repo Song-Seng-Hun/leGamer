@@ -27,7 +27,7 @@ def halves(name):
 
 def test_start_rises_stop_falls_and_both_are_short_clear_pcm():
     rate,start,s1,s2=halves('start');_,stop,t1,t2=halves('stop')
-    assert 270<=len(start)/rate*1000<=290 and 290<=len(stop)/rate*1000<=310
+    assert 100<=len(start)/rate*1000<=120 and 100<=len(stop)/rate*1000<=120
     assert s2>s1*1.4 and t2<t1/1.25                       # rising fifth vs falling fourth
     assert abs(s1-587)<25 and abs(s2-880)<25 and abs(t1-784)<25 and abs(t2-587)<25
     for samples in (start,stop):
@@ -79,17 +79,18 @@ def controller(tmp_path,log,**kw):
     ctrl.select_target(123);return ctrl,c
 
 
-def test_start_cue_before_mic_opens_and_stop_cue_after_everything_is_saved(tmp_path):
+def test_stop_cue_after_mic_stops_before_video_is_saved(tmp_path):
     log=[];ctrl,c=controller(tmp_path,log)
     original=ctrl.sound_player;eid=[]
     def player(name):
         original(name)
-        if name=='stop':log.append(('mic FLAC saved',(tmp_path/'audio'/f'{eid[0]}.flac').is_file(),'sidecar open',ctrl.audio_sidecar is not None))
+        if name=='stop':log.append(('video saved',(tmp_path/'meta/episodes'/f'{eid[0]}.parquet').is_file(),'mic input stopped',ctrl.audio_sidecar.capture_stopped,'saving',ctrl.stop_requested.is_set()))
     ctrl.sound_player=player
     ctrl.start();ctrl.poll();eid.append(ctrl.session.segment.episode_id);c.t+=100_000_000;ctrl.poll()
     assert log[:2]==['cue start','mic open']
     ctrl.stop()
-    assert log[2:]==['mic closed','cue stop',('mic FLAC saved',True,'sidecar open',False)]   # segment sealed, mic closed, then the chime
+    assert log[2:]==['mic closed','cue stop',('video saved',False,'mic input stopped',True,'saving',True)]
+    assert (tmp_path/'meta/episodes'/f'{eid[0]}.parquet').is_file()
 
 
 def test_idle_and_failed_stops_are_silent(tmp_path):
@@ -142,3 +143,36 @@ def test_settings_toggle_saves_and_tray_player_stays_silent_offscreen(app,tmp_pa
         dialog.sound_choice.buttons['on'].click();assert RecordingPrefs.load(tmp_path/'prefs.json').sound_cues
         assert shell.play_cue('start') is False and shell.play_cue('stop') is False and played==[]   # demo + offscreen
     finally:shell.cleanup()
+
+def test_monitor_start_overlaps_cue_and_writer_but_waits_before_mic(tmp_path):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from test_monitor_tracking import setup
+    from legamer.ui.session import MonitorCaptureSession
+    playing=threading.Event()
+    permit_end=threading.Event()
+    writer_ready=threading.Event()
+    log=[]
+    def sound(name):
+        if name=='start':
+            playing.set()
+            assert permit_end.wait(5)
+            log.append('cue finished')
+    def factory(*args,**kwargs):
+        session=MonitorCaptureSession(*args,**kwargs)
+        writer_ready.set()
+        return session
+    ctrl,_,win,_=setup(tmp_path,record_audio=True,audio_source_factory=lambda:Mic(log),
+                      sound_player=sound,session_factory=factory)
+    win.current=123
+    with ThreadPoolExecutor(max_workers=1) as runner:
+        start=runner.submit(ctrl.start)
+        try:
+            assert playing.wait(3) and writer_ready.wait(3)
+            assert not start.done() and 'mic open' not in log
+        finally:
+            permit_end.set()
+        start.result(timeout=5)
+        runner.submit(ctrl.stop,cue=False).result(timeout=10)
+    assert log[:2]==['cue finished','mic open']
+    assert not any(t.name.startswith('legamer-start-cue') for t in threading.enumerate())

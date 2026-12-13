@@ -1,12 +1,19 @@
 """Explicit CPU FFmpeg backend. No shell, hardware encoder or silent fallback."""
 import os
 import shutil
-import subprocess
+import subprocess,threading
 from pathlib import Path
+from contextlib import contextmanager
 import numpy as np
 
 # The tray runs under pythonw (no console): without this each console ffmpeg call flashes a black window on Windows.
 _NO_WINDOW={'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {}
+
+from ..core.recording_profile import stage,measure
+
+_CAPABILITY_CACHE={}
+_DECODE_SYNC_CACHE={}
+_CAPABILITY_LOCK=threading.Lock()
 
 def ffmpeg_path(path=None):
     """Require default H264 capabilities; explicit selection never falls back.
@@ -39,6 +46,13 @@ def ffmpeg_path(path=None):
         if os.name=='nt' and Path(executable).suffix.lower() not in ('.com','.exe'):
             rejected.append(f'{executable}: native .exe/.com required (no shell wrappers)')
             continue
+        fingerprint=None
+        try:
+            st=Path(executable).stat()
+            fingerprint=(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,st.st_mode)
+        except OSError:pass  # Preserve ordinary probe/error behavior for unavailable paths.
+        with _CAPABILITY_LOCK:cached=_CAPABILITY_CACHE.get(key)
+        if fingerprint is not None and cached==fingerprint:return executable
         for option in ('-version','-encoders'):
             try:
                 result=subprocess.run([executable,'-hide_banner','-loglevel','error',option],stdin=subprocess.DEVNULL,capture_output=True,timeout=10,**_NO_WINDOW)
@@ -53,10 +67,35 @@ def ffmpeg_path(path=None):
                 names={parts[1] for line in result.stdout.splitlines() if len(parts:=line.split())>=2 and len(parts[0])==6 and parts[0].startswith(b'V')}
                 if b'libx264' not in names:reason='required libx264 encoder unavailable'
             if reason:break
-        if reason is None:return executable
+        if reason is None:
+            if fingerprint is not None:
+                with _CAPABILITY_LOCK:
+                    if len(_CAPABILITY_CACHE)>=64 and key not in _CAPABILITY_CACHE:_CAPABILITY_CACHE.pop(next(iter(_CAPABILITY_CACHE)))
+                    _CAPABILITY_CACHE[key]=fingerprint
+            return executable
         rejected.append(f'{executable}: {reason}')
     detail='; '.join(rejected) if rejected else 'no executable found on PATH'
     raise RuntimeError(('Explicit FFmpeg rejected: ' if explicit else 'No capable FFmpeg on PATH: ')+detail)
+
+
+def _decode_sync_args(ffmpeg):
+    """Probe once per executable revision: old FFmpeg lacks fps_mode, new lacks vsync."""
+    try:
+        stat=Path(ffmpeg).stat();key=(os.path.normcase(os.path.abspath(ffmpeg)),stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns)
+    except OSError:key=None
+    with _CAPABILITY_LOCK:cached=_DECODE_SYNC_CACHE.get(key) if key is not None else None
+    if cached is not None:return cached
+    result=subprocess.run([ffmpeg,'-hide_banner','-h','full'],stdin=subprocess.DEVNULL,capture_output=True,timeout=10,**_NO_WINDOW)
+    if result.returncode:raise RuntimeError('FFmpeg decode timing capability probe failed')
+    lines=[line.lstrip() for line in result.stdout.splitlines()]
+    if any(line.startswith((b'-fps_mode ',b'-fps_mode[')) for line in lines):mode=('-fps_mode','passthrough')
+    elif any(line.startswith((b'-vsync ',b'-vsync[')) for line in lines):mode=('-vsync','0')
+    else:raise RuntimeError('FFmpeg lacks passthrough timing support')
+    if key is not None:
+        with _CAPABILITY_LOCK:
+            if len(_DECODE_SYNC_CACHE)>=64:_DECODE_SYNC_CACHE.clear()
+            _DECODE_SYNC_CACHE[key]=mode
+    return mode
 
 
 MIN_PSNR_DB = 30.0
@@ -74,12 +113,19 @@ def video_settings(video_profile='h264_yuv420p',crf=20):
 def quality_metrics(original,decoded):
     if original.shape!=decoded.shape or original.dtype!=np.uint8 or decoded.dtype!=np.uint8:
         raise ValueError('video frame shape/dtype mismatch')
-    delta=original.astype(np.float64)-decoded.astype(np.float64)
-    mse=float(np.mean(delta*delta))
+    from ..capture.native_vision import quality_sums
+    sums=quality_sums(original,decoded)
+    if sums is None:
+        # Portable exact fallback; no full int32 square temporary.
+        delta=np.subtract(original,decoded,dtype=np.int16);flat=delta.ravel(order='K')
+        sums=(np.einsum('i,i->',flat,flat,dtype=np.int64,optimize=False),np.sum(np.abs(delta),dtype=np.int64))
+    mse=float(sums[0]/original.size)
     return dict(psnr_db=float('inf') if mse==0 else float(10*np.log10(255.0**2/mse)),
-                mae=float(np.mean(np.abs(delta))))
+                mae=float(sums[1]/original.size))
 
 
+
+@stage("quality_verify")
 def verify_quality(original,decoded,video_profile):
     # One fixed gate for compressed pixels; lossless requires exact equality.
     metrics=quality_metrics(original,decoded)
@@ -91,9 +137,12 @@ def verify_quality(original,decoded,video_profile):
     return metrics
 
 
+@stage("video_encode")
 def encode_video(raw_path,output_path,*,ffmpeg,width=256,height=256,fps=20,
-                 video_profile='h264_yuv420p',crf=20):
+                 video_profile='h264_yuv420p',crf=20,timestamps_ns=None):
     settings=video_settings(video_profile,crf)
+    if timestamps_ns is not None:
+        return encode_vfr(raw_path,output_path,width=width,height=height,fps=fps,settings=settings,timestamps_ns=timestamps_ns)
     codec='libx264' if video_profile=='h264_yuv420p' else 'libx264rgb'
     args=[ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-y','-f','rawvideo',
           '-pixel_format','rgb24','-video_size',f'{width}x{height}','-framerate',str(fps),
@@ -104,23 +153,157 @@ def encode_video(raw_path,output_path,*,ffmpeg,width=256,height=256,fps=20,
     if result.returncode: raise RuntimeError('H264 encode failed: '+result.stderr.decode('utf-8',errors='replace')[-2000:])
 
 
-def decode_frames(path,*,ffmpeg,width=256,height=256):
-    process=subprocess.Popen([ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-threads','1',
-                              '-i',str(path),'-f','rawvideo','-pix_fmt','rgb24','-threads','1','pipe:1'],
-                             stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,**_NO_WINDOW)
-    size=width*height*3
+VFR_TIME_BASE_DEN = 1_000_000
+
+
+def capture_vfr_pts(capture_ns, origin_ns):
+    '''Convert a segment-relative capture time to whole microseconds.'''
+    return (capture_ns - origin_ns) // (1_000_000_000 // VFR_TIME_BASE_DEN)
+
+
+def _write_vfr(raw_path,output_path,*,width,height,fps,settings,timestamps_ns):
+    """Software H264 with one packet per observation and actual capture PTS.
+
+    Synthetic CFR stays on encode_video's existing FFmpeg path. PyAV is an
+    explicit capture dependency; missing codecs fail, never fall back to CFR.
+    """
+    from fractions import Fraction
+    import av
+    times=list(timestamps_ns)
+    if not times or any(type(t) is not int or t<0 for t in times) or any(b<=a for a,b in zip(times,times[1:])):
+        raise ValueError('VFR requires strictly increasing integer capture timestamps')
+    pts=[capture_vfr_pts(t,times[0]) for t in times]
+    if any(b<=a for a,b in zip(pts,pts[1:])):raise ValueError('VFR timestamps collide at microsecond precision')
+    frame_bytes=width*height*3
+    if Path(raw_path).stat().st_size!=len(pts)*frame_bytes:raise ValueError('VFR raw frame count mismatch')
+    duration={p:(pts[i+1]-p if i+1<len(pts) else round(VFR_TIME_BASE_DEN/fps)) for i,p in enumerate(pts)}
+    tb=Fraction(1,VFR_TIME_BASE_DEN)
+    codec='libx264' if settings['video_profile']=='h264_yuv420p' else 'libx264rgb'
+    with av.open(str(output_path),'w') as container,Path(raw_path).open('rb') as raw:
+        stream=container.add_stream(codec,rate=fps)
+        stream.width=width;stream.height=height;stream.pix_fmt='rgb24' if settings['video_profile']=='lossless_rgb' else 'yuv420p';stream.time_base=tb
+        stream.codec_context.time_base=tb;stream.codec_context.thread_count=1
+        stream.options=dict(preset='fast',crf=str(settings['crf']),g='10',keyint_min='10',sc_threshold='0',bf='0')
+        for at in pts:
+            image=np.frombuffer(raw.read(frame_bytes),dtype=np.uint8).reshape(height,width,3)
+            frame=av.VideoFrame.from_ndarray(image,format='rgb24');frame.pts=at;frame.time_base=tb
+            for packet in stream.encode(frame):
+                packet.duration=duration[packet.pts];container.mux(packet)
+        for packet in stream.encode():
+            packet.duration=duration[packet.pts];container.mux(packet)
+    return pts
+
+
+def _verify_vfr_frames(path,pts):
+    """Decoded presentation times, in order; exhaust to verify count."""
+    from fractions import Fraction
+    import av
+    with av.open(str(path)) as container:
+        container.streams.video[0].codec_context.thread_count=1
+        count=0
+        for frame in container.decode(video=0):
+            if (count>=len(pts) or frame.is_corrupt or frame.pts is None
+                    or Fraction(frame.pts)*frame.time_base!=Fraction(pts[count],VFR_TIME_BASE_DEN)):
+                raise ValueError('VFR muxed presentation timestamps changed or frame corrupt')
+            count+=1
+            yield frame
+        if count!=len(pts):raise ValueError('VFR decoded frame count mismatch')
+
+
+def encode_vfr(raw_path,output_path,*,width,height,fps,settings,timestamps_ns):
+    pts=_write_vfr(raw_path,output_path,width=width,height=height,fps=fps,
+                   settings=settings,timestamps_ns=timestamps_ns)
+    for _ in _verify_vfr_frames(output_path,pts):
+        pass
+
+
+def _verified_vfr_pixels(path,pts,width,height):
+    """Use the same decoded frames for PTS and pixel validation."""
+    from av.video.reformatter import VideoReformatter
+
+    reformatter=VideoReformatter()
+    frames=_verify_vfr_frames(path,pts)
     try:
         while True:
-            parts=[]; remaining=size
-            while remaining:
-                part=process.stdout.read(remaining)
-                if not part: break
-                parts.append(part); remaining-=len(part)
-            if not parts: break
-            if remaining: raise ValueError('truncated decoded frame')
-            yield np.frombuffer(b''.join(parts),dtype=np.uint8).reshape(height,width,3).transpose(2,0,1).copy()
-        if process.wait(timeout=10): raise ValueError('video decode failed')
+            with measure('video_decode_read'):
+                frame=next(frames,None)
+                if frame is None:return
+                if (frame.width,frame.height)!=(width,height):
+                    raise ValueError('decoded video geometry mismatch')
+                pixels=reformatter.reformat(frame,format='rgb24').to_ndarray().transpose(2,0,1)
+            yield pixels
+    finally:
+        frames.close()
+
+
+def decode_vfr_range(path, timestamps_us, *, width, height):
+    """Seek to the preceding keyframe and yield only the requested PTS range."""
+    from fractions import Fraction
+    import av
+    from av.video.reformatter import VideoReformatter
+
+    expected = tuple(Fraction(t, VFR_TIME_BASE_DEN) for t in timestamps_us)
+    reformatter = VideoReformatter()
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        stream.codec_context.thread_count = 1
+        container.seek(expected[0]//stream.time_base, stream=stream, backward=True, any_frame=False)
+        index = 0
+        for frame in container.decode(video=0):
+            if frame.pts is None or frame.is_corrupt:
+                raise ValueError('VFR seek returned a corrupt or untimed frame')
+            actual = frame.pts*frame.time_base
+            if actual<expected[0]:
+                continue
+            if actual!=expected[index]:
+                raise ValueError('VFR seek presentation timestamp mismatch')
+            if (frame.width,frame.height)!=(width,height):
+                raise ValueError('decoded video geometry mismatch')
+            packed=reformatter.reformat(frame,format='rgb24').to_ndarray()
+            yield np.ascontiguousarray(packed.transpose(2,0,1))
+            index+=1
+            if index==len(expected):
+                return
+        raise ValueError('missing VFR frames in requested range')
+
+
+@contextmanager
+def _video_process(args, **kwargs):
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **kwargs)
+    try:
+        yield process
     finally:
         process.stdout.close()
-        if process.poll() is None: process.kill()
+        if process.poll() is None:
+            process.kill()
         process.wait(timeout=10)
+
+
+def _read_rgb_frame(stream, width, height, *, truncated):
+    """Return one bytes-backed HWC frame, or None at a clean EOF."""
+    remaining = width * height * 3
+    parts = []
+    while remaining:
+        with measure('video_decode_read'):
+            part = stream.read(remaining)
+        if not part:
+            if parts:
+                raise ValueError(truncated)
+            return None
+        parts.append(part)
+        remaining -= len(part)
+    if not parts:
+        return None
+    return np.frombuffer(b''.join(parts), dtype=np.uint8).reshape(height, width, 3)
+
+
+def decode_frames(path,*,ffmpeg,width=256,height=256,copy=True):
+    """CHW frames; copy=False gives a read-only bytes-backed view for verification."""
+    args = [ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-threads','1',
+            '-i',str(path),'-f','rawvideo','-pix_fmt','rgb24',*_decode_sync_args(ffmpeg),'-threads','1','pipe:1']
+    with _video_process(args, stdin=subprocess.DEVNULL, **_NO_WINDOW) as process:
+        while (image := _read_rgb_frame(process.stdout, width, height, truncated='truncated decoded frame')) is not None:
+            frame = image.transpose(2, 0, 1)
+            yield frame.copy() if copy else frame
+        if process.wait(timeout=10):
+            raise ValueError('video decode failed')

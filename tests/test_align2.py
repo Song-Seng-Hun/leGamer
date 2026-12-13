@@ -51,7 +51,7 @@ def test_geometry_matches_hnet_recipe_without_importing_torch():
     from legamer.core.frame_stack import resize_frame
     assert np.array_equal(image,resize_frame(np.full((3,1080,1920),140,np.uint8),(448,768)))
 
-def test_black_detector_rejects_fades_and_recovers_and_target_fov_is_fixed():
+def test_black_detector_rejects_fades_and_recovers_and_target_fov_is_fixed(monkeypatch):
     detector=BlackFrameDetector(consecutive=3);black=np.zeros((3,24,32),np.uint8)
     assert not detector.observe(black) and not detector.observe(black) and detector.observe(black)
     assert not detector.observe(black+30)
@@ -60,10 +60,22 @@ def test_black_detector_rejects_fades_and_recovers_and_target_fov_is_fixed():
         def __init__(self,state,**kwargs):self.closed=False
         def grab(self,state):return np.full((3,state.height,state.width),88,np.uint8)
         def close(self):self.closed=True
+    build=LetterboxTransform.from_source
+    requested=[]
+    def record_transform(source_hw):
+        requested.append(source_hw)
+        return build(source_hw)
+    monkeypatch.setattr(LetterboxTransform,'from_source',record_transform)
     backend=ModernCaptureBackend(meta,source_factory=Source)
+    original=build((240,320))
     image=backend.capture_client(meta.state);assert image.shape==(3,448,768) and backend.backend_name=='wgc'
+    assert np.array_equal(image,original.apply(np.full((3,240,320),88,np.uint8)))
+    assert backend.geometry_metadata==dict(original.metadata(),source_update_age_ms=None)
+    assert np.array_equal(backend.capture_client(meta.state),image)
+    assert requested==[(240,320)]
     old=backend.source;meta.state=replace(meta.state,width=640);backend.capture_client(meta.state)
     assert old.closed and backend.geometry_metadata['source_hw']==(240,640)
+    assert requested==[(240,320),(240,640)]
     backend.close()
     class FailedNative:
         def __init__(self,*a,**kw):raise Exception('native GraphicsCaptureItem failure')
@@ -71,6 +83,8 @@ def test_black_detector_rejects_fades_and_recovers_and_target_fov_is_fixed():
     fallback=ModernCaptureBackend(meta,source_factory=FailedNative)
     assert fallback.capture_client(meta.state).shape==(3,448,768)
     assert fallback.backend_name=='gdi' and 'GraphicsCaptureItem' in fallback.fallback_reason
+    assert fallback.geometry_metadata==build((240,640)).metadata()
+    assert requested==[(240,320),(240,640),(240,640)]
 
 def packet(kind,value):
     payload=bytes(value);header=RawHeader(kind,C.sizeof(RawHeader)+len(payload),None,0)
@@ -192,6 +206,7 @@ def test_dxgi_static_surface_is_retained_without_demotion_and_missing_monitor_fa
             assert kw['monitor_index']==1
             self.target_kind='monitor';self.latest=np.full((240,320,3),88,np.uint8);self.at=time.monotonic()-100
             self.capture=NoChange();self.closed=False;self.control=None
+            self.lock=threading.Lock();self.ready=threading.Event()
     meta=Metadata(FakeClock());backend=ModernCaptureBackend(meta,target_kind='monitor',source_factory=Static)
     for _ in range(3):assert backend.capture_client(meta.state).shape==(3,448,768)
     assert backend.backend_name=='dxgi' and not backend.fallback_reason and backend.geometry_metadata['source_update_age_ms']>250

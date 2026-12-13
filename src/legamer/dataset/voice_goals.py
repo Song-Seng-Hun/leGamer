@@ -1,11 +1,11 @@
 """Optional evaluator-authored spoken goal timelines. No audio/ML resources on import."""
 from dataclasses import dataclass,asdict
-from pathlib import Path,PurePosixPath
-from uuid import uuid4
-import math,os
+from pathlib import PurePosixPath
+import math
 import pyarrow as pa
 import pyarrow.parquet as pq
-from .feedback import _episode_id
+from ..core.episode_id import validate_episode_id
+from .episode_sidecar import episode_sidecar_path, write_sidecar
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,7 @@ class GoalSegment:
     audio_relpath:str|None=None
     speaker:str='user'
     def __post_init__(self):
-        _episode_id(self.episode_id)
+        validate_episode_id(self.episode_id)
         if any(type(n) is not int or not 0<=n<2**63 for n in (self.start_ns,self.end_ns)) or self.start_ns>self.end_ns:raise ValueError('invalid goal span')
         if not isinstance(self.goal_text,str) or not self.goal_text.strip() or len(self.goal_text.strip())>512:raise ValueError('goal text must have1..512 characters')
         object.__setattr__(self,'goal_text',self.goal_text.strip())
@@ -45,21 +45,16 @@ def _rows(eid,segments):
 
 
 def write_episode_goals(dataset_root,episode_id,segments):
-    root=Path(dataset_root);eid=_episode_id(episode_id)
-    if not (root/'meta/episodes'/f'{eid}.parquet').is_file():raise ValueError('goals require a committed episode')
-    rows=_rows(eid,segments);folder=root/'goals';folder.mkdir(exist_ok=True);path=folder/f'{eid}.parquet';temp=folder/f'.{eid}-{uuid4().hex}.tmp'
-    try:
-        pq.write_table(pa.Table.from_pylist(rows,schema=_SCHEMA),temp,compression='zstd')
-        with temp.open('r+b') as f:os.fsync(f.fileno())
-        os.replace(temp,path)
-    finally:
-        if temp.exists():temp.unlink()
-    return path
+    path = episode_sidecar_path(dataset_root, episode_id, 'goals', require_committed=True)
+    rows = _rows(episode_id, segments)
+    return write_sidecar(path, rows, schema=_SCHEMA)
 
 
-def read_episode_goals(dataset_root,episode_id):
-    path=Path(dataset_root)/'goals'/f'{_episode_id(episode_id)}.parquet'
-    return _rows(episode_id,pq.read_table(path).to_pylist()) if path.exists() else []
+def read_episode_goals(dataset_root, episode_id, *, content=None):
+    path = episode_sidecar_path(dataset_root, episode_id, 'goals')
+    if content is not None:
+        return _rows(episode_id, pq.read_table(pa.BufferReader(content)).to_pylist())
+    return _rows(episode_id, pq.read_table(path).to_pylist()) if path.exists() else []
 
 
 def transcript_fragments(data):
@@ -78,7 +73,7 @@ def transcript_fragments(data):
 
 
 def align_transcript_to_goals(transcript_data,*,episode_id,episode_start_ns=0,hold_ms=15000,merge_gap_ms=1500,source='voice_whisper',audio_relpath=None):
-    _episode_id(episode_id)
+    validate_episode_id(episode_id)
     if type(episode_start_ns) is not int or episode_start_ns<0 or any(type(n) is not int or n<0 for n in (hold_ms,merge_gap_ms)):raise ValueError('invalid alignment clock/window')
     utterances=[]
     for start,end,text in transcript_fragments(transcript_data):

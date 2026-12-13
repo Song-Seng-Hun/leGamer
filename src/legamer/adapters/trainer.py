@@ -5,9 +5,11 @@ video decoding or observation assembly. Keeps the central H-nets LM frozen in FP
 """
 from pathlib import Path
 import numpy as np
-from ..dataset.mixed import MixedGameDataset, discover_game_roots
-from ..dataset.window import LeGamerWindowDataset
+from ..dataset.mixed import MixedGameDataset
+from ..dataset.window import DecodedFrameCache, LeGamerWindowDataset
 from ..runtime.instruction_slot import SOURCE_TAG
+from .checkpoint_io import save_checkpoint_atomic
+from .optimizer_step import optimizer_step
 
 CURRICULUM_STAGES = ('base', 'instruct', 'thinking')
 
@@ -57,7 +59,12 @@ def compute_joint_step_loss(policy, sample, *, recon_weight=0.1, quality_weight=
 
 
 class MixedGameTrainer:
-    """Multi-game balanced trainer connecting MixedGameDataset to HNetBCPolicy."""
+    """Multi-game balanced trainer connecting MixedGameDataset to HNetBCPolicy.
+
+    With an automatic cache budget, four-frame stateful training in four-tick
+    chunks uses 32 MiB per game when every episode supports indexed seeks.
+    This applies at unit stride and zero burn-in. Other paths use 128 MiB.
+    """
 
     def __init__(
         self,
@@ -75,7 +82,7 @@ class MixedGameTrainer:
         grad_clip=5.0,
         seed=0,
         allowed_profiles=('ui_client_px',),
-        cache_bytes=128 * 1024 * 1024,
+        cache_bytes=None,
         ffmpeg=None,
         use_voice_goals=False,
         use_quality_weights=False,
@@ -113,31 +120,46 @@ class MixedGameTrainer:
         if frame_stack!=temporal:raise ValueError('dataset frame_stack must match policy temporal patch')
         self.frame_stack=frame_stack;self.tick_stride_range=tuple(tick_stride_range)
 
-        roots = discover_game_roots(data_root) if isinstance(data_root, (str, Path)) else dict(data_root)
         self.mixed = MixedGameDataset(
-            roots,
+            data_root if isinstance(data_root, (str, Path)) else dict(data_root),
             keep_idle_ratio=keep_idle_ratio,
             weighting=weighting,
             seed=seed,
             allowed_profiles=allowed_profiles,
             action_format=self.action_format,
+            _training_index=True,
+            _window_split=split,
         )
         self.datasets = {}
         self.lookup = {}
         self.use_quality_weights=bool(use_quality_weights);self.quality_weights={}
-        self.use_voice_goals=bool(use_voice_goals);self.voice_goals={}
+        self.use_voice_goals=bool(use_voice_goals);self.voice_goals={};self.speech_fill={}
+        cache_options = {} if cache_bytes is None else {'cache_bytes': cache_bytes}
+        short_indexed_chunks = (
+            cache_bytes is None and stateful and frame_stack == 4 and chunk_steps == 4
+            and burn_in == 0 and self.tick_stride_range == (1, 1)
+        )
         for game in self.mixed.game_names:
+            info, episode_inputs = self.mixed._window_inputs.pop(game)
             ds = LeGamerWindowDataset(
                 self.mixed.games[game][0].root,
                 split=split,
                 horizon=policy.horizon if hasattr(policy,'horizon') else policy.action.cfg.horizon,
-                cache_bytes=cache_bytes,
                 ffmpeg=ffmpeg,
                 frame_stack=frame_stack,tick_stride_range=tick_stride_range,seed=seed,
                 frame_size=getattr(policy,'frame_size',None) or (256,256),
                 action_format=self.action_format,
+                _episode_inputs=episode_inputs, _dataset_info=info,
+                **cache_options,
             )
+            if short_indexed_chunks and all(ep['replay'].indexed_video for ep in ds.episodes.values()):
+                ds.cache = DecodedFrameCache(32 * 1024 * 1024)
             self.datasets[game] = ds
+            from ..dataset.speech_fill import SpeechFillIndex, read_speech_fill_plan
+            fill_plan = read_speech_fill_plan(ds.root)
+            if fill_plan is not None:
+                self.speech_fill[game] = SpeechFillIndex(fill_plan)
+            del fill_plan
             recipe=ds.deployment_contract
             if self.action_format=='action-v2' and recipe is not None:
                 if policy.deployment_contract is None:policy.bind_deployment_contract(recipe)
@@ -148,7 +170,7 @@ class MixedGameTrainer:
             if self.use_voice_goals:
                 from ..dataset.voice_goals import read_episode_goals
                 self.voice_goals[game]={eid:read_episode_goals(ds.root,eid) for eid in ds.episodes}
-            self.lookup[game] = {pair: idx for idx, pair in enumerate(ds.index)}
+            self.lookup[game] = ds.tick_lookup
             self.mixed.games[game]=[ref for ref in self.mixed.games[game] if (ref.episode_id,ref.tick_index) in self.lookup[game]]
 
         if policy.deployment_contract is not None and any(ds.deployment_contract is None for ds in self.datasets.values()):raise ValueError('unverified dataset cannot train verified deployment artifact')
@@ -177,11 +199,15 @@ class MixedGameTrainer:
         self.use_cuda = next(self.policy.parameters()).is_cuda
         self.scaler = torch.amp.GradScaler('cuda', init_scale=32) if self.use_cuda else None
 
-    def _next_sample(self,reference=None,*,drop_override=None):
+    def _next_sample(self,reference=None,*,drop_override=None,loaded=None):
         ref = self.mixed.sample(self.rng) if reference is None else reference
         ds = self.datasets[ref.game]
         idx = self.lookup[ref.game][(ref.episode_id, ref.tick_index)]
-        sample = dict(ds[idx])
+        sample = dict(ds[idx] if loaded is None else loaded)
+        fill_index = self.speech_fill.get(ref.game)
+        if fill_index is not None:
+            # Supervision metadata only; never an observation/goal feature.
+            sample['speech_fill_pending'] = fill_index.pending_at(ref.episode_id, ref.decision_ns)
         if self.action_format=='action-v2':sample['training_capabilities']=self.training_capabilities
         if any(any(m) for m in sample.get('pen_label_mask',())) and not getattr(self.policy,'pen_enabled',False):raise ValueError('pen labels require a pen-enabled adapter')
         if self.use_quality_weights:
@@ -192,8 +218,12 @@ class MixedGameTrainer:
                 if tick+i<len(weights) and weights[tick+i]<=0:mask[i]=False
             sample['action_loss_mask']=mask
         if self.use_voice_goals:
-            from ..dataset.voice_goals import resolve_goal_for_tick
-            sample['goal_text']=resolve_goal_for_tick(ref.decision_ns,self.voice_goals[ref.game][ref.episode_id],fallback_goal=sample.get('goal_text',''))
+            from ..dataset.voice_goals import resolve_dialogue_for_tick
+            dialogue = resolve_dialogue_for_tick(ref.decision_ns, self.voice_goals[ref.game][ref.episode_id])
+            sample['voice_dialogue'] = dialogue
+            if dialogue['user_goal']:
+                sample['goal_text'] = dialogue['user_goal']
+                sample['goal_source'] = 'user'
         sample['goal_text'] = apply_condition_dropout(
             sample.get('goal_text', ''),
             stage=self.stage,
@@ -203,6 +233,8 @@ class MixedGameTrainer:
         if sample['goal_text']:
             from ..core.deployment import format_goal
             sample['goal_text'],sample['goal_source']=format_goal(sample['goal_text'])
+        else:
+            sample['goal_source'] = None
         return ref.game, sample
 
     def _ordered_samples(self):
@@ -216,10 +248,11 @@ class MixedGameTrainer:
         indices=[j for j in range(lo,min(len(ds),index+self.chunk_steps)) if ds.index[j][0]==eid]
         rows=[]
         from dataclasses import replace
-        for j in indices:
+        loaded = ds.load_chunk(indices) if self.frame_stack == 4 else [None] * len(indices)
+        for j, sample in zip(indices, loaded):
             _,tick=ds.index[j]
             if (eid,tick) not in self.lookup[first.game]:continue
-            rows.append(self._next_sample(replace(first,tick_index=tick,decision_ns=ds.episodes[eid]['signals'][tick]['decision_ns']),drop_override=drop))
+            rows.append(self._next_sample(replace(first,tick_index=tick,decision_ns=ds.episodes[eid]['signals'][tick]['decision_ns']),drop_override=drop,loaded=sample))
         return rows,sum(1 for j in indices if j<index)
 
     def train_step(self):
@@ -247,36 +280,25 @@ class MixedGameTrainer:
             if not losses:raise ValueError('ordered chunk has no supervised step')
             return {key:torch.stack([v[key] for v in losses]).mean() for key in ('loss','action_loss','recon_loss','weighted_policy_loss')+ (('talk_loss',) if all('talk_loss' in v for v in losses) else ())}
 
-        trainable = [p for p in self.policy.parameters() if p.requires_grad]
-
         if self.use_cuda:
             with torch.autocast('cuda', dtype=torch.float16):
                 out = chunk_loss()
-            self.scaler.scale(out['loss']).backward()
-            self.scaler.unscale_(self.optimizer)
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, self.grad_clip))
-            before = self.scaler.get_scale()
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
-            skipped = int(self.scaler.get_scale() < before)
         else:
             out = chunk_loss()
-            out['loss'].backward()
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, self.grad_clip))
-            self.optimizer.step()
-            skipped = 0
+        # BC delegates nonfinite CUDA updates to GradScaler and keeps its existing CPU behavior.
+        update = optimizer_step(self.policy,self.optimizer,self.scaler,out['loss'],self.grad_clip,check_finite=False)
 
         assert not self.policy.lm.training and not any(p.requires_grad for p in self.policy.lm.parameters())
-        if not skipped:self.policy.successful_updates+=1
+        if not update['skipped']:self.policy.successful_updates+=1
         self.policy.detach_memory()
         return dict(
             game=game,
-            loss=float(out['loss'].detach()),
+            loss=update['loss'],
             action_loss=float(out['action_loss'].detach()),
             recon_loss=float(out['recon_loss'].detach()),
             weighted_policy_loss=float(out['weighted_policy_loss'].detach()),
-            grad_norm=grad_norm,
-            skipped=skipped,
+            grad_norm=update['grad_norm'],
+            skipped=update['skipped'],
             **({'talk_loss':float(out['talk_loss'].detach())} if 'talk_loss' in out else {}),
             **({'quality_weight':float(np.mean([s['quality_weight'] for i,(_,s) in enumerate(rows) if i>=warm_count and s['quality_weight']>0 and s['action_loss_mask'].any()]))} if self.use_quality_weights else {}),
         )
@@ -287,8 +309,4 @@ class MixedGameTrainer:
         return [self.train_step() for _ in range(num_steps)]
 
     def save_checkpoint(self, path):
-        import torch
-        dest = Path(path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(self.policy.checkpoint_payload(), dest)
-        return dest
+        return save_checkpoint_atomic(self.policy.checkpoint_payload(), path)

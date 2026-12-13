@@ -118,6 +118,39 @@ def test_folder_cli_caps_and_safe_source_deletion(clip,tmp_path):
     assert not shard.exists()
 
 
+def test_multiple_clips_share_one_marker_scan(clip,tmp_path,monkeypatch):
+    import shutil
+    import legamer.dataset.lumine2 as module
+
+    for key in ('two', 'three'):
+        shutil.copyfile(clip/'one.mp4', clip/f'{key}.mp4')
+        shutil.copyfile(clip/'one.macroEvents.jsonl', clip/f'{key}.macroEvents.jsonl')
+    out = tmp_path/'out'
+    options = dict(max_long_side=128, segment_seconds=.2)
+    initial = import_lumine2(clip, out, max_clips=1, **options)
+    root = Path(initial['roots'][0])
+    before = {path.name: path.read_bytes() for path in (root/'meta/episodes').glob('*.parquet')}
+
+    scans = []
+    read_markers = module._episode_markers
+
+    def count_markers(folder):
+        seen = []
+        scans.append(seen)
+        for eid, marker in read_markers(folder):
+            seen.append(eid)
+            yield eid, marker
+
+    monkeypatch.setattr(module, '_episode_markers', count_markers)
+    result = import_lumine2(clip, out, **options)
+    assert scans == [sorted(Path(name).stem for name in before)]
+    assert result['converted_clips'] == 2 and result['skipped_clips'] == 1
+    assert len(list_episodes(root)) == 9
+    assert all((root/'meta/episodes'/name).read_bytes() == raw for name, raw in before.items())
+    assert import_lumine2(clip, out, **options)['skipped_clips'] == 3
+    assert len(scans) == 1
+
+
 def test_partial_commit_retry_and_exact_segment_boundary(clip,tmp_path,monkeypatch):
     import legamer.dataset.lumine2 as module
     original=module._LumineSegment.finalize;calls=[]
@@ -129,9 +162,12 @@ def test_partial_commit_retry_and_exact_segment_boundary(clip,tmp_path,monkeypat
     shard=make_tar(clip,tmp_path/'retry.tar');out=tmp_path/'out'
     with pytest.raises(RuntimeError,match='injected'):import_lumine2(shard,out,segment_seconds=.2,delete_source_tar=True)
     assert shard.exists()
+    first, = out.glob('*/meta/episodes/*.parquet')
+    marker = first.read_bytes()
     monkeypatch.setattr(module._LumineSegment,'finalize',original)
     result=import_lumine2(shard,out,segment_seconds=.2)
     assert result['committed_segments']==3 and len(list_episodes(Path(result['roots'][0])))==3
+    assert first.read_bytes() == marker
     # 0.45 seconds -> eight complete ticks, no empty third segment at t=0.4.
     boundary=import_lumine2(clip,tmp_path/'boundary',segment_seconds=.2,max_seconds_per_clip=.45)
     assert boundary['ticks']==8 and boundary['committed_segments']==2
@@ -156,7 +192,7 @@ def test_raw_count_trainer_real_step_and_policy_profile_guard(clip,tmp_path):
         base._state(sample['state'])
 
 
-def test_causal_nonintegral_video_sampling(tmp_path):
+def test_causal_nonintegral_video_sampling(tmp_path,monkeypatch):
     from legamer.dataset.lumine2 import _decode_causal
     from legamer.dataset.video_import import _decoded_video
     exe=ffmpeg_path();video=tmp_path/'24fps.mp4'
@@ -164,7 +200,24 @@ def test_causal_nonintegral_video_sampling(tmp_path):
                     '-c:v','libx264','-pix_fmt','yuv420p',str(video)],check=True,timeout=30)
     native=list(_decoded_video(video,exe,64,64,24))
     sampled=list(_decode_causal(video,exe,64,64,4))
+    assert len(sampled)==4
     assert all(np.array_equal(frame,native[index]) for frame,index in zip(sampled,(0,1,2,3)))
+
+    children=[]
+    popen=subprocess.Popen
+    def track(*args, **kwargs):
+        child=popen(*args, **kwargs)
+        children.append(child)
+        return child
+    monkeypatch.setattr(subprocess,'Popen',track)
+    for frames,count in ((_decoded_video(video,exe,64,64,24),1),(_decode_causal(video,exe,64,64,4),2)):
+        children.clear()
+        try:
+            assert np.array_equal(next(frames),native[0])
+        finally:
+            frames.close()
+        assert len(children)==count
+        assert all(child.stdout.closed and child.returncode is not None for child in children)
 
 
 def test_tail_event_receipt_never_allows_source_deletion(clip,tmp_path):

@@ -216,9 +216,8 @@ def test_replay_validates_event_span_bounds_and_last_availability(tmp_path):
         event_path.write_text(json.dumps(event) + '\n', encoding='utf8')
         assets[events_rel] = digest(event_path)
         marker['assets_json'] = json.dumps(assets)
-        write_table(tmp_path/'meta/episodes'/f'{eid}.parquet', [marker])
         with pytest.raises(ValueError, match='post-effect frame available'):
-            ReplayEnv(tmp_path, eid)
+            ReplayEnv(tmp_path, eid, _marker=marker)
     event_path.write_bytes(original_events)
     assets[events_rel] = digest(event_path)
 
@@ -230,9 +229,8 @@ def test_replay_validates_event_span_bounds_and_last_availability(tmp_path):
         write_table(frame_path, rows)
         assets[frames_rel] = digest(frame_path)
         marker['assets_json'] = json.dumps(assets)
-        write_table(tmp_path/'meta/episodes'/f'{eid}.parquet', [marker])
         with pytest.raises(ValueError, match=error):
-            ReplayEnv(tmp_path, eid)
+            ReplayEnv(tmp_path, eid, _marker=marker)
 
 
 def test_finalize_interruption_after_assets_preserves_prior_commit(tmp_path,monkeypatch):
@@ -294,7 +292,7 @@ def test_video_profile_validation_and_quality_gate(tmp_path,monkeypatch):
     assert rec.info['crf']==21
     # A real encode followed by a deliberately corrupted decoded frame must fail
     # the frozen quality gate, preserve staging, and publish no marker.
-    monkeypatch.setattr(module,'decode_frames',lambda *a,**k: iter([np.full((3,256,256),255,dtype=np.uint8)]))
+    monkeypatch.setattr(module,'decode_frames',lambda *a,**k: (np.full((3,256,256),255,dtype=np.uint8) for _ in range(1)))
     with pytest.raises(ValueError,match='quality'): rec.finalize()
     assert list_episodes(tmp_path)==[]
     assert rec.stage.exists()

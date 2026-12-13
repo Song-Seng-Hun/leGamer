@@ -44,6 +44,21 @@ def test_compiler_causal_held_motion_click_wheel_and_exact_recompile():
     assert rows[-1]['unsupported_reason']=='partial_tick'
 
 
+def test_compiler_keeps_last_available_frame_in_input_order():
+    # Late frames and equal timestamps must not displace an eligible later row.
+    frame_rows = [
+        dict(episode_id='ep', frame_id=str(i), available_ns=t*MS,
+             input_observed_until_ns=t*MS)
+        for i, t in enumerate([100, 50, 50, 175, 200])
+    ]
+    rows = compile_window_labels([raw(0, 0, 'input_state', value=snapshot())],
+                                 frame_rows, start_ns=0, input_enabled=True)
+    assert [row['frame_id'] for row in rows] == [None, '2', '2', '2', '4']
+    assert [row['loss_mask'] for row in rows] == [False, True, True, True, False]
+    assert rows[0]['unsupported_reason'] == 'no_causal_frame'
+    assert rows[-1]['unsupported_reason'] == 'partial_tick'
+
+
 @pytest.mark.parametrize('bad,reason',[
     ([('move','',(300,0))],'motion_saturated'),
     ([('down','F12',None)],'unsupported_channel_or_text'),

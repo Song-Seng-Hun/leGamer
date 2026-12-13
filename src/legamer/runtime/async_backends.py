@@ -30,7 +30,107 @@ class WindowCaptureSource:
         if hasattr(self.backend,'close'):self.backend.close()
 
 
+class _CudaVisionClip:
+    """Normalized CUDA clip for one live capture binding."""
+
+    def __init__(self, torch):
+        self.torch = torch
+        self.binding = None
+        self.frames = {}
+        self.keys = ()
+        self.clip = None
+
+    def prepare(self, sample, device, dtype):
+        images = sample['images']
+        stamp_names = ('frame_ids', 'frame_capture_ns', 'frame_available_ns', 'frame_target_versions')
+        if (getattr(images.dtype, 'name', None) != 'uint8' or not images.flags.c_contiguous
+                or images.ndim != 4 or images.shape[:2] != (4, 3)
+                or any(len(sample.get(name, ())) != 4 for name in stamp_names)):
+            self.binding = None
+            self.frames.clear()
+            self.keys = ()
+            self.clip = None
+            return images
+
+        binding = (device, dtype, images.shape, sample.get('episode_id'), sample.get('target_version'),
+                   sample.get('control_source'), sample.get('input_epoch'))
+        if self.binding != binding or sample.get('discontinuity'):
+            self.binding = binding
+            self.frames.clear()
+            self.keys = ()
+            self.clip = None
+        keys = tuple(zip(*(sample[name] for name in stamp_names)))
+        if any(key[0] is None for key in keys):
+            self.frames.clear()
+            self.keys = ()
+            self.clip = None
+            return images
+
+        if keys == self.keys:
+            return self.clip
+
+        torch = self.torch
+        missing = {}
+        for index, key in enumerate(keys):
+            if key not in self.frames:
+                missing.setdefault(key, index)
+        if missing:
+            indices = tuple(missing.values())
+            first = indices[0]
+            source = images[first:first+len(indices)] if indices == tuple(range(first, first+len(indices))) else images[list(indices)]
+            ready = torch.as_tensor(source, device=device).to(dtype=dtype).div_(255.)
+            self.frames.update(zip(missing, ready.unbind()))
+        if tuple(missing) == keys:
+            clip = ready
+        else:
+            clip = torch.stack(tuple(self.frames[key] for key in keys))
+        # Rebind to the current contiguous clip so borrowed tensor slices do
+        # not retain older allocations after frames slide out.
+        self.frames = dict(zip(keys, clip.unbind()))
+        self.keys = keys
+        self.clip = clip
+        return clip
+
+
+def _store_live_projections_fp16(policy, linear):
+    """Store only projections that CUDA autocast already executes in FP16."""
+    vision = policy.vision
+    blocks = [vision.lv1_stage, vision.lv1_to_lv2, vision.lv2_stage, vision.lv3_block]
+    if vision.resampler is not None:
+        blocks.append(vision.resampler)
+    # The patch projection and action input projection also specify input dtype.
+    # The dynamic grouper, normalization, and recurrent state use FP32 math.
+    action = policy.action
+    blocks.extend((action.xy_head, action.residual_head, action.channel_head, action.wheel_head))
+    for level in action.levels:
+        blocks.extend((level.up_proj, level.down_proj, level.skip_proj, level.router))
+        for block in (*level.encoder, *level.decoder):
+            blocks.extend((block.gdn, block.ffn))
+    for block in blocks:
+        for module in block.modules():
+            if isinstance(module, linear):
+                module.half()
+    # Both native streaming and graph replay run the central FFNs under FP16
+    # autocast. Keep the central mixer, lattice, and depth routing in FP32.
+    for block in policy.session.center.blocks:
+        block.ffn.half()
+
+
+def _same_wire_value(value, expected):
+    """Compare decoded JSON without treating booleans as integer capabilities."""
+    if type(value) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return value.keys()==expected.keys() and all(_same_wire_value(value[key],item) for key,item in expected.items())
+    if isinstance(expected, list):
+        return len(value)==len(expected) and all(type(a) is type(b) and a==b for a,b in zip(value,expected))
+    return value==expected
+
+
 class HNetPolicyBackend:
+    # Tensor conversion consumes pixels without mutating the NumPy input.
+    accepts_reused_clip = True
+
     def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8,action_format='action-v1',action_profile='ui_client_px',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2,pen_enabled=False):
         if type(pen_enabled) is not bool or pen_enabled and architecture!='unified_platon':raise ValueError('pen_enabled requires unified_platon architecture')
         import os,warnings,logging
@@ -53,24 +153,40 @@ class HNetPolicyBackend:
         if policy_checkpoint is not None:
             state=torch.load(policy_checkpoint,map_location='cpu',weights_only=True)
             self.policy.load_policy_checkpoint(state)
+        self._cuda_vision_clip = _CudaVisionClip(torch) if (
+            architecture == 'unified_platon' and torch.device(device).type == 'cuda'
+        ) else None
+        if self._cuda_vision_clip is not None:
+            _store_live_projections_fp16(self.policy, torch.nn.Linear)
         self.validated_artifact=bool(self.policy.artifact_verified)
         self.deployment_contract=self.policy.deployment_contract
+        self._deployment_wire=self.deployment_contract.to_dict() if self.deployment_contract is not None else None
+
     def _sample(self,sample):
         if self.deployment_contract is not None:
             from ..core.deployment import format_goal
-            self.deployment_contract.match(sample.get('deployment_contract'))
-            sample=dict(sample,goal_text=format_goal(sample.get('goal_text',''),sample.get('goal_source'))[0])
+            raw=sample.get('deployment_contract')
+            if not _same_wire_value(raw,self._deployment_wire):self.deployment_contract.match(raw)
+            sample=dict(sample,deployment_contract=self.deployment_contract,
+                        goal_text=format_goal(sample.get('goal_text',''),sample.get('goal_source'))[0])
         return sample
     def prewarm(self,sample):
         sample=self._sample(sample)
         with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):self.policy.prewarm(sample)
     def predict_chunk(self,sample,*,commit_prefix):
         sample=self._sample(sample)
-        with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):chunk=self.policy.predict_chunk(sample,commit_prefix=commit_prefix,generate_talk=False)
+        with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):
+            if self._cuda_vision_clip is not None:
+                weight = self.policy.vision.patch_embed.proj.weight
+                images = self._cuda_vision_clip.prepare(sample, weight.device, weight.dtype)
+                sample = dict(sample, images=images)
+            chunk=self.policy.predict_chunk(sample,commit_prefix=commit_prefix,generate_talk=False)
         self.last_talk=None
         self._talk_sample={k:sample[k] for k in ('goal_text','talk_prompt_ids') if k in sample} if self.generate_talk else None
         if getattr(chunk,'schema',None)=='kbm-pen-v1':return chunk
         if self.policy.action_format=='action-v2':
+            from ..core.action_v2 import ActionChunkV2
+            if type(chunk) is ActionChunkV2:return chunk
             from hnets.action_codec import encode_chunk as encode_hnet_chunk
             from ..core.codec import decode_chunk
             return decode_chunk(encode_hnet_chunk(chunk))
@@ -86,7 +202,9 @@ class HNetPolicyBackend:
             talk=self.policy.readout_talk(sample)
         self.policy.last_talk=talk;ids=talk['generated_ids'].cpu().tolist()[0]
         self.last_talk=dict(ids=ids,text=bytes(ids).decode('utf8',errors='replace'))
-    def close(self):self.policy=None
+    def close(self):
+        self._cuda_vision_clip = None
+        self.policy = None
 
 
 class SafeActuatorBackend:

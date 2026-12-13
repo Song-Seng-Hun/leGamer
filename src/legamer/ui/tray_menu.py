@@ -13,7 +13,7 @@ KILL_TEXT='긴급 정지'
 # Shortcut text mirrors native.GlobalHotkeys (Ctrl+Shift+F9); the toggle shows the user's record key.
 COMMANDS={'record':('재개','Ctrl+Shift+F9'),'settings':('설정…',''),'folder':('출력 폴더 열기',''),'power':('종료','')}
 MONITOR_LABEL='왼쪽 모니터 전체'
-TARGET_TITLE='대상'
+TARGET_TITLE='게임·오디오 창 추적'
 TITLE_LIMIT=60
 QR_SIDE=144                    # whole-pixel modules: 3 px each for the usual LAN pairing URL (v4/v5)
 QR_CAPTION='폰 리모컨'
@@ -56,28 +56,28 @@ class TrayMenu(QMenu):
         """Show the record key next to the toggle it drives; a key that failed to register shows nothing."""
         self.key_text='' if failed else record_key_name(vk);self.set_state(self.state)
     def set_windows(self,windows,target=None):
-        """Target submenu: opt-in active window, default monitor, then fixed windows. `None` means the window list has not arrived yet."""
+        """Tracking submenu: automatic foreground or a selected process; video always whole monitor. `None` means the window list has not arrived yet."""
         self.windows.clear();group=QActionGroup(self.windows);group.setExclusive(True)
-        follow=self.windows.addAction('현재 활성 창 (자동)');follow.setCheckable(True);follow.setChecked(self.state.get('target_kind')=='active_window')
+        follow=self.windows.addAction('최상단 창 (자동)');follow.setCheckable(True);follow.setChecked(self.state.get('tracking_mode',self.state.get('target_kind')) in ('active_window','monitor'))
         group.addAction(follow);follow.triggered.connect(lambda checked=False:self.actions_by_name['active_window']())
-        monitor=self.windows.addAction(MONITOR_LABEL);monitor.setCheckable(True);monitor.setChecked(self.state.get('target_kind','monitor')=='monitor')
-        group.addAction(monitor);monitor.triggered.connect(lambda checked=False:self.actions_by_name['monitor']())
+        capture=self.windows.addAction('영상: '+MONITOR_LABEL);capture.setEnabled(False)
         self.windows.addSeparator()
         if not windows:
             placeholder=self.windows.addAction('창 목록 불러오는 중…' if windows is None else '선택할 창 없음');placeholder.setEnabled(False);return
-        window_target=target if self.state.get('target_kind')=='window' else None
+        window_target=self.state.get('tracking_target',target) if self.state.get('tracking_mode',self.state.get('target_kind'))=='window' else None
         for row in windows:
             self.titles[row['hwnd']]=row['title']
             action=self.windows.addAction(f"{short(row['title'])}  ·  {row['pid']}");action.setCheckable(True);action.setChecked(row['hwnd']==window_target)
             group.addAction(action);action.triggered.connect(lambda checked=False,h=row['hwnd']:self.selected.emit(h))
     def target_label(self):
-        if self.state.get('target_kind')=='active_window':return short(self.state.get('tracked_target_label') or '활성 창 대기 중')
-        if self.state.get('target_kind')=='window' and self.state.get('target'):return short(self.titles.get(self.state['target'],''))
-        return MONITOR_LABEL
+        if self.state.get('tracking_mode',self.state.get('target_kind'))=='window':
+            return short(self.titles.get(self.state.get('tracking_target',self.state.get('target')),'선택한 창'))
+        return short(self.state.get('tracked_window_title') or '최상단 창 (자동)')
     def set_state(self,state):
         self.state=dict(state);active=bool(state.get('active'));status=state.get('status','idle');saving=bool(state.get('saving'))
-        text='저장 중…' if saving else KILL_TEXT if status=='executing' else TOGGLE_TEXT[active]
-        self.items['toggle'].setEnabled(not saving)
+        ready=state.get('ready',True)
+        text='준비 중…' if not ready and status not in ('error','executing') else '저장 중…' if saving else KILL_TEXT if status=='executing' else TOGGLE_TEXT[active]
+        self.items['toggle'].setEnabled(not saving and (ready or status=='executing'))
         self.items['toggle'].setText(text+(f'\t{self.key_text}' if self.key_text else ''))
         self.items['record'].setVisible(bool(active and state.get('emergency') and not saving))   # 재개 only after an emergency stop
         self.items['pick'].setEnabled(not active and not saving);self.windows.setTitle(f'{TARGET_TITLE}: {self.target_label()}')

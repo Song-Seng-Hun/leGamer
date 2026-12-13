@@ -76,7 +76,8 @@ def test_io_startup_loads_explicit_aliases_without_restoring_manual_name(tmp_pat
     import legamer.capture.monitor as monitor
     prefs=RecordingPrefs();prefs.remember_game_name('수동 ROM');prefs.set_exe_alias('RetroArch.exe','명시 별명');path=tmp_path/'prefs.json';prefs.save(path)
     loaded=RecordingPrefs.load(path);ctrl,b=controller(tmp_path/'data')
-    monkeypatch.setattr(capture,'Win32Backend',lambda **kwargs:b);monkeypatch.setattr(monitor,'MonitorBackend',lambda **kwargs:b)
+    from test_step5_monitor_target import FakeMonitors
+    monkeypatch.setattr(capture,'Win32Backend',lambda **kwargs:b);monkeypatch.setattr(monitor,'MonitorBackend',lambda **kwargs:FakeMonitors(b.clock))
     worker=IoWorker(ctrl,exe_aliases=loaded.exe_aliases)
     try:
         worker.initialize();assert ctrl.game_name_override is None and ctrl.exe_aliases=={'retroarch':'명시_별명'}
@@ -135,3 +136,32 @@ def test_tray_cli_initial_name_is_session_only_and_help(tmp_path,app):
     finally:fresh.cleanup()
     repo=Path(__file__).resolve().parents[1];p=subprocess.run([sys.executable,'-I','-B',str(repo/'scripts/legamer_tray.py'),'--help'],capture_output=True,text=True)
     assert p.returncode==0 and '--game-name' in p.stdout
+
+
+def test_next_folder_preview_matches_monitor_with_unreadable_exe(tmp_path, app, monkeypatch):
+    from legamer.ui.app import TrayApp
+    from test_monitor_tracking import setup
+
+    root = tmp_path / 'data'
+    controller, _, windows, _ = setup(root)
+    windows.current = 123
+    monkeypatch.setattr(windows, 'process_name', lambda pid: '')
+    shell = TrayApp(root, demo=True, prefs_path=tmp_path / 'prefs.json')
+    shell.demo_timer.stop()
+    shell.preview_timer.stop()
+    try:
+        controller.set_game_name('manual')
+        controller.start()
+        controller.set_game_name(None)
+        state = controller.snapshot()
+        assert state['target_kind'] == 'monitor' and state['tracking_pid'] == 42
+        assert state['active_exe_key'] is None and state['active_game_name'] == 'manual'
+        shell.apply_state(state)
+        assert '다음: unknown_game' in shell.tray.toolTip()
+        assert controller.session.root.name == 'manual'
+        controller.stop(cue=False)
+        controller.start()
+        assert controller.session.root.name == 'unknown_game'
+    finally:
+        controller.stop(cue=False)
+        shell.cleanup()

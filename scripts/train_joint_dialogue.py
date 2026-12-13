@@ -8,6 +8,7 @@ def main():
     sys.stdout.reconfigure(encoding='utf8');sys.stderr.reconfigure(encoding='utf8')
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--data-root',type=Path);ap.add_argument('--dialogue-jsonl',type=Path)
+    ap.add_argument('--dialogue-targets',type=Path,help='Explicit reviewed targets.json augmentation for this game; originals remain intact')
     ap.add_argument('--dialogue-ratio',type=float,default=0.);ap.add_argument('--lora-rank',type=int,default=4)
     ap.add_argument('--text-weight',type=float,default=1.);ap.add_argument('--steps',type=int,default=4)
     ap.add_argument('--out-dir',type=Path,required=True);ap.add_argument('--demo-synthetic',action='store_true')
@@ -31,7 +32,7 @@ def main():
         weights=torch.load(args.policy_checkpoint,map_location='cpu',weights_only=True)
         policy.load_policy_checkpoint(weights)
     if args.joint_checkpoint is not None:load_joint_checkpoint(policy,args.joint_checkpoint)
-    trainer=JointDialogueTrainer(policy,args.data_root,dialogue_jsonl=args.dialogue_jsonl,dialogue_ratio=args.dialogue_ratio,lora_rank=args.lora_rank,text_weight=args.text_weight,max_bytes=args.max_bytes,seed=args.seed,lr=args.lr)
+    trainer=JointDialogueTrainer(policy,args.data_root,dialogue_jsonl=args.dialogue_jsonl,dialogue_targets=args.dialogue_targets,dialogue_ratio=args.dialogue_ratio,lora_rank=args.lora_rank,text_weight=args.text_weight,max_bytes=args.max_bytes,seed=args.seed,lr=args.lr)
     args.out_dir.mkdir(parents=True,exist_ok=True)
     with (args.out_dir/'train.jsonl').open('x',encoding='utf8') as log:
         for step in range(1,args.steps+1):

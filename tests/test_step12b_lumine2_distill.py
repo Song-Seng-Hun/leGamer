@@ -146,6 +146,145 @@ def test_loopback_relabel_dagger_goals_masks_and_readers(source,tmp_path):
     assert original=={p.relative_to(source).as_posix():digest(p) for p in source.rglob('*') if p.is_file()}
 
 
+def test_distillation_merges_metadata_once_under_lock(source, tmp_path, monkeypatch):
+    from legamer.dataset import lumine2_distill as module
+    from legamer.dataset.recorder import write_table
+
+    class Offline:
+        def query(self, *args, **kwargs):
+            return ANSWER
+
+    out = tmp_path/'destination'
+    metadata = module._metadata
+    merges = []
+
+    def count_locked_merge(source_root, target):
+        assert target == out and (target/'.writer.lock').is_file()
+        merges.append(target)
+        return metadata(source_root, target)
+
+    monkeypatch.setattr(module, '_metadata', count_locked_merge)
+    assert distill_relabel(source, out, Offline(), config=ACK, max_episodes=1)['episodes_committed'] == 1
+    assert merges == [out]
+    eid, = list_episodes(out)
+    assert ReplayEnv(out, eid).validate()['frames_valid']
+
+    info = out/'meta/info.json'
+    info_before = info.read_bytes()
+    tasks = out/'meta/tasks.parquet'
+    task_rows = pq.read_table(tasks).to_pylist()
+    task_rows[0]['goal_text'] += ' (conflicting)'
+    for error in ('schema/config mismatch', 'task metadata collision'):
+        if error.startswith('schema'):
+            payload = json.loads(info_before)
+            payload['fps'] += 1
+            info.write_text(json.dumps(payload), encoding='utf8')
+        else:
+            info.write_bytes(info_before)
+            write_table(tasks, task_rows)
+        baseline = {p.relative_to(out): digest(p) for p in out.rglob('*') if p.is_file()}
+        merges.clear()
+        with pytest.raises(ValueError, match=error):
+            distill_relabel(source, out, Offline(), config=ACK, max_episodes=1)
+        assert merges == [out]
+        assert {p.relative_to(out): digest(p) for p in out.rglob('*') if p.is_file()} == baseline
+
+
+def test_distillation_rejects_corrupt_signals_before_teacher(source, tmp_path):
+    class Never:
+        def query(self, *args, **kwargs):
+            pytest.fail('corrupt signals reached teacher')
+
+    signal = source/'signals'/'failed.parquet'
+    content = signal.read_bytes()
+    signal.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
+    out = tmp_path/'corrupt'
+    with pytest.raises(ValueError, match='asset checksum/path mismatch'):
+        distill_relabel(source, out, Never(), config=ACK)
+    assert not out.exists()
+
+
+def test_vfr_dagger_seeks_and_matches_sequential_teacher_inputs(tmp_path, monkeypatch):
+    from legamer.capture.session import CaptureSession
+    from legamer.dataset import lumine2_distill as distill
+    from test_step3 import FakeBackend, FakeClock
+
+    class MovingBackend(FakeBackend):
+        def capture_client(self, state):
+            image = super().capture_client(state)
+            image[:, :32, :32] = 3 * self.captures
+            return image
+
+    class Teacher:
+        def __init__(self):
+            self.calls = []
+
+        def query(self, image, *, goal_text, held_before, context):
+            self.calls.append((image.shape, image.tobytes(), goal_text, tuple(held_before), context))
+            return ANSWER
+
+    root = tmp_path/'vfr'
+    clock = FakeClock()
+    with CaptureSession(root, 123, backend=MovingBackend(clock), clock=clock,
+                        goal_text='frame goal') as capture:
+        for i in range(60):
+            clock.t += 40_000_000 + (i % 3) * 13_000_000
+            assert capture.poll()
+        eid = capture.segment.episode_id
+    origin = ReplayEnv(root, eid).meta.start_ns
+    write_episode_feedback(root, eid, [FeedbackEvent(eid, origin + offset, 'hotkey', -1.)
+                                      for offset in (1_000_000_000, 2_400_000_000)])
+    write_episode_goals(root, eid, [GoalSegment(eid, origin + 2_000_000_000, origin + 3_000_000_000,
+                                              'timeline goal', 'manual_timeline')])
+
+    old, new = Teacher(), Teacher()
+    window_ticks = distill._window_ticks
+    options = dict(config=ACK, pre_s=.1, post_s=.25)
+    with monkeypatch.context() as patch:
+        patch.setattr(distill, '_window_ticks', lambda replay, start, end, **_: window_ticks(replay, start, end))
+        previous = distill_dagger_failures(root, tmp_path/'sequential', old, **options)
+
+    ranges = []
+    read_indexed = ReplayEnv.iter_indexed_images
+
+    def track_range(self, start, stop):
+        ranges.append((start, stop))
+        return read_indexed(self, start, stop)
+
+    def reject_sequential(self):
+        pytest.fail('VFR DAgger started the sequential decoder')
+
+    monkeypatch.setattr(ReplayEnv, 'iter_indexed_images', track_range)
+    monkeypatch.setattr(ReplayEnv, 'observations', reject_sequential)
+    source_marker = root/'meta/episodes'/f'{eid}.parquet'
+    expected_hash = digest(source_marker)
+    marker_reads = []
+    open_path = type(source_marker).open
+
+    def track_open(path, *args, **kwargs):
+        if path == source_marker:
+            marker_reads.append(path)
+        return open_path(path, *args, **kwargs)
+
+    indexed = tmp_path/'indexed'
+    with monkeypatch.context() as patch:
+        patch.setattr(type(source_marker), 'open', track_open)
+        actual = distill_dagger_failures(root, indexed, new, **options)
+    assert marker_reads == [source_marker]
+    provenance = [
+        json.loads(pq.read_table(marker).to_pylist()[0]['lumine2_distill_json'])
+        for marker in (indexed/'meta/episodes').glob('*.parquet')
+    ]
+    assert len(provenance) == 2
+    assert all(row['source_episode_id'] == eid and row['source_marker_sha256'] == expected_hash
+               for row in provenance)
+    assert len(ranges) == actual['episodes_committed'] == previous['episodes_committed'] == 2
+    assert ranges[0][0] > 0 and ranges[0][1] < ranges[1][0] < ranges[1][1] < 60
+    assert len(new.calls) == len(old.calls) == actual['teacher_queries'] == 4
+    assert new.calls == old.calls
+    assert {call[2] for call in new.calls} == {'frame goal', 'timeline goal'}
+
+
 def test_bootstrap_return_gate_failure_and_atomic_thinking(tmp_path,monkeypatch):
     class Teacher:
         def query(self,*args,**kw):return ANSWER

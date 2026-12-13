@@ -109,6 +109,9 @@ def test_actual_desktop_pair_reset_preserves_center_state():
 
 
 def test_dataset_pen_observation_is_causal_and_masks_padded_labels(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from legamer.dataset.recorder import digest
     from legamer.capture.session import CaptureSession
     from legamer.capture.input_observer import BufferedInputObserver
     from legamer.dataset.window import LeGamerWindowDataset
@@ -118,16 +121,39 @@ def test_dataset_pen_observation_is_causal_and_masks_padded_labels(tmp_path):
     with CaptureSession(tmp_path,123,backend=backend,clock=clock,observer=observer,action_format='action-v2') as capture:
         origin=clock.t;capture.poll()
         for at in (60,110,160,210):clock.t=origin+at*1_000_000;capture.poll()
-    data=LeGamerWindowDataset(tmp_path,split='train',action_format='action-v2')
+
+    def write_signals(path, table):
+        pq.write_table(table, path)
+        marker_path=tmp_path/'meta'/'episodes'/path.name
+        marker=pq.read_table(marker_path)
+        col=marker.schema.get_field_index('assets_json')
+        assets=json.loads(marker.column(col)[0].as_py())
+        assets[f'signals/{path.name}']=digest(path)
+        pq.write_table(marker.set_column(col,marker.schema.field(col),pa.array([json.dumps(assets)])),marker_path)
+
     value=PenValues(.5,pen_in_contact=True,pen_in_range=True).to_dict()
-    for episode in data.episodes.values():
-        for row in episode['signals']:
-            row.update(pen_state_json=json.dumps(value),pen_state_available_ns=row['decision_ns'],pen_observation_mask=list(PEN_ENABLED),pen_target_json=json.dumps(value),pen_label_mask=list(PEN_ENABLED))
+    for path in (tmp_path/'signals').glob('*.parquet'):
+        table = pq.read_table(path)
+        pen_json = pa.array([json.dumps(value)] * len(table))
+        pen_mask = pa.array([list(PEN_ENABLED)] * len(table))
+        for name, column in (
+            ('pen_state_json', pen_json), ('pen_state_available_ns', table['decision_ns']),
+            ('pen_observation_mask', pen_mask), ('pen_target_json', pen_json), ('pen_label_mask', pen_mask),
+        ):
+            table = table.append_column(name, column)
+        write_signals(path, table)
+    data=LeGamerWindowDataset(tmp_path,split='train',action_format='action-v2')
     sample=data[len(data)-1]
     assert sample['pen_state']==value and sample['pen_observation_mask']==PEN_ENABLED
     assert all(not any(mask) for mask,valid in zip(sample['pen_label_mask'],sample['action_loss_mask']) if not valid)
-    eid,tick=data.index[0];row=data.episodes[eid]['signals'][tick]
-    row['pen_state_available_ns']=row['decision_ns']+1
+    eid,tick=data.index[0]
+    path=tmp_path/'signals'/f'{eid}.parquet'
+    table=pq.read_table(path)
+    col=table.schema.get_field_index('pen_state_available_ns')
+    times=table.column(col).to_pylist()
+    times[tick]+=1
+    write_signals(path,table.set_column(col,table.schema.field(col),pa.array(times)))
+    data=LeGamerWindowDataset(tmp_path,split='train',action_format='action-v2')
     with pytest.raises(ValueError,match='noncausal'):data[0]
 
 

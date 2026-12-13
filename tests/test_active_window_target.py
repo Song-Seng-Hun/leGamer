@@ -73,7 +73,9 @@ def test_debounce_preserves_identity_pauses_self_and_switches_without_chimes(tmp
         backend.current=456;ctrl.poll();clock.t+=200_000_000;ctrl.poll()
         assert ctrl.session is old and ctrl.target==123
         backend.current=123;ctrl.poll();assert ctrl.session is old
-        backend.current=456;ctrl.poll();clock.t+=400_000_000;ctrl.poll();frames(ctrl,clock)
+        backend.current=456;ctrl.poll();clock.t+=349_000_000;ctrl.poll()
+        assert ctrl.session is old and ctrl.target==123
+        clock.t+=1_000_000;ctrl.poll();frames(ctrl,clock)
         assert old.closed and ctrl.target==456 and ctrl.target_pid==84 and ctrl.session.clock is clock
         assert ctrl.snapshot()['tracked_window_title']=='Game B' and cues==['start'] and len(clocks)==1
         from legamer.dataset import list_episodes
@@ -172,9 +174,9 @@ def test_tray_choice_persists_and_worker_command_routes(tmp_path,monkeypatch):
     tray.apply_state(dict(tray.state,active=False,status='idle'))
     try:
         tray.menu.windows.actions()[0].trigger()
-        assert tray.state['target_kind']=='active_window'
+        assert tray.state['target_kind']=='monitor' and tray.state['tracking_mode']=='active_window'
         assert RecordingPrefs.load(tray.prefs_path).capture_target=='active_window'
-        assert '활성 창 대기 중' in tray.menu.windows.title()
+        assert '최상단 창 (자동)' in tray.menu.windows.title()
         # Active waiting intent disables changes exactly like an open capture.
         tray.apply_state(dict(tray.state,active=True,status='paused_focus'))
         tray.action('monitor');assert tray.prefs.capture_target=='active_window'
@@ -204,6 +206,7 @@ def test_native_foreground_metadata_skips_own_title_and_rechecks_focus():
     backend.u=SimpleNamespace(GetForegroundWindow=lambda:123,GetClassNameW=forbidden,GetWindowTextW=forbidden)
     assert backend.foreground_window() is None
     backend.process_name=lambda pid:'game.exe'
+    backend._tracking_attributes=lambda hwnd:dict(ex_style=0,cloaked=False,owner=0)
     calls=iter((123,456));backend.status=lambda hwnd:WindowState(hwnd,42,width=320,height=240)
     def text(hwnd,out,size):out.value='Game A';return 6
     def kind(hwnd,out,size):out.value='GameWindow';return 10
@@ -293,7 +296,7 @@ def test_failed_fixed_selection_does_not_overwrite_persisted_auto_preference(tmp
         tray.action('select',999)
         assert RecordingPrefs.load(tray.prefs_path).capture_target=='active_window' and ctrl.target_kind=='active_window'
         tray.action('select',123)
-        assert RecordingPrefs.load(tray.prefs_path).capture_target=='monitor' and ctrl.target_kind=='window'
+        assert RecordingPrefs.load(tray.prefs_path).capture_target=='active_window' and ctrl.target_kind=='window'
     finally:tray.demo=True;tray.cleanup();app.processEvents()
 
 

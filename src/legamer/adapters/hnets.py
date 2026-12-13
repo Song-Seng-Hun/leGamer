@@ -178,6 +178,8 @@ class HNetBCPolicy(nn.Module):
     Frozen text LM stays FP32/eval. Caller uses CUDA FP16 autocast. Synthetic UI
     exposes LMB only; profile conversion is an explicit old-H-nets boundary.
     """
+    _frozen_lm_prefix = 'lm.'
+
     def __new__(cls,*args,**kwargs):
         if cls is HNetBCPolicy and kwargs.get('architecture')=='unified_platon':
             return object.__new__(UnifiedPlatonPolicy)
@@ -483,9 +485,14 @@ class HNetBCPolicy(nn.Module):
             result['action_loss']=result['loss']
             if 'talk_target_ids' in sample:
                 targets=torch.as_tensor(sample['talk_target_ids'],device=device,dtype=torch.long).reshape(1,-1)
-                prompt=torch.as_tensor(sample['talk_prompt_ids'],device=device,dtype=torch.long).reshape(1,-1) if 'talk_prompt_ids' in sample else torch.cat((targets.new_full((1,1),256),targets[:,:-1]),dim=1)
-                talk=self.lm.readout_shared_text(hidden,prompt,target_ids=targets,text_adapter=self.vision_adapter.adapt_text,use_cuda_graph=False)
-                result['talk_loss']=talk['loss'];result['loss']=result['loss']+talk['loss']
+                # Empty pending opportunities must not teach immediate stop.
+                # Genuine bytes/other explicit labels retain their normal loss
+                # (and invalid IDs still reach the existing target validator).
+                labeled=(targets!=-100)&(targets!=256)&(targets!=257)
+                if not sample.get('speech_fill_pending',False) or bool(labeled.any()):
+                    prompt=torch.as_tensor(sample['talk_prompt_ids'],device=device,dtype=torch.long).reshape(1,-1) if 'talk_prompt_ids' in sample else torch.cat((targets.new_full((1,1),256),targets[:,:-1]),dim=1)
+                    talk=self.lm.readout_shared_text(hidden,prompt,target_ids=targets,text_adapter=self.vision_adapter.adapt_text,use_cuda_graph=False)
+                    result['talk_loss']=talk['loss'];result['loss']=result['loss']+talk['loss']
         return result
 
     @torch.no_grad()
@@ -525,8 +532,11 @@ class HNetBCPolicy(nn.Module):
     def predict(self,sample):
         return self.predict_chunk(sample,commit_prefix=1).steps[0]
 
+    def _policy_state_dict(self):
+        return {key:value for key,value in self.state_dict().items() if not key.startswith(self._frozen_lm_prefix)}
+
     def learned_state_dict(self):
-        return {k:v.detach().cpu() for k,v in self.state_dict().items() if not k.startswith('lm.')}
+        return {key:value.detach().cpu() for key,value in self._policy_state_dict().items()}
 
     def bind_deployment_contract(self,value):
         from ..core.deployment import DeploymentContract
@@ -580,16 +590,26 @@ class HNetBCPolicy(nn.Module):
         if torch.is_autocast_enabled('cuda') or torch.is_autocast_enabled('cpu'):raise ValueError('load v2 policy outside autocast before prewarm')
         return payload['learned']
 
+    def _load_policy_tensors(self, learned, *, mismatch='policy checkpoint key/shape/dtype/nonfinite mismatch'):
+        expected = self._policy_state_dict()
+        if not isinstance(learned, dict) or learned.keys() != expected.keys():
+            raise ValueError(mismatch)
+        strict_dtype = self.action_format == 'action-v2'
+        for key, value in learned.items():
+            target = expected[key]
+            if (not torch.is_tensor(value) or value.shape != target.shape
+                    or (strict_dtype and value.dtype != target.dtype) or not torch.isfinite(value).all()):
+                raise ValueError(mismatch)
+        # Validate the complete policy before loading it. The frozen LM lives in a separate checkpoint.
+        self.load_state_dict(learned, strict=False)
+
     def load_policy_checkpoint(self,payload):
-        learned=self.unpack_policy_checkpoint(payload)
-        expected={k:v for k,v in self.state_dict().items() if not k.startswith('lm.')}
-        if not isinstance(learned,dict) or set(learned)!=set(expected) or any(not torch.is_tensor(v) or v.shape!=expected[k].shape or (self.action_format=='action-v2' and v.dtype!=expected[k].dtype) or not torch.isfinite(v).all() for k,v in learned.items()):raise ValueError('policy checkpoint key/shape/dtype/nonfinite mismatch')
-        # Exact non-LM contract validated above; the one frozen LM is deliberately absent.
-        self.load_state_dict(learned,strict=False)
-        if self.action_format=='action-v2':self.training_capabilities=tuple(payload['metadata']['training_capabilities'])
+        self._load_policy_tensors(self.unpack_policy_checkpoint(payload))
         if self.action_format=='action-v2':
-            self.state_recipe=payload['metadata'].get('state_recipe','legacy-zero-v0')
-            self.successful_updates=payload['metadata'].get('successful_updates',0)
+            meta=payload['metadata']
+            self.training_capabilities=tuple(meta['training_capabilities'])
+            self.state_recipe=meta.get('state_recipe','legacy-zero-v0')
+            self.successful_updates=meta.get('successful_updates',0)
             self.artifact_verified=self.deployment_contract is not None and self.successful_updates>0 and self.state_recipe=='confirmed-prior-step-v1'
         self.invalidate_policy_runtime()
 
@@ -1198,6 +1218,8 @@ from ..core.action_v2 import MotionSpec,ActionStateV2,ActionStepV2,ActionChunkV2
 from ..core.deployment import DeploymentContract,format_goal
 
 class UnifiedPlatonPolicy(HNetBCPolicy):
+    _frozen_lm_prefix = 'core.lm.'
+
     def __init__(self,lm,*,horizon=4,vision_cfg=None,architecture='unified_platon',with_audio=False,central_every_n_ticks=2,pen_enabled=False,
                  action_format='action-v2',action_profile='ui_client_px',motion=None,deployment_contract=None,
                  realtime_accel='auto',generate_talk=False,max_talk_bytes=8,max_center_tokens=256,vision_backend=None,
@@ -1375,7 +1397,6 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
             self.core.session=original
             for name,value in saved.items():setattr(self,name,value)
             self._talk_decoder.setstate(decoder)
-    def learned_state_dict(self):return {k:v.detach().cpu() for k,v in self.state_dict().items() if not k.startswith('core.lm.')}
     def checkpoint_metadata(self,training_capabilities):
         value=super().checkpoint_metadata(training_capabilities)
         recipe=dict(version='platon-runtime-v1',geometry=list(self.frame_size),spatial='aspect-letterbox-448x768-v1',goal='source-tags-v1',instruction='ttl-version-v1',state='confirmed-prior-step-v1',phase='observation-future-suffix-v1',submission_lead_ns=35_000_000)
@@ -1386,11 +1407,10 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
             value['device_adapter']=dict(schema_id=SPECS['desktop'].schema_id,schema_hash=SPECS['desktop'].schema_hash,pen_enabled=True,pen_capabilities=list(self.action.pen_capabilities))
         return value
     def load_policy_checkpoint(self,payload):
-        if payload.get('metadata',{}).get('state_recipe')!='confirmed-prior-step-v1':raise ValueError('Platon confirmed-state recipe required')
-        learned=self.unpack_policy_checkpoint(payload)
-        expected={k:v for k,v in self.state_dict().items() if not k.startswith('core.lm.')}
-        if not isinstance(learned,dict) or set(learned)!=set(expected) or any(not torch.is_tensor(v) or v.shape!=expected[k].shape or v.dtype!=expected[k].dtype or not torch.isfinite(v).all() for k,v in learned.items()):raise ValueError('Platon checkpoint tensor mismatch')
-        self.load_state_dict(learned,strict=False);meta=payload['metadata'];self.training_capabilities=tuple(meta['training_capabilities'])
+        meta=payload.get('metadata') if isinstance(payload,dict) else None
+        if not isinstance(meta,dict) or meta.get('state_recipe')!='confirmed-prior-step-v1':raise ValueError('Platon confirmed-state recipe required')
+        self._load_policy_tensors(self.unpack_policy_checkpoint(payload),mismatch='Platon checkpoint tensor mismatch')
+        self.training_capabilities=tuple(meta['training_capabilities'])
         self.successful_updates=meta['successful_updates'];self.artifact_verified=self.deployment_contract is not None and self.successful_updates>0
         self.invalidate_policy_runtime()
     def invalidate_policy_runtime(self):self.core.clear_cuda_graphs();self.reset_memory('artifact_change')

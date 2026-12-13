@@ -2,7 +2,6 @@
 import hashlib
 import json
 import os
-import re
 from dataclasses import asdict, replace
 from pathlib import Path
 from uuid import uuid4
@@ -10,10 +9,15 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from ..core.codec import RawEvent, ActionStep, compile_raw_events
+from ..core.episode_id import validate_episode_id
 from ..core.schema import EpisodeMeta, FrameRecord, RawInputEvent
-from .video import ffmpeg_path, encode_video, decode_frames, video_settings, verify_quality, MIN_PSNR_DB
+from .video import ffmpeg_path, encode_video, decode_frames, video_settings, verify_quality, MIN_PSNR_DB, _write_vfr, _verified_vfr_pixels
 
 
+from ..core.recording_profile import measure,stage
+from contextlib import closing
+
+@stage("asset_hash")
 def digest(path):
     h=hashlib.sha256()
     with Path(path).open('rb') as f:
@@ -28,6 +32,7 @@ def write_json(path,value):
         f.flush(); os.fsync(f.fileno())
 
 
+@stage("parquet_write")
 def write_table(path,rows):
     path=Path(path); path.parent.mkdir(parents=True,exist_ok=True)
     pq.write_table(pa.Table.from_pylist(rows),path,compression='zstd')
@@ -52,16 +57,16 @@ class EpisodeRecorder:
     """Owns one reset SyntheticUIEnv and holds a dataset writer lock until close.
 
     Each frame records the exact raw-event stop offset. Physical ns times live
-    in the frame index; MP4 PTS indexes the stored frames, not capture cadence.
+    in the frame index. Synthetic MP4 uses its declared CFR; live capture
+    stores actual capture PTS without duplicating observations.
     A process crash can leave orphan assets/.pending, never a completed episode.
     Stale writer locks require explicit operator reconciliation, not auto-steal.
     """
     def __init__(self,root,env,*,dataset_id='local',episode_id=None,ffmpeg=None,max_frames=2400,video_profile='h264_yuv420p',crf=20):
+        self.episode_id = validate_episode_id(episode_id or uuid4().hex)
         self.video=video_settings(video_profile,crf)
         self.ffmpeg=ffmpeg_path(ffmpeg)
         self.root=Path(root).resolve(); self.root.mkdir(parents=True,exist_ok=True)
-        self.episode_id=episode_id or uuid4().hex
-        if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',self.episode_id): raise ValueError('unsafe episode ID')
         if type(max_frames) is not int or max_frames<1: raise ValueError('invalid frame budget')
         if env.frame_seq!=0 or env._last_time!=-1: raise ValueError('recorder requires a freshly reset environment')
         self.max_frames=max_frames; self.env=env; self.frames=[]; self.outcomes=[]; self.raw=[]
@@ -156,6 +161,16 @@ class EpisodeRecorder:
     def _marker_fields(self):
         return {}
 
+    def _ensure_task_registered(self):
+        tasks=self.root/'meta'/'tasks.parquet'
+        rows=pq.read_table(tasks).to_pylist() if tasks.exists() else []
+        matches=[r for r in rows if r['task_id']==self.meta.task_id]
+        if matches and matches[0]['goal_text']!=self.env.goal_text: raise ValueError('task identity collision')
+        if not matches:
+            rows.append(dict(task_id=self.meta.task_id,goal_text=self.env.goal_text))
+            tmp=self.stage/'tasks.parquet'; write_table(tmp,rows); os.replace(tmp,tasks)
+
+    @stage("video_finalize_total")
     def finalize(self):
         try:
             return self._finalize()
@@ -166,21 +181,34 @@ class EpisodeRecorder:
     def _finalize(self):
         if self._committed: return self.episode_id
         if self._closed: raise RuntimeError('recorder closed')
+        pending = (self.root / '.pending').resolve()
+        intended = (pending / self.episode_id).resolve()
+        if self.stage.resolve() != intended or not intended.is_relative_to(pending):
+            raise ValueError('staging cleanup target mismatch')
         # Close files before hashing/encoding; no episode marker exists yet.
-        for f in (self._raw_fp,self._rgb_fp):
-            f.flush(); os.fsync(f.fileno()); f.close()
+        with measure('seal_spool_sync'):
+            for f in (self._raw_fp,self._rgb_fp):
+                f.flush(); os.fsync(f.fileno()); f.close()
         frame_h=int(self.frames[0].get('frame_height',256)); frame_w=int(self.frames[0].get('frame_width',256))
         frame_bytes=frame_h*frame_w*3
         video=self.stage/'videos'/'screen'/f'{self.episode_id}.mp4'; video.parent.mkdir(parents=True)
-        encode_video(self.rgb,video,ffmpeg=self.ffmpeg,width=frame_w,height=frame_h,fps=self.info['fps'],video_profile=self.video['video_profile'],crf=self.video['crf'])
+        if self.video.get('timing')=='capture-vfr-us-v1':
+            with measure('video_encode'):
+                pts=_write_vfr(self.rgb,video,width=frame_w,height=frame_h,fps=self.info['fps'],
+                               settings=self.video,timestamps_ns=[r['capture_ns'] for r in self.frames])
+            decoded=_verified_vfr_pixels(video,pts,frame_w,frame_h)
+        else:
+            encode_video(self.rgb,video,ffmpeg=self.ffmpeg,width=frame_w,height=frame_h,fps=self.info['fps'],
+                         video_profile=self.video['video_profile'],crf=self.video['crf'])
+            decoded=decode_frames(video,ffmpeg=self.ffmpeg,width=frame_w,height=frame_h,copy=False)
         frame_path=self.stage/'frames'/'screen'/f'{self.episode_id}.parquet'
         signal_path=self.stage/'signals'/f'{self.episode_id}.parquet'
         outcome_path=self.stage/'annotations'/'outcomes'/f'{self.episode_id}.parquet'
         raw_path=self.stage/'raw'/'events'/f'{self.episode_id}.jsonl'
         assets=[video,frame_path,signal_path,outcome_path,raw_path]
         count=0
-        with self.rgb.open('rb') as original:
-            for frame in decode_frames(video,ffmpeg=self.ffmpeg,width=frame_w,height=frame_h):
+        with closing(decoded), self.rgb.open('rb') as original:
+            for frame in decoded:
                 if count>=len(self.frames): raise ValueError('extra decoded video frame')
                 payload=original.read(frame_bytes)
                 if len(payload)!=frame_bytes: raise ValueError('raw frame count mismatch')
@@ -189,7 +217,8 @@ class EpisodeRecorder:
                     raise ValueError('raw spool checksum mismatch')
                 raw=np.frombuffer(payload,dtype=np.uint8).reshape(frame_h,frame_w,3).transpose(2,0,1)
                 metrics=verify_quality(raw,frame,self.video['video_profile'])
-                row['decoded_image_sha256']=hashlib.sha256(frame.transpose(1,2,0).tobytes()).hexdigest()
+                decoded_hwc=np.ascontiguousarray(frame.transpose(1,2,0))
+                row['decoded_image_sha256']=hashlib.sha256(decoded_hwc).hexdigest()
                 row['psnr_db']=None if np.isinf(metrics['psnr_db']) else metrics['psnr_db']
                 row['mae']=metrics['mae']
                 count+=1
@@ -204,12 +233,7 @@ class EpisodeRecorder:
         info.parent.mkdir(parents=True,exist_ok=True)
         if not info.exists():
             tmp=self.stage/'info.json'; write_json(tmp,self.info); os.replace(tmp,info)
-        tasks=self.root/'meta'/'tasks.parquet'
-        rows=pq.read_table(tasks).to_pylist() if tasks.exists() else []
-        matches=[r for r in rows if r['task_id']==self.meta.task_id]
-        if matches and matches[0]['goal_text']!=self.env.goal_text: raise ValueError('task identity collision')
-        if not matches: rows.append(dict(task_id=self.meta.task_id,goal_text=self.env.goal_text))
-        tmp=self.stage/'tasks.parquet'; write_table(tmp,rows); os.replace(tmp,tasks)
+        self._ensure_task_registered()
         meta=asdict(replace(self.meta,end_ns=self.frames[-1]['available_ns']))
         marker=dict(episode_id=self.episode_id,finalized=True,meta_json=json.dumps(meta),assets_json=json.dumps(manifest),
                     frame_count=len(self.frames),event_count=len(self.raw),video_json=json.dumps(self.video),**self._marker_fields())
@@ -221,13 +245,14 @@ class EpisodeRecorder:
         self.close()
         # Only remove known empty staging directories, never recursively delete
         # diagnostic files or traverse an unverified computed target.
-        intended=(self.root/'.pending'/self.episode_id).resolve()
-        if self.stage.resolve()!=intended or not intended.is_relative_to((self.root/'.pending').resolve()):
-            raise ValueError('staging cleanup target mismatch')
-        directories=sorted((p for p in intended.rglob('*') if p.is_dir()),key=lambda p:len(p.parts),reverse=True)
-        for directory in directories:
-            if not any(directory.iterdir()): directory.rmdir()
-        if not any(intended.iterdir()): intended.rmdir()
+        if self.stage.resolve() == intended:
+            directories = sorted((p for p in intended.rglob('*') if p.is_dir()),
+                                 key=lambda p: len(p.parts), reverse=True)
+            for directory in (*directories, intended):
+                try:
+                    directory.rmdir()  # The filesystem checks emptiness atomically.
+                except OSError:
+                    pass  # A committed episode remains valid; keep staging diagnostics.
         return self.episode_id
 
     def close(self):

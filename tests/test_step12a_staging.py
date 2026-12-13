@@ -104,9 +104,26 @@ def test_replay_and_staging_manifest_policies(tmp_path):
         stage_from_archive(archive, tmp_path/'incomplete', seconds_per_game=.1)
 
 
-def test_stage_time_selection_budget_audio_and_actual_loaders(cold_source,tmp_path):
+def test_stage_time_selection_budget_audio_and_actual_loaders(cold_source,tmp_path,monkeypatch):
+    from collections import Counter
+
     archive=tmp_path/'archive';archive_game_episodes(cold_source,archive)
-    result=stage_from_archive(archive,tmp_path/'hot1',seconds_per_game=.3,seed=17)
+    marker_reads, signal_reads = Counter(), Counter()
+    read_table = pq.read_table
+
+    def count_tables(path, *args, **kwargs):
+        if not isinstance(path, (str, Path)):
+            marker_reads['buffer'] += 1
+        elif Path(path).parent.name == 'signals':
+            signal_reads[Path(path)] += 1
+        elif Path(path).parent.name == 'episodes':
+            pytest.fail('episode marker must not be reopened for Parquet parsing')
+        return read_table(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pq, 'read_table', count_tables)
+        result=stage_from_archive(archive,tmp_path/'hot1',seconds_per_game=.3,seed=17)
+    assert marker_reads['buffer'] == len(signal_reads) == sum(signal_reads.values()) == 5
     other=stage_from_archive(archive,tmp_path/'hot2',seconds_per_game=.3,seed=17)
     assert result['games']==other['games']
     assert len(result['games']['long_game']['episode_ids'])==3
@@ -138,6 +155,20 @@ def test_schema_preflight_and_injected_copy_failure_do_not_publish(cold_source,t
     info=archive/'short_game/meta/info.json';old=info.read_text();changed=json.loads(old);changed['fps']=99;info.write_text(json.dumps(changed))
     with pytest.raises(ValueError,match='schema/config'):archive_game_episodes(cold_source,archive)
     info.write_text(old)
+    marker = archive/'long_game/meta/episodes/ep0.parquet'
+    saved = marker.read_bytes()
+    verify = module._verify_episode
+
+    def change_marker(root, episode):
+        marker.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
+        return verify(root, episode)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, '_verify_episode', change_marker)
+        with pytest.raises(ValueError, match='source asset checksum.*meta/episodes'):
+            stage_from_archive(archive,tmp_path/'stale_marker',selection='sequential')
+    assert not (tmp_path/'stale_marker').exists()
+    marker.write_bytes(saved)
     original=module.shutil.copyfile
     def fail(source,dest,*args,**kw):
         if 'videos' in str(source):raise OSError('injected copy failure')

@@ -19,6 +19,7 @@ BADGE_TEXT='#e8ecf3'
 
 def capture_area(state,window_backend,monitor_backend):
     """Current target rect in physical pixels; unbound active-window intent has no area."""
+    if state.get('recording_monitor_area') is not None:return state['recording_monitor_area']
     if state.get('target_kind')=='active_window' and not state.get('target'):return None
     if state.get('target_kind') in ('window','active_window') and state.get('target'):
         window=window_backend.status(state['target'])
@@ -45,14 +46,17 @@ class CaptureBorder(ProtectedOverlay):
     """Frame only, no fill, plus the target badge; click-through and excluded from capture like the other overlays.
     badge_opacity fades only the badge (recording hover-dodge); the frame always stays solid."""
     def __init__(self,protection=None):
-        super().__init__(protection);self.timer.stop();self.area=None;self.warning=False;self.label='';self.badge_opacity=1.;self.badge_cache=(None,None)   # static paint: no animation timer
+        super().__init__(protection);self.timer.stop();self.area=None;self.warning=False;self.label='';self.detail='';self.badge_opacity=1.;self.badge_cache=(None,None)   # static paint: no animation timer
         self.font=QFont(UI_FONT);self.font.setPixelSize(12);self.font.setWeight(QFont.DemiBold)
     def set_area(self,area):
         self.area=area
         if self.isVisible():self.anchor()
-    def set_label(self,text):
+    def set_label(self,text,detail=''):
         text=' '.join(str(text or '').split())
-        if text!=self.label:self.label=text;self.update()
+        detail=' '.join(str(detail or '').split())
+        if (text,detail)!=(self.label,self.detail):
+            self.label,self.detail=text,detail
+            self.update()
     def set_badge_opacity(self,value):
         if value!=self.badge_opacity:self.badge_opacity=value;self.update()
     def anchor(self,screen=None):
@@ -61,14 +65,19 @@ class CaptureBorder(ProtectedOverlay):
     def badge_text(self):
         """(elided text, badge rect) in widget coordinates; None when there is no label or no room.
         Cached per (label, width): paint and the dodge tick both ask every 20 ms."""
-        key=(self.label,self.width())
+        key=(self.label,self.detail,self.width())
         if self.badge_cache[0]!=key:self.badge_cache=(key,self.layout_badge())
         return self.badge_cache[1]
     def layout_badge(self):
         if not self.label:return None
-        room=min(BADGE_MAX_W,self.width()-2*BADGE_X)-2*BADGE_PAD-BADGE_DOT-6
+        room=min(440 if self.detail else BADGE_MAX_W,self.width()-2*BADGE_X)-2*BADGE_PAD-BADGE_DOT-6
         if room<=0:return None
-        metrics=QFontMetricsF(self.font);head,sep,tail=self.label.rpartition(' · ')
+        metrics=QFontMetricsF(self.font)
+        if self.detail:
+            lines=[metrics.elidedText(line,Qt.ElideRight,room) for line in (self.label,self.detail)]
+            width=2*BADGE_PAD+BADGE_DOT+6+max(map(metrics.horizontalAdvance,lines))
+            return '\n'.join(lines),QRectF(BADGE_X,BADGE_Y,width,2*metrics.height()+10)
+        head,sep,tail=self.label.rpartition(' · ')
         keep=sep+tail if head and metrics.horizontalAdvance(sep+tail)<room/2 else ''   # a long title keeps its ' · 창' kind suffix
         text=metrics.elidedText(self.label[:len(self.label)-len(keep)],Qt.ElideRight,room-metrics.horizontalAdvance(keep))+keep
         width=2*BADGE_PAD+BADGE_DOT+6+metrics.horizontalAdvance(text)

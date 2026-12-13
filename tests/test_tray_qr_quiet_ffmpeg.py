@@ -68,7 +68,12 @@ def test_ffmpeg_probe_encode_and_decode_pass_create_no_window(tmp_path,monkeypat
     calls=[]
     def run(args,**kwargs):
         calls.append(kwargs);option=args[-1]
-        out=b'ffmpeg version 7\n' if option=='-version' else b' V....D libx264    H.264\n' if option=='-encoders' else b''
+        responses={
+            '-version':b'ffmpeg version 7\n',
+            '-encoders':b' V....D libx264    H.264\n',
+            'full':b'-fps_mode set framerate mode\n',
+        }
+        out=responses.get(option,b'')
         return subprocess.CompletedProcess(args,0,out,b'')
     class Process:
         def __init__(self,args,**kwargs):calls.append(kwargs);self.stdout=io.BytesIO(b'');self.code=0
@@ -79,4 +84,4 @@ def test_ffmpeg_probe_encode_and_decode_pass_create_no_window(tmp_path,monkeypat
     assert video.ffmpeg_path(str(exe))==str(exe.resolve())
     video.encode_video(tmp_path/'raw.rgb',tmp_path/'out.mp4',ffmpeg=str(exe))
     assert list(video.decode_frames(tmp_path/'out.mp4',ffmpeg=str(exe)))==[]
-    assert len(calls)==4 and all(no_console(kwargs) for kwargs in calls)   # -version, -encoders, encode, decode
+    assert len(calls)==5 and all(no_console(kwargs) for kwargs in calls)

@@ -9,18 +9,16 @@ from contextlib import contextmanager
 from pathlib import Path
 import os,json,math
 import numpy as np
-from ..dataset.feedback import FeedbackEvent,read_episode_feedback
+from ..dataset.feedback import feedback_tick_times, iter_feedback_tick_ranges, read_episode_feedback
 
 
 def compute_episode_advantages(signals,feedback_events,*,gamma=.95,normalize=True,clip=5.):
     if not math.isfinite(gamma) or not 0<=gamma<=1 or not math.isfinite(clip) or clip<=0:raise ValueError('invalid discount/advantage bound')
     n=len(signals)
     if not n or not feedback_events:return np.zeros(n,dtype=np.float32)
-    times=np.array([r.get('decision_ns',r.get('occurred_ns')) for r in signals],dtype=np.int64);reward=np.zeros(n,np.float64)
-    for row in feedback_events:
-        e=row if isinstance(row,FeedbackEvent) else FeedbackEvent(**row)
-        summary=e.event_tag=='episode_summary' and e.window_ms==0
-        hit=np.ones(n,bool) if summary else (times>=e.occurred_ns-e.window_ms*1_000_000)&(times<=e.occurred_ns)
+    times = feedback_tick_times(signals)
+    reward=np.zeros(n,np.float64)
+    for e, summary, hit in iter_feedback_tick_ranges(times, feedback_events):
         value=e.reward
         if summary and value==0:value=1. if e.outcome=='win' else -1. if e.outcome=='loss' else 0.
         reward[hit]+=value
@@ -98,7 +96,8 @@ def finetune_bc_policy_rl(policy,data_root,*,out_dir,mode='awr',steps=8,lr=1e-4,
     if getattr(policy,'action_format','action-v1')!='action-v1':raise ValueError('v2 RL actor score is not implemented; use explicit v2 BC training')
     import torch
     from .trainer import MixedGameTrainer
-    from .vpt import _optimize,_atomic_checkpoint
+    from .optimizer_step import optimizer_step
+    from .checkpoint_io import save_checkpoint_atomic
     if mode not in ('awr','ppo_clip') or type(steps) is not int or steps<1:raise ValueError('valid mode and positive bounded steps required')
     if any(not math.isfinite(v) for v in (lr,beta,min_weight,max_weight,kl_coef,clip_eps,max_kl,gamma,recon_weight,grad_clip)) or lr<=0 or beta<=0 or not 0<min_weight<=max_weight or kl_coef<0 or not 0<clip_eps<1 or max_kl<0 or not 0<=gamma<=1 or recon_weight<0 or grad_clip<=0:raise ValueError('invalid RL hyperparameters')
     root=Path(out_dir)
@@ -110,11 +109,6 @@ def finetune_bc_policy_rl(policy,data_root,*,out_dir,mode='awr',steps=8,lr=1e-4,
         if any(k in kwargs for k in ('policy','data_root','use_quality_weights','drop_prob','use_voice_goals','lr','seed')):raise ValueError('reserved RL sampler settings')
         kwargs.setdefault('keep_idle_ratio',1.)
         sampler=MixedGameTrainer(policy,data_root,lr=lr,drop_prob=0.,use_quality_weights=False,use_voice_goals=use_voice_goals,seed=seed,**kwargs)
-        # MixedGameDataset lists all episodes; RL admits only the selected train split/window index.
-        sampler.mixed.games={game:[r for r in refs if (r.episode_id,r.tick_index) in sampler.lookup[game]] for game,refs in sampler.mixed.games.items()}
-        sampler.mixed.games={g:refs for g,refs in sampler.mixed.games.items() if refs}
-        if not sampler.mixed.games:raise ValueError('no train-split supervised RL ticks')
-        sampler.mixed.game_names=tuple(sampler.mixed.games);sampler.mixed.probabilities=sampler.mixed._compute_probabilities(kwargs.get('weighting','equal'))
         advantages={}
         for game,ds in sampler.datasets.items():
             advantages[game]={}
@@ -142,7 +136,7 @@ def finetune_bc_policy_rl(policy,data_root,*,out_dir,mode='awr',steps=8,lr=1e-4,
             else:
                 ratio=(logp-old[k]).clamp(-10,10).exp();actor=-torch.minimum(ratio*adv,ratio.clamp(1-clip_eps,1+clip_eps)*adv)
             loss=actor+kl_coef*penalty+out['recon_loss']
-            row=_optimize(policy,sampler.optimizer,sampler.scaler,loss,grad_clip)
+            row=optimizer_step(policy,sampler.optimizer,sampler.scaler,loss,grad_clip)
             # Drop every live graph before post-update scoring or any later reference swap.
             del out,logp,penalty,loss,actor
             with torch.no_grad():post_logp=float(_forward(policy,sample)['logp'])
@@ -151,7 +145,7 @@ def finetune_bc_policy_rl(policy,data_root,*,out_dir,mode='awr',steps=8,lr=1e-4,
             row.update(kl=post_kl,advantage=adv,awr_weight=weight,old_logp=old[k],reference_logp=bc[k]);rows.append(row)
             if np.mean([r['kl'] for r in rows])>max_kl:stopped=True;break
         if any(not torch.isfinite(p).all() for p in policy.parameters() if p.requires_grad):raise ValueError('nonfinite learned parameters')
-        checkpoint=_atomic_checkpoint({k:v.detach().cpu().clone() for k,v in policy.learned_state_dict().items() if not k.startswith('lm.')},root/'rl_policy.pt')
+        checkpoint=save_checkpoint_atomic({k:v.detach().cpu().clone() for k,v in policy.learned_state_dict().items() if not k.startswith('lm.')},root/'rl_policy.pt')
         checkpoint_written=True
         result=dict(status='complete',phase='update',mode=mode,sampling_probabilities={g:float(p) for g,p in zip(sampler.mixed.game_names,sampler.mixed.probabilities)},updates_applied=sum(1-r['skipped'] for r in rows),steps_requested=steps,steps_completed=len(rows),mean_loss=float(np.mean([r['loss'] for r in rows])) if rows else 0.,mean_kl=float(np.mean([r['kl'] for r in rows])) if rows else 0.,mean_advantage=float(np.mean([r['advantage'] for r in rows])) if rows else 0.,kl_early_stopped=stopped,checkpoint=str(checkpoint),reference_cpu_bytes=reference.bytes,central_lm_copies=1,actor_score='first-step supported head factors before execution projection; no text payload likelihood',kl_kind='squared sample log-score proximity',history=rows)
         _summary(root,result);return result

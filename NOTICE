@@ -13,3 +13,15 @@ H-nets adapters load the separately installed H-nets project. External FFmpeg,
 model weights and datasets retain their own licenses; they are not bundled here.
 
 Optional native-capture extra: windows-capture2.0.1 (NiiightmareXD, MIT) provides WGC/DXGI; process-audio-capture1.0.0 (tsubome, MIT) provides process-only WASAPI. Their notices are preserved in LICENSES/windows-capture-MIT.txt and LICENSES/process-audio-capture-MIT.txt. These dependencies retain their original licenses.
+
+Native image preprocessing follows Pillow11.3's uint8 resampling convention.
+Pillow-derived portions retain their MIT-CMU terms and copyright notices;
+see LICENSES/Pillow-MIT-CMU.txt and docs/NATIVE_VISION.md. They are not
+relicensed under this project's noncommercial terms.
+
+PCM16 audio encoding uses separately installed SoundFile (Bastian Bechtold,
+BSD-3-Clause) and its replaceable libsndfile shared library (LGPL-2.1-or-later).
+License texts from the installed packages are preserved in
+LICENSES/SoundFile-BSD-3-Clause.txt and LICENSES/libsndfile-LGPL-2.1.txt.
+These components retain their own terms; the project's noncommercial condition
+does not replace their licenses. See docs/LICENSING.md for distribution notes.

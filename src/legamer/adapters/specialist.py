@@ -48,8 +48,8 @@ def __getattr__(name):
 
 
 def save_specialist_checkpoint(policy,path,*,metadata=None):
-    from .vpt import _atomic_checkpoint
-    return _atomic_checkpoint(dict(format='legamer-specialist-v1',vision_backend='hit_learned',dim=policy.dim,
+    from .checkpoint_io import save_checkpoint_atomic
+    return save_checkpoint_atomic(dict(format='legamer-specialist-v1',vision_backend='hit_learned',dim=policy.dim,
                                    freeze_vision=policy.freeze_vision,action_space=asdict(policy.action_space),metadata=dict(metadata or {}),
                                    state_dict={k:v.detach().cpu() for k,v in policy.state_dict().items()}),path)
 
@@ -91,7 +91,7 @@ class SpecialistRLTrainer:
         self.scaler=torch.amp.GradScaler('cuda',init_scale=32) if self.device.type=='cuda' else None
     def train_episode(self):
         import torch
-        from .vpt import _optimize
+        from .optimizer_step import optimizer_step
         env=self.env_factory();frames=[];actions=[];logprobs=[];rewards=[];values=[];terminals=[];done=False
         try:
             obs=env.reset(seed=self.seed+self.episodes)
@@ -120,7 +120,7 @@ class SpecialistRLTrainer:
                     old=torch.tensor(np.array(logprobs,dtype=np.float32)[indices],device=self.device);adv=torch.tensor(advantages[indices],device=self.device);targets=torch.tensor(returns[indices],device=self.device)
                     ratio=(dist.log_prob(chosen)-old).exp();actor=-torch.minimum(ratio*adv,ratio.clamp(1-self.clip_ratio,1+self.clip_ratio)*adv).mean()
                     value_loss=(predicted.float()-targets).square().mean();entropy=dist.entropy().mean();loss=actor+self.value_coef*value_loss-self.entropy_coef*entropy
-                row=_optimize(self.policy,self.optimizer,self.scaler,loss,5.);row.update(actor_loss=float(actor.detach()),value_loss=float(value_loss.detach()),entropy=float(entropy.detach()));metrics.append(row)
+                row=optimizer_step(self.policy,self.optimizer,self.scaler,loss,5.);row.update(actor_loss=float(actor.detach()),value_loss=float(value_loss.detach()),entropy=float(entropy.detach()));metrics.append(row)
         self.episodes+=1
         return dict(loss=float(np.mean([r['loss'] for r in metrics])),actor_loss=float(np.mean([r['actor_loss'] for r in metrics])),value_loss=float(np.mean([r['value_loss'] for r in metrics])),entropy=float(np.mean([r['entropy'] for r in metrics])),skipped=sum(r['skipped'] for r in metrics),episode_return=sum(rewards),steps=len(frames),terminated=terminals[-1],bootstrap=bootstrap)
     def train(self,episodes):
