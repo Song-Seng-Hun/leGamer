@@ -6,9 +6,9 @@ Torch/PyQt-free runtime state holder:
 - Explicit completion or TTL expiration clears the slot back to IDLE without stalling.
 """
 from dataclasses import dataclass
+from ..core.deployment import SOURCE_TAG, _goal_parts, format_goal
 
 SOURCE_PRIORITY = {'self': 1, 'sys2': 2, 'user': 3}
-SOURCE_TAG = {'self': '[SELF]', 'sys2': '[SYS2]', 'user': '[USER]'}
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,6 @@ class ActiveInstruction:
     expires_ns: int | None = None
 
     def formatted(self):
-        from ..core.deployment import format_goal
         return format_goal(self.text,self.source)[0]
 
 
@@ -56,9 +55,9 @@ class InstructionSlot:
         if effective_ttl is not None and (type(effective_ttl) is not int or effective_ttl <= 0):
             raise ValueError('ttl_ns must be None or a positive integer')
         expires = None if effective_ttl is None else now_ns + effective_ttl
-        from ..core.deployment import format_goal
-        formatted,_=format_goal(text,source)
-        self._active = ActiveInstruction(text=formatted.split("]",1)[1].strip(), source=source, issued_ns=now_ns, expires_ns=expires)
+        text, source, tag = _goal_parts(text, source)
+        self._active = ActiveInstruction(text=text[len(tag):].lstrip(), source=source,
+                                         issued_ns=now_ns, expires_ns=expires)
         self.version+=1
         return True
 

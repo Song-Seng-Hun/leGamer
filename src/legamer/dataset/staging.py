@@ -15,7 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from .mixed import discover_game_roots
 from .recorder import digest
-from .replay import list_episodes
+from .replay import list_episodes, _required_episode_assets
 from ..core.profiles import ActionProfile
 
 FORMAT = 'legamer-staging-v1'
@@ -78,10 +78,8 @@ def _episode(root, eid, sidecars, *, include_audio=True, verify_source=True):
     if len(rows)!=1 or rows[0].get('episode_id')!=eid or rows[0].get('finalized') is not True:
         raise ValueError('invalid episode marker')
     assets = json.loads(rows[0]['assets_json'])
-    required = {f'{folder}/{eid}.{ext}' for folder,ext in (
-        ('videos/screen','mp4'),('frames/screen','parquet'),('signals','parquet'),
-        ('annotations/outcomes','parquet'),('raw/events','jsonl'))}
-    if not isinstance(assets,dict) or not required <= assets.keys(): raise ValueError('incomplete episode manifest')
+    if not isinstance(assets, dict) or not _required_episode_assets(eid) <= assets.keys():
+        raise ValueError('incomplete episode manifest')
     checksums = {}
     for relative, expected in assets.items():
         path = _path(root, relative)

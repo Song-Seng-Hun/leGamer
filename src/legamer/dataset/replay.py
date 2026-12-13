@@ -1,6 +1,7 @@
 """Ordered media observations and explicit evaluator-only deterministic replay."""
 import hashlib
 import json
+from operator import index as integer_index
 from pathlib import Path
 import re
 from dataclasses import fields
@@ -15,6 +16,16 @@ from .video import ffmpeg_path,decode_frames,video_settings,verify_quality
 
 
 DISTILL_SOURCES=('lumine2_distill_relabel','lumine2_distill_dagger','lumine2_distill_bootstrap')
+
+def _required_episode_assets(episode_id):
+    return {
+        f'videos/screen/{episode_id}.mp4',
+        f'frames/screen/{episode_id}.parquet',
+        f'signals/{episode_id}.parquet',
+        f'annotations/outcomes/{episode_id}.parquet',
+        f'raw/events/{episode_id}.jsonl',
+    }
+
 
 def list_episodes(root):
     result=[]
@@ -51,11 +62,9 @@ class ReplayEnv:
         self.meta=EpisodeMeta(**meta)
         if self.meta.task_type not in {'synthetic':('click','toggle','drag'),'window_capture':('window_capture',),'video_import':('video_import',),'teacher_adapter':('teacher_adapter',),'lumine2_import':('video_import',),**{kind:('video_import',) for kind in DISTILL_SOURCES}}[self.source_kind]:raise ValueError('episode source/task mismatch')
         if self.meta.episode_id!=episode_id: raise ValueError('episode metadata FK')
-        expected=[f'{folder}/{episode_id}.{ext}' for folder,ext in (
-            ('videos/screen','mp4'),('frames/screen','parquet'),('signals','parquet'),
-            ('annotations/outcomes','parquet'),('raw/events','jsonl'))]
         assets=json.loads(self.marker['assets_json'])
-        if set(assets)!=set(expected): raise ValueError('invalid asset manifest paths')
+        if set(assets) != _required_episode_assets(episode_id):
+            raise ValueError('invalid asset manifest paths')
         for relative,checksum in assets.items():
             p=(self.root/relative).resolve()
             if not p.is_relative_to(self.root) or not p.is_file() or digest(p)!=checksum:
@@ -69,21 +78,24 @@ class ReplayEnv:
             raise ValueError('episode count mismatch')
         if not self.frames: raise ValueError('empty episode')
         ids=set(); previous=-1; stop=0
+        raw = self.raw
+        late_event = False
         names={f.name for f in fields(FrameRecord)}
         for i,(row,outcome) in enumerate(zip(self.frames,self.outcomes)):
             f=FrameRecord(**{k:row[k] for k in names})
             if f.episode_id!=episode_id or f.frame_id in ids or f.frame_seq!=i or row['video_index']!=i or f.available_ns<previous:
                 raise ValueError('frame PK/order mismatch')
-            if row['event_begin']!=stop or not stop<=row['event_stop']<=len(self.raw) or outcome['frame_id']!=f.frame_id:
+            event_begin = integer_index(row['event_begin'])
+            event_stop = integer_index(row['event_stop'])
+            if event_begin!=stop or not stop<=event_stop<=len(raw) or outcome['frame_id']!=f.frame_id:
                 raise ValueError('frame/event/outcome FK mismatch')
-            ids.add(f.frame_id); previous=f.available_ns; stop=row['event_stop']
-        if stop!=len(self.raw): raise ValueError('unreferenced raw events')
-        for row in self.frames:
-            batch=self.raw[row['event_begin']:row['event_stop']]
-            if batch and batch[-1].available_ns>=row['available_ns']:
-                raise ValueError('post-effect frame available before its event batch')
+            late_event = late_event or (stop < event_stop and raw[event_stop - 1].available_ns >= f.available_ns)
+            ids.add(f.frame_id); previous=f.available_ns; stop=event_stop
+        if stop!=len(raw): raise ValueError('unreferenced raw events')
+        if late_event:
+            raise ValueError('post-effect frame available before its event batch')
         ids=set(); previous=-1
-        for i,r in enumerate(self.raw):
+        for i,r in enumerate(raw):
             if r.episode_id!=episode_id or r.sequence!=i or r.event_id in ids or r.available_ns<previous:
                 raise ValueError('raw PK/order mismatch')
             if self.source_kind=='synthetic' and r.occurred_ns%1_000_000: raise ValueError('synthetic replay expects exact codec milliseconds')
@@ -124,7 +136,7 @@ class ReplayEnv:
             expected=self.outcomes[i]
             for key,value in vars(effect).items():
                 if value!=expected[key]: raise ValueError('replay effect mismatch: '+key)
-            if json.loads(json.dumps(state_snapshot(env),sort_keys=True))!=json.loads(expected['state_json']):
+            if state_snapshot(env) != json.loads(expected['state_json']):
                 raise ValueError('replay state mismatch')
             original=env.observe()
             if hashlib.sha256(original.image.transpose(1,2,0).tobytes()).hexdigest()!=r['raw_image_sha256']:

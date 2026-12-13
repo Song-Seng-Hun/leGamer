@@ -7,9 +7,9 @@ import numpy as np
 import pyarrow.parquet as pq
 from ..core.codec import ActionState,ActionStep,CHANNELS
 from ..core.schema import FrameRecord,ns
-from ..core.action_v2 import ActionStateV2,ActionStepV2,MotionSpec,decode_label
+from ..core.action_v2 import ActionStateV2,ActionStepV2,MotionSpec,motion_config_kwargs,decode_label
 from ..core.action_registry import CHANNEL_TABLE_HASH
-from ..core.window_labels import v2_label_config
+from ..core.window_labels import label_config_id, v2_label_config
 from .replay import ReplayEnv,list_episodes,DISTILL_SOURCES
 from ..core.frame_stack import select_frame_stack,FRAME_PERIOD_NS,resize_frame
 
@@ -100,8 +100,9 @@ class LeGamerWindowDataset:
         if self.deployment_contract is not None and (not self.is_v2 or tuple(frame_size)!=self.deployment_contract.frame_size or frame_stack!=4):raise ValueError('dataset deployment spatial/format mismatch')
         self.motion=None;self.label_config_id=None
         if self.is_v2:
-            values=dict(info['compiler_config']['motion']);values['axis_range']=tuple(values['axis_range']);self.motion=MotionSpec(**values)
-            config=v2_label_config(self.motion);self.label_config_id=__import__('hashlib').sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+            motion_config = info['compiler_config']['motion']
+            self.motion = MotionSpec(**motion_config_kwargs(motion_config, require_axis_range=True))
+            self.label_config_id = label_config_id(v2_label_config(self.motion))
             if info.get('schema_version')!='0.5' or info.get('compiler_config_id')!=self.label_config_id:raise ValueError('unknown v2 dataset compiler')
         if self.deployment_contract is not None:
             c=self.deployment_contract

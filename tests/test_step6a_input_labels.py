@@ -103,6 +103,7 @@ def test_record_to_loader_labeled_and_unlabeled_and_offline(tmp_path):
     rows=pq.read_table(tmp_path/'labeled/signals'/f'{replay.episode_id}.parquet').to_pylist()
     assert rows==compile_window_labels(replay.raw,replay.frames,start_ns=replay.meta.start_ns,input_enabled=True)
     assert replay.meta.split=='eval' and any(row['loss_mask'] for row in rows)
+    assert CONFIG_ID == '3ba008c899a4bd3dc03ece7c88c65867e656ff8da195857207df99f8d8591db2'
     assert json.loads((tmp_path/'labeled/meta/info.json').read_text())['compiler_config_id']==CONFIG_ID
     dataset=LeGamerWindowDataset(tmp_path/'labeled',split='eval')
     samples=[dataset[i] for i in range(len(dataset))]

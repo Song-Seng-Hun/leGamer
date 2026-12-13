@@ -1,5 +1,5 @@
 """ALIGN1 actual record/policy/fake actuator and spawn startup authority boundaries."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 import json,time
 import pytest
@@ -7,6 +7,30 @@ from legamer.core.deployment import DeploymentContract,ActuatorSnapshot,format_g
 from legamer.core.action_v2 import ActionStateV2,ActionChunkV2,ActionStepV2,MotionSpec
 from legamer.runtime.async_pipeline import AsyncPipeline,AsyncConfig,BackendSpec
 from test_temporal_runtime import FakeCapture
+
+
+@pytest.mark.parametrize('contract', [
+    DeploymentContract(),
+    DeploymentContract.for_capture(
+        'monitor', action_profile='game_raw_counts',
+        motion=MotionSpec('GAME_RAW_COUNTS', 'raw_count', (8192, 4096.5), 'raw-counts:게임'),
+        capability_limits=(False,) * 112, frame_size=(448, 768),
+        spatial_recipe='aspect-letterbox-448x768-v1', recording_encoding='lossless_rgb', recording_crf=0,
+    ),
+])
+def test_deployment_dict_matches_persisted_json(contract):
+    legacy_json = json.dumps(asdict(contract))
+    exported = contract.to_dict()
+    assert json.dumps(exported) == legacy_json
+    assert DeploymentContract.from_dict(exported) == contract
+    assert isinstance(exported['frame_size'], list)
+    assert isinstance(exported['capability_limits'], list)
+    assert isinstance(exported['motion']['axis_range'], list)
+    exported['frame_size'][0] = 1
+    exported['capability_limits'][0] = not exported['capability_limits'][0]
+    exported['motion']['axis_range'][0] = 0
+    assert contract.to_dict() == json.loads(legacy_json)
+
 
 class AlignCapture(FakeCapture):
     def __init__(self,deployment_contract=None):super().__init__()
@@ -167,6 +191,41 @@ def test_v2_tray_controller_and_cli_expose_same_recording_contract(tmp_path,targ
     for script in ('record_window.py','legamer_tray.py'):
         result=subprocess.run([sys.executable,'-B',str(root/'scripts'/script),'--help'],capture_output=True,text=True)
         assert result.returncode==0 and '--action-format' in result.stdout
+
+
+@pytest.mark.parametrize('axes', [None, [], [8192, 4096], [0, 256]])
+def test_runtime_motion_configuration_matches_model_input(tmp_path, monkeypatch, axes):
+    from dataclasses import asdict
+    from legamer.adapters.hnets import HNetBCPolicy
+    from legamer.runtime.async_backends import HNetPolicyBackend
+
+    contract, capture, policy, actuator = specs(tmp_path)
+    config = None if axes is None else {'axis_range': axes} if axes else {}
+
+    def inspect_motion(*args, motion, **kwargs):
+        if config is None:
+            assert motion is None
+        else:
+            assert asdict(motion) == asdict(contract.motion)
+        raise LookupError('reached model boundary')
+
+    monkeypatch.setattr(HNetBCPolicy, 'from_checkpoint', inspect_motion)
+    policy = replace(policy, kwargs=dict(policy.kwargs, motion=config))
+    if axes == [0, 256]:
+        with pytest.raises(ValueError):
+            AsyncPipeline(capture, policy, actuator, config=AsyncConfig(deployment_contract=contract.to_dict()))
+        with pytest.raises(ValueError):
+            HNetPolicyBackend('fake', device='cpu', motion=config)
+        return
+
+    if axes:
+        contract = replace(contract, motion=MotionSpec(axis_range=tuple(axes)))
+    runtime = AsyncPipeline(capture, policy, actuator, config=AsyncConfig(deployment_contract=contract.to_dict()))
+    try:
+        with pytest.raises(LookupError, match='reached model boundary'):
+            HNetPolicyBackend('fake', device='cpu', motion=runtime.specs['model'].kwargs['motion'])
+    finally:
+        runtime.stop()
 
 
 def test_cuda_debug_diagnostic_preserves_caller_and_legacy_missing_state(monkeypatch):

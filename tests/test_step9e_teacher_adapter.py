@@ -59,6 +59,44 @@ def test_gated_rollout_replay_and_rejected_cleanup(tmp_path):
     assert not list(errors.rglob('*'))
 
 
+@pytest.mark.parametrize('marker_written', [False, True])
+def test_teacher_cleanup_is_scoped_to_uncommitted_episode(tmp_path, monkeypatch, marker_written):
+    from legamer.dataset.recorder import digest
+    from legamer.envs.synthetic_ui import SyntheticUIEnv
+
+    adapter = SyntheticUITeacherAdapter()
+    options = dict(episodes=1, max_actions=4, min_return=1.)
+    prior = rollout_teacher_to_dataset(SyntheticUIEnv, visible_teacher, adapter, tmp_path, seed=11, **options)
+    existing_id, = prior['episode_ids']
+    unrelated = tmp_path/'videos/screen/unrelated.mp4'
+    unrelated.write_bytes(b'unrelated')
+    baseline = {path: digest(path) for path in tmp_path.rglob('*') if path.is_file()}
+    replace_file = os.replace
+    attempts = []
+
+    def fail_at_marker(source, dest):
+        if dest.parent.name != 'episodes':
+            return replace_file(source, dest)
+        attempts.append(dest.stem)
+        if marker_written:
+            replace_file(source, dest)
+        raise OSError('injected teacher commit interruption')
+
+    monkeypatch.setattr(os, 'replace', fail_at_marker)
+    with pytest.raises(OSError, match='teacher commit interruption'):
+        rollout_teacher_to_dataset(SyntheticUIEnv, visible_teacher, adapter, tmp_path, seed=11, **options)
+    attempted_id, = attempts
+    assert attempted_id != existing_id
+    assert not (tmp_path/'.writer.lock').exists()
+    assert {path: digest(path) for path in baseline} == baseline
+    expected_ids = {existing_id, attempted_id} if marker_written else {existing_id}
+    assert set(list_episodes(tmp_path)) == expected_ids
+    if marker_written:
+        assert ReplayEnv(tmp_path, attempted_id).validate()['frames_valid']
+    else:
+        assert not list(tmp_path.rglob(f'{attempted_id}.*'))
+
+
 def test_specialist_rl_checkpoint_distill_and_universal_bc(tmp_path):
     import torch
     from legamer.adapters.hnets import LearnedHiTPrecisionBridge,HNetBCPolicy

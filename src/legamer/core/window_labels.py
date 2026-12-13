@@ -4,12 +4,16 @@ import hashlib,json,math
 from .codec import ActionStep,CHANNELS,MOTION,RawEvent,compile_raw_events
 from .schema import ns
 from .action_registry import CHANNELS_V2,CHANNEL_TABLE_HASH
-from .action_v2 import ActionStepV2,MotionSpec,compile_continuous,encode_label
+from .action_v2 import ActionStepV2,MotionSpec,compile_continuous,encode_label,motion_config_dict
+
+def label_config_id(config):
+    return hashlib.sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
 
 LABELER_VERSION='window-labeled-v1'
 CONFIG=dict(version=LABELER_VERSION,tick_ns=50_000_000,profile='ui_client_px',
             motion='adjacent-delta-sum-nearest-no-saturation',source='demo|user_takeover',text=False)
-CONFIG_ID=hashlib.sha256(json.dumps(CONFIG,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+CONFIG_ID=label_config_id(CONFIG)
 SOURCES=('demo','policy','user_takeover')
 
 
@@ -39,7 +43,8 @@ def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='act
     motion=motion or MotionSpec()
     step_type=ActionStepV2 if v2 else ActionStep
     config=v2_label_config(motion) if v2 else CONFIG
-    config_id=hashlib.sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    config_id=label_config_id(config)
+    motion_json = json.dumps(config['motion']) if v2 else None
     ns(start_ns);raw=tuple(raw);frames=tuple(frames)
     if v2 and motion.motion_profile=='GAME_RAW_COUNTS' and (not any(r.kind=='input_state' for r in raw) or not all(r.value.get('motion_source')=='raw_input' for r in raw if r.kind=='input_state')):
         raise ValueError('raw-count labels require genuine Raw Input snapshots')
@@ -138,12 +143,12 @@ def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='act
         rows[-1].update(ordered_subtick_version='physical-events-ns-v1',ordered_subtick_json=json.dumps([
             dict(offset_ns=r.occurred_ns-lo,available_offset_ns=r.available_ns-lo,kind=r.kind,channel=r.channel,value=r.value)
             for r in group if r.kind not in ('input_state','boundary')],separators=(',',':')))
-        if v2:rows[-1].update(action_format='action-v2',channel_table_hash=CHANNEL_TABLE_HASH,motion_json=json.dumps(asdict(motion)))
+        if v2:rows[-1].update(action_format='action-v2',channel_table_hash=CHANNEL_TABLE_HASH,motion_json=motion_json)
     return rows
 
 
 def v2_label_config(motion):
-    return dict(version='window-labeled-v2',record_format='action-label-v2',tick_ns=50_000_000,action_format='action-v2',channel_table_hash=CHANNEL_TABLE_HASH,motion=asdict(motion),source='demo|user_takeover',text=False)
+    return dict(version='window-labeled-v2',record_format='action-label-v2',tick_ns=50_000_000,action_format='action-v2',channel_table_hash=CHANNEL_TABLE_HASH,motion=motion_config_dict(motion),source='demo|user_takeover',text=False)
 
 
 def label_coverage(rows):

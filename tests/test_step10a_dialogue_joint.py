@@ -45,6 +45,32 @@ def test_legacy_parquet_and_cross_speaker_overlap(tmp_path):
     assert read_episode_goals(root,eid)==rows
 
 
+def test_dialogue_selection_keeps_input_order_on_ties_and_half_open_spans():
+    rows = [
+        GoalSegment('episode', 5, 15, 'first user', 'manual_timeline'),
+        dict(start_ns=0, end_ns=20, goal_text='legacy user'),
+        dict(start_ns=5, end_ns=16, goal_text='second user', speaker='user'),
+        dict(start_ns=2, end_ns=10, goal_text='reply', speaker='assistant'),
+        dict(start_ns=7, end_ns=20, goal_text='thinking', speaker='self'),
+        dict(start_ns=2, end_ns=10, goal_text='second reply', speaker='assistant'),
+        dict(start_ns=8, end_ns=20, goal_text='ignored', speaker='other'),
+    ]
+    for tick, user, reply, speaker in [
+        (-1, 'fallback', '', None),
+        (0, 'legacy user', '', None),
+        (2, 'legacy user', 'reply', 'assistant'),
+        (5, 'first user', 'reply', 'assistant'),
+        (8, 'first user', 'reply', 'assistant'),
+        (10, 'first user', 'thinking', 'self'),
+        (15, 'second user', 'thinking', 'self'),
+        (16, 'legacy user', 'thinking', 'self'),
+        (20, 'fallback', '', None),
+    ]:
+        assert resolve_dialogue_for_tick(tick, iter(rows), fallback_goal='fallback') == dict(
+            user_goal=user, reply_text=reply, reply_speaker=speaker)
+        assert resolve_goal_for_tick(tick, iter(rows), 'fallback') == user
+
+
 def test_chat_validation_masks_and_utf8_truncation(tmp_path):
     path=chat_file(tmp_path/'chat.jsonl');dataset=DialogueDataset(path,max_bytes=60);row=dataset[0]
     raw=b'[USER] Hi'+END_TURN.encode()+b'[ASSISTANT] Hello'+END_TURN.encode()

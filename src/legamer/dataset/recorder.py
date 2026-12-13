@@ -35,10 +35,17 @@ def write_table(path,rows):
 
 
 def state_snapshot(env):
-    """Evaluator-only state; never part of policy observations."""
-    return dict(widgets=[asdict(w) for w in env.oracle_info().widgets],cursor=env.cursor,
-                left_down=env._left_down,pressed=env._pressed,done=env._done,
-                frame_seq=env.frame_seq,last_time=env._last_time,description=env.oracle_info().describe_after)
+    """Evaluator-only state in its persisted JSON shape."""
+    oracle = env.oracle_info()
+    widgets = []
+    for widget in oracle.widgets:
+        row = asdict(widget)
+        row['color'] = list(row['color'])
+        row['bbox'] = list(row['bbox'])
+        widgets.append(row)
+    return dict(widgets=widgets, cursor=list(env.cursor),
+                left_down=env._left_down, pressed=env._pressed, done=env._done,
+                frame_seq=env.frame_seq, last_time=env._last_time, description=oracle.describe_after)
 
 
 class EpisodeRecorder:
@@ -73,12 +80,21 @@ class EpisodeRecorder:
             if info.exists() and json.loads(info.read_text(encoding='utf-8'))!=self.info:
                 raise ValueError('dataset schema/config mismatch')
             if (self.root/'meta'/'episodes'/f'{self.episode_id}.parquet').exists(): raise ValueError('episode already committed')
-            raw=self.stage/'raw'/'events'/f'{self.episode_id}.jsonl'; raw.parent.mkdir(parents=True)
-            self._raw_fp=raw.open('x',encoding='utf-8',newline='\n')
-            self.rgb=self.stage/'frames.rgb'; self._rgb_fp=self.rgb.open('xb')
+            self._open_spools()
             self._capture(env.apply_events(()),0,0)
         except BaseException:
             self.close()
+            raise
+
+    def _open_spools(self, *, newline='\n'):
+        raw = self.stage/'raw/events'/f'{self.episode_id}.jsonl'
+        raw.parent.mkdir(parents=True)
+        self.rgb = self.stage/'frames.rgb'
+        self._raw_fp = raw.open('x', encoding='utf8', newline=newline)
+        try:
+            self._rgb_fp = self.rgb.open('xb')
+        except BaseException:
+            self._raw_fp.close()
             raise
 
     def _capture(self,effect,available_ns,event_begin):

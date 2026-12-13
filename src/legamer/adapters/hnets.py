@@ -1378,13 +1378,13 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
     def learned_state_dict(self):return {k:v.detach().cpu() for k,v in self.state_dict().items() if not k.startswith('core.lm.')}
     def checkpoint_metadata(self,training_capabilities):
         value=super().checkpoint_metadata(training_capabilities)
-        recipe=dict(version='platon-runtime-v1',geometry=self.frame_size,spatial='aspect-letterbox-448x768-v1',goal='source-tags-v1',instruction='ttl-version-v1',state='confirmed-prior-step-v1',phase='observation-future-suffix-v1',submission_lead_ns=35_000_000)
+        recipe=dict(version='platon-runtime-v1',geometry=list(self.frame_size),spatial='aspect-letterbox-448x768-v1',goal='source-tags-v1',instruction='ttl-version-v1',state='confirmed-prior-step-v1',phase='observation-future-suffix-v1',submission_lead_ns=35_000_000)
         value.update(model_variant='action-v3',horizon=self.horizon,central_every_n_ticks=self.core.central_every_n_ticks,with_audio=self.core.with_audio,recipe=recipe,
                      recipe_hash=hashlib.sha256(json.dumps(recipe,sort_keys=True,separators=(',',':')).encode()).hexdigest())
         if self.pen_enabled:
             from ..core.action_devices import SPECS
             value['device_adapter']=dict(schema_id=SPECS['desktop'].schema_id,schema_hash=SPECS['desktop'].schema_hash,pen_enabled=True,pen_capabilities=list(self.action.pen_capabilities))
-        return json.loads(json.dumps(value))
+        return value
     def load_policy_checkpoint(self,payload):
         if payload.get('metadata',{}).get('state_recipe')!='confirmed-prior-step-v1':raise ValueError('Platon confirmed-state recipe required')
         learned=self.unpack_policy_checkpoint(payload)

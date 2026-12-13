@@ -11,6 +11,14 @@ from .recorder import EpisodeRecorder
 from .video import ffmpeg_path,video_settings,MIN_PSNR_DB
 
 
+def _is_scene_cut(previous, frame, threshold):
+    if previous is None:
+        return False
+    if frame.shape != previous.shape:
+        return True
+    return np.abs(frame.astype(np.float32) - previous.astype(np.float32)).mean() > threshold
+
+
 def detect_scene_cuts(frames_rgb, *, mad_threshold=32.0, min_segment_frames=16):
     """Keep contiguous scenes of sufficient length; never merge across a hard cut.
 
@@ -21,7 +29,7 @@ def detect_scene_cuts(frames_rgb, *, mad_threshold=32.0, min_segment_frames=16):
     segments=[];start=0;previous=None;n=0
     for n,frame in enumerate(frames_rgb,1):
         frame=np.asarray(frame)
-        if previous is not None and (frame.shape!=previous.shape or np.abs(frame.astype(np.float32)-previous.astype(np.float32)).mean()>mad_threshold):
+        if _is_scene_cut(previous, frame, mad_threshold):
             if n-1-start>=min_segment_frames:segments.append((start,n-1))
             start=n-1
         previous=frame
@@ -46,8 +54,7 @@ class _VideoSegment(EpisodeRecorder):
         try:
             info=self.root/'meta/info.json'
             if info.exists() and json.loads(info.read_text(encoding='utf8'))!=self.info:raise ValueError('dataset schema/config mismatch')
-            p=self.stage/'raw/events'/f'{self.episode_id}.jsonl';p.parent.mkdir(parents=True)
-            self._raw_fp=p.open('x',encoding='utf8');self.rgb=self.stage/'frames.rgb';self._rgb_fp=self.rgb.open('xb')
+            self._open_spools(newline=None)
         except BaseException:self.close();raise
 
     def append(self,image):
@@ -125,7 +132,7 @@ def import_video_to_episodes(video_path,output_root,*,game_name,max_long_side=76
     try:
         for index,image in enumerate(_decoded_video(source,exe,w,h,fps)):
             count=index+1
-            cut=previous is not None and np.abs(image.astype(np.float32)-previous.astype(np.float32)).mean()>cut_threshold
+            cut = _is_scene_cut(previous, image, cut_threshold)
             if cut or (segment is not None and len(segment.frames)>=max_segment_frames):flush();start=index
             if segment is None:
                 pending.append(image)

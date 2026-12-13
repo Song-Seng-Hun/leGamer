@@ -124,6 +124,22 @@ def test_real_capture_dataset_chunk_ipc_actuator_preserves_continuous(tmp_path):
         clock.t=origin+110_000_000;observer.emit('up','F5');capture.poll();clock.t=origin+160_000_000;capture.poll();clock.t=origin+210_000_000;capture.poll()
     with pytest.raises(ValueError,match='action format'):LeGamerWindowDataset(tmp_path,split='train')
     data=LeGamerWindowDataset(tmp_path,split='train',action_format='action-v2');samples=[data[i] for i in range(len(data))]
+    info_path = tmp_path/'meta/info.json'
+    original_info = info_path.read_bytes()
+    info = json.loads(original_info)
+    expected_id = '6f054e225f7ce847bffe7dc1bf16c24a51b7f2248299392e8b6513943980919a'
+    assert info['compiler_config_id'] == data.label_config_id == expected_id
+    assert {row['compiler_config_id'] for ep in data.episodes.values() for row in ep['signals']} == {expected_id}
+    assert {row['motion_json'] for ep in data.episodes.values() for row in ep['signals']} == {
+        json.dumps(asdict(MotionSpec()))
+    }
+    info['compiler_config_id'] = '0'*64
+    info_path.write_text(json.dumps(info), encoding='utf8')
+    try:
+        with pytest.raises(ValueError, match='unknown v2 dataset compiler'):
+            LeGamerWindowDataset(tmp_path, split='train', action_format='action-v2')
+    finally:
+        info_path.write_bytes(original_info)
     sample=next(x for x in samples if any(ok and s.dx==5. and s.dy==.3 for ok,s in zip(x['action_loss_mask'],x['target_steps'])))
     assert sample['state'].kind=='STATE' and len(sample['state'].held)==112 and sample['action_loss_mask'].any()
     assert sample['observation_supported'][63] and not any(sample['state'].supported) and not any(sample['state'].owned)
@@ -147,6 +163,22 @@ def test_real_capture_dataset_chunk_ipc_actuator_preserves_continuous(tmp_path):
         assert actual.execute_step(step,decoded,start_ms=0) and c.tick()
         assert c.cursor[0]==85 and c.carry[1]==.3 and 'F5' in d.owned
     finally:c.close();slot.close(unlink=True);states.close(unlink=True)
+
+
+    from legamer.dataset.replay import list_episodes
+    first_episodes = set(list_episodes(tmp_path))
+    observer = BufferedInputObserver(
+        123, backend, clock, state_reader=lambda: ([False] * 112, [True] * 112), action_format='action-v2',
+    )
+    with CaptureSession(
+        tmp_path, 123, backend=backend, clock=clock, observer=observer, action_format='action-v2',
+    ) as resumed:
+        assert resumed.info == json.loads(original_info)
+        for _ in range(3):
+            clock.t += 50_000_000
+            resumed.poll()
+    assert info_path.read_bytes() == original_info
+    assert len(set(list_episodes(tmp_path)) - first_episodes) == 1
 
 
 def test_window_compiler_preserves_v1_raw_range_and_rejects_v2_bool():

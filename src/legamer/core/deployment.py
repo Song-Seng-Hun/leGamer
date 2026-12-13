@@ -1,13 +1,13 @@
 """Versioned v2 deployment recipe. No Torch, native APIs or authority inference."""
 from dataclasses import dataclass,field,fields,asdict
-import json
-from .action_v2 import MotionSpec,state_from_dict
+from .action_v2 import MotionSpec,motion_config_dict,motion_config_kwargs,state_from_dict
 from .action_registry import CHANNELS_V2,CHANNEL_TABLE_ID,CHANNEL_TABLE_HASH
 from .codec import SCAN_CODES
 from .native_channels import CAPABILITIES_V2
 from .schema import ns
 
 NATIVE_UI_CAPABILITIES=CAPABILITIES_V2
+SOURCE_TAG = {'self': '[SELF]', 'sys2': '[SYS2]', 'user': '[USER]'}
 
 @dataclass(frozen=True)
 class DeploymentContract:
@@ -36,11 +36,17 @@ class DeploymentContract:
         if self.spatial_recipe not in ('full-target-bilinear-square-v1','aspect-letterbox-448x768-v1') or self.recording_encoding not in ('h264_yuv420p','lossless_rgb') or type(self.recording_crf) is not int or not 0<=self.recording_crf<=51 or self.live_encoding!='rgb_uint8' or self.goal_recipe!='source-tags-v1':raise ValueError('unsupported deployment preprocessing/conditioning recipe')
     @classmethod
     def for_capture(cls,target='window_client',**kwargs):return cls(capture_target=target,view_transform={'window_client':'window-client-full-v1','monitor':'monitor-full-v1'}[target],**kwargs)
-    def to_dict(self):return json.loads(json.dumps(asdict(self)))
+    def to_dict(self):
+        value = {item.name: getattr(self, item.name) for item in fields(self)}
+        value['capability_limits'] = list(value['capability_limits'])
+        value['frame_size'] = list(value['frame_size'])
+        value['motion'] = motion_config_dict(self.motion)
+        return value
     @classmethod
     def from_dict(cls,value):
         if not isinstance(value,dict) or set(value)!={f.name for f in fields(cls)}:raise ValueError('complete verified deployment recipe required; legacy recipe is unverified')
-        d=dict(value);m=dict(d['motion']);m['axis_range']=tuple(m['axis_range']);d['motion']=MotionSpec(**m)
+        d = dict(value)
+        d['motion'] = MotionSpec(**motion_config_kwargs(d['motion'], require_axis_range=True))
         d['capability_limits']=tuple(d['capability_limits']);d['frame_size']=tuple(d['frame_size']);return cls(**d)
     def require_native(self):
         if self.capture_target!='window_client' or self.frame_size not in ((256,256),(448,768)):raise ValueError('native deployment requires matching selected-window recipe')
@@ -52,17 +58,23 @@ class DeploymentContract:
         if other!=self:raise ValueError('deployment contract mismatch (format/profile/motion/FOV/spatial/capabilities/conditioning)')
         return other
 
-def format_goal(text,source=None):
-    from ..runtime.instruction_slot import SOURCE_TAG
+def _goal_parts(text, source):
     if not isinstance(text,str):raise ValueError('goal text required')
     text=text.strip()
     for known,tag in SOURCE_TAG.items():
         if text.startswith(tag):
             if source is not None and source!=known:raise ValueError('goal source/tag mismatch')
-            return text,known
+            return text, known, tag
     source='user' if source is None else source
     if source not in SOURCE_TAG:raise ValueError('unknown goal source')
-    return (f'{SOURCE_TAG[source]} {text}' if text else ''),source
+    return text, source, ''
+
+
+def format_goal(text,source=None):
+    text, source, tag = _goal_parts(text, source)
+    if text and not tag:
+        text = f'{SOURCE_TAG[source]} {text}'
+    return text, source
 
 @dataclass(frozen=True)
 class ActuatorSnapshot:

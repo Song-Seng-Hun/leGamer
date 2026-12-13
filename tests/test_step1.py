@@ -128,6 +128,51 @@ def test_abort_and_failed_finalize_are_not_visible(tmp_path,monkeypatch):
     assert list((tmp_path/'.pending').iterdir())
 
 
+@pytest.mark.parametrize('kind', ['synthetic', 'live', 'video', 'teacher'])
+def test_rgb_spool_open_failure_closes_raw_and_preserves_writer_policy(tmp_path, monkeypatch, kind):
+    from pathlib import Path
+    from legamer.capture.session import CaptureSession
+    from legamer.dataset.video_import import _VideoSegment
+    from legamer.runtime.teacher_adapter import _TeacherRecorder, SyntheticUITeacherAdapter
+    from test_step3 import FakeBackend, FakeClock
+
+    opened_raw = []
+    open_path = Path.open
+
+    def fail_rgb(path, *args, **kwargs):
+        if path.name == 'frames.rgb':
+            raise OSError('RGB spool open failure')
+        handle = open_path(path, *args, **kwargs)
+        if path.suffix == '.jsonl' and path.parent.name == 'events':
+            opened_raw.append(handle)
+        return handle
+
+    monkeypatch.setattr(Path, 'open', fail_rgb)
+    env = SyntheticUIEnv()
+    env.reset(2)
+    lock = tmp_path/'.writer.lock'
+    if kind == 'live':
+        clock = FakeClock()
+        with CaptureSession(tmp_path, 123, backend=FakeBackend(clock), clock=clock) as session:
+            with pytest.raises(OSError, match='RGB spool open failure'):
+                session.poll()
+            assert lock.is_file() and session.segment is None
+            assert len(opened_raw) == 1 and opened_raw[0].closed
+    else:
+        with pytest.raises(OSError, match='RGB spool open failure'):
+            if kind == 'synthetic':
+                EpisodeRecorder(tmp_path, env)
+            elif kind == 'video':
+                _VideoSegment(tmp_path, ffmpeg='unused', width=32, height=32, fps=20,
+                              profile='ui_client_px', provenance={})
+            else:
+                _TeacherRecorder(tmp_path, env, dataset_id='teacher', adapter=SyntheticUITeacherAdapter(),
+                                 teacher_name='test', seed=2, ffmpeg=None)
+    assert len(opened_raw) == 1 and opened_raw[0].closed
+    assert not lock.exists() and list_episodes(tmp_path) == []
+    assert Path(opened_raw[0].name).is_file() == (kind != 'teacher')
+
+
 def test_multiple_episodes_and_causal_tick_zero(tmp_path):
     for seed in (2,4):
         env=SyntheticUIEnv(); env.reset(seed)
@@ -141,6 +186,53 @@ def test_multiple_episodes_and_causal_tick_zero(tmp_path):
         assert frames[1]['available_ns']>signals[0]['decision_ns']
     assert len(list_episodes(tmp_path))==2
     assert all(ReplayEnv(tmp_path,e).validate()['frames_valid'] for e in list_episodes(tmp_path))
+
+
+def test_replay_validates_event_span_bounds_and_last_availability(tmp_path):
+    import json
+    import pyarrow.parquet as pq
+    from legamer.dataset.recorder import digest, write_table
+
+    env = SyntheticUIEnv()
+    env.reset(2)
+    with EpisodeRecorder(tmp_path, env) as recorder:
+        recorder.record_events((Event(50, 'move', value=(1, 0)),))
+        eid = recorder.finalize()
+
+    replay = ReplayEnv(tmp_path, eid)
+    first, second = replay.frames
+    assert first['event_begin'] == first['event_stop'] == 0
+    assert second['event_begin'] == 0 and second['event_stop'] == 1
+    assert replay.raw[0].available_ns < second['available_ns']
+    marker = dict(replay.marker)
+    assets = json.loads(marker['assets_json'])
+
+    events_rel = f'raw/events/{eid}.jsonl'
+    event_path = tmp_path/events_rel
+    original_events = event_path.read_bytes()
+    event = json.loads(original_events)
+    for available in (second['available_ns'], second['available_ns'] + 1):
+        event['available_ns'] = available
+        event_path.write_text(json.dumps(event) + '\n', encoding='utf8')
+        assets[events_rel] = digest(event_path)
+        marker['assets_json'] = json.dumps(assets)
+        write_table(tmp_path/'meta/episodes'/f'{eid}.parquet', [marker])
+        with pytest.raises(ValueError, match='post-effect frame available'):
+            ReplayEnv(tmp_path, eid)
+    event_path.write_bytes(original_events)
+    assets[events_rel] = digest(event_path)
+
+    frames_rel = f'frames/screen/{eid}.parquet'
+    frame_path = tmp_path/frames_rel
+    rows = pq.read_table(frame_path).to_pylist()
+    for stop, error in [(0, 'unreferenced raw events'), (2, 'frame/event/outcome FK mismatch')]:
+        rows[-1]['event_stop'] = stop
+        write_table(frame_path, rows)
+        assets[frames_rel] = digest(frame_path)
+        marker['assets_json'] = json.dumps(assets)
+        write_table(tmp_path/'meta/episodes'/f'{eid}.parquet', [marker])
+        with pytest.raises(ValueError, match=error):
+            ReplayEnv(tmp_path, eid)
 
 
 def test_finalize_interruption_after_assets_preserves_prior_commit(tmp_path,monkeypatch):

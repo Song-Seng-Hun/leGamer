@@ -44,7 +44,8 @@ class HNetPolicyBackend:
         if architecture!='unified_platon':config.setdefault('t_patch',4)
         if motion is not None:
             from hnets.action_v2 import MotionSpec
-            motion=MotionSpec(**dict(motion,axis_range=tuple(motion.get('axis_range',(256.,256.)))))
+            from ..core.action_v2 import motion_config_kwargs
+            motion = MotionSpec(**motion_config_kwargs(motion))
         self.action_format=action_format;self.action_profile=action_profile
         self.torch=torch;self.device=device;self.last_talk=None;self.generate_talk=generate_talk;self._talk_sample=None
         self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=device,horizon=horizon,vision_cfg=config,vision_backend='hit',architecture=architecture,max_center_tokens=max_center_tokens,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,action_profile=action_profile,motion=motion,deployment_contract=deployment_contract,with_audio=with_audio,central_every_n_ticks=central_every_n_ticks,pen_enabled=pen_enabled).eval()

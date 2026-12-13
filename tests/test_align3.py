@@ -26,6 +26,21 @@ def test_timestamped_confirmed_state_and_instruction_snapshot():
     assert slot.snapshot(110)['goal_text']=='' and slot.version==2
     with pytest.raises(ValueError,match='mismatch'):slot.inject('[USER] x',source='sys2',now_ns=111)
 
+@pytest.mark.parametrize('text, body, formatted', [
+    ('  move ] right  ', 'move ] right', '[SYS2] move ] right'),
+    (' [SYS2]   move ', 'move', '[SYS2] move'),
+    ('[SYS2][SYS2] move', '[SYS2] move', '[SYS2] move'),
+    ('[SYS2]  ', '', ''),
+])
+def test_live_instruction_keeps_body_and_formatted_goal(text, body, formatted):
+    from legamer.runtime.instruction_slot import InstructionSlot
+
+    slot = InstructionSlot()
+    assert slot.inject(text, now_ns=1)
+    assert slot.active.text == body
+    assert slot.snapshot(1)['goal_text'] == formatted
+
+
 def make_policy(size=(32,32),contract=None,with_audio=False):
     import torch
     from legamer.adapters.hnets import HNetBCPolicy

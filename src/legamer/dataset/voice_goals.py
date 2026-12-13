@@ -95,15 +95,27 @@ def align_transcript_to_goals(transcript_data,*,episode_id,episode_start_ns=0,ho
 
 def resolve_dialogue_for_tick(tick_ns,goal_rows,*,fallback_goal=''):
     """Half-open spans. Assistant has reply priority over simultaneous self text."""
-    active=[]
+    user = reply = None
+    reply_priority = None
     for row in goal_rows:
-        value=asdict(row) if isinstance(row,GoalSegment) else row
-        if value['start_ns']<=tick_ns<value['end_ns']:active.append(value)
-    users=[r for r in active if r.get('speaker','user')=='user']
-    replies=[r for r in active if r.get('speaker','user') in ('assistant','self')]
-    user=max(users,key=lambda r:r['start_ns']) if users else None
-    reply=max(replies,key=lambda r:(r['speaker']=='assistant',r['start_ns'])) if replies else None
-    return dict(user_goal=user['goal_text'] if user else fallback_goal,reply_text=reply['goal_text'] if reply else '',reply_speaker=reply['speaker'] if reply else None)
+        value = asdict(row) if isinstance(row, GoalSegment) else row
+        start = value['start_ns']
+        if not start <= tick_ns < value['end_ns']:
+            continue
+        speaker = value.get('speaker', 'user')
+        if speaker == 'user':
+            if user is None or start > user['start_ns']:
+                user = value
+        elif speaker in ('assistant', 'self'):
+            priority = speaker == 'assistant', start
+            if reply_priority is None or priority > reply_priority:
+                reply = value
+                reply_priority = priority
+    return dict(
+        user_goal=user['goal_text'] if user is not None else fallback_goal,
+        reply_text=reply['goal_text'] if reply is not None else '',
+        reply_speaker=reply['speaker'] if reply is not None else None,
+    )
 
 
 def resolve_goal_for_tick(tick_ns,goal_rows,fallback_goal=''):

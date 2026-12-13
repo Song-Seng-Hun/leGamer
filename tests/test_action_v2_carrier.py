@@ -27,6 +27,19 @@ def test_continuous_roundtrip_diagonal_and_strict_boundaries():
     obj=json.loads(v1.encode_chunk(c));obj['unknown']=1
     with pytest.raises(ValueError):v1.decode_chunk(json.dumps(obj))
     with pytest.raises(ValueError):MotionSpec(motion_unit='raw_count')
+    motion = MotionSpec(axis_range=(512, 256.5))
+    for payload, decode in (
+        (v1.encode_chunk(replace(c, motion=motion)), v1.decode_chunk),
+        (encode_label(s, motion=motion, observed_label_mask=TRUE112), decode_label),
+    ):
+        obj = json.loads(payload)
+        assert obj['motion']['axis_range'] == [512, 256.5]
+        del obj['motion']['axis_range']
+        with pytest.raises(ValueError, match='unknown/missing MotionSpec fields'):
+            decode(json.dumps(obj))
+        obj['motion']['axis_range'] = '512,256.5'
+        with pytest.raises(ValueError, match='axis_range must be array'):
+            decode(json.dumps(obj))
 
 def test_explicit_v1_migration_and_format_confusion_rejected():
     old=v1.ActionChunk('a',(v1.ActionStep('s',0,dx=v1.MOTION.values.index(6)),),1)

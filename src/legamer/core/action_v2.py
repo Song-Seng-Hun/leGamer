@@ -32,6 +32,20 @@ class MotionSpec:
     @property
     def profile(self):return 'ui_client_px' if self.motion_profile=='UI_PIXEL' else 'game_raw_counts'
 
+def motion_config_dict(motion):
+    value = asdict(motion)
+    value['axis_range'] = list(value['axis_range'])
+    return value
+
+
+def motion_config_kwargs(config, *, require_axis_range=False):
+    '''Normalize stored or runtime configuration for a MotionSpec constructor.'''
+    values = dict(config)
+    axes = values['axis_range'] if require_axis_range else values.get('axis_range', MotionSpec.axis_range)
+    values['axis_range'] = tuple(axes)
+    return values
+
+
 @dataclass(frozen=True)
 class ActionStateV2(v1.ActionState):
     _n_channels: ClassVar[int]=112
@@ -119,7 +133,7 @@ def _parse_step(value):
 def _parse_motion(value):
     obj=_object(value,MotionSpec)
     if not isinstance(obj['axis_range'],list):raise ValueError('axis_range must be array')
-    obj['axis_range']=tuple(obj['axis_range']);return MotionSpec(**obj)
+    return MotionSpec(**motion_config_kwargs(obj, require_axis_range=True))
 
 def decode_v2_chunk(payload):
     obj=_object(json.loads(payload),ActionChunkV2)

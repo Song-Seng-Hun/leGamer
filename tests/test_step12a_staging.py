@@ -64,6 +64,46 @@ def test_archive_bundle_idempotence_collision_and_verified_prune(cold_source,tmp
     assert (cold_source/'long_game/.pending/not_committed/ep0.secret').is_file()
 
 
+def test_replay_and_staging_manifest_policies(tmp_path):
+    from legamer.dataset.recorder import write_table
+
+    archive = tmp_path/'archive'
+    game = archive/'game'
+    env = SyntheticUIEnv()
+    env.reset(100, 'train', 'click')
+    with EpisodeRecorder(game, env, episode_id='ep0') as writer:
+        writer.record_events((Event(10,'move',value=(2,1)),))
+        writer.record_events((Event(110,'move',value=(2,1)),))
+        writer.finalize()
+    assert ReplayEnv(game, 'ep0').validate()['frames_valid']
+
+    marker_path = game/'meta/episodes/ep0.parquet'
+    marker = pq.read_table(marker_path).to_pylist()[0]
+    assets = json.loads(marker['assets_json'])
+    extra = 'custom/ep0.json'
+    extra_path = game/extra
+    extra_path.parent.mkdir()
+    extra_path.write_bytes(b'{}')
+    assets[extra] = digest(extra_path)
+    marker['assets_json'] = json.dumps(assets)
+    write_table(marker_path, [marker])
+
+    with pytest.raises(ValueError, match='invalid asset manifest paths'):
+        ReplayEnv(game, 'ep0')
+    hot = tmp_path/'hot'
+    stage_from_archive(archive, hot, seconds_per_game=.1)
+    assert digest(hot/'game'/extra) == assets[extra]
+    assert pq.read_table(hot/'game/meta/episodes/ep0.parquet').to_pylist()[0]['assets_json'] == marker['assets_json']
+
+    del assets['signals/ep0.parquet']
+    marker['assets_json'] = json.dumps(assets)
+    write_table(marker_path, [marker])
+    with pytest.raises(ValueError, match='invalid asset manifest paths'):
+        ReplayEnv(game, 'ep0')
+    with pytest.raises(ValueError, match='incomplete episode manifest'):
+        stage_from_archive(archive, tmp_path/'incomplete', seconds_per_game=.1)
+
+
 def test_stage_time_selection_budget_audio_and_actual_loaders(cold_source,tmp_path):
     archive=tmp_path/'archive';archive_game_episodes(cold_source,archive)
     result=stage_from_archive(archive,tmp_path/'hot1',seconds_per_game=.3,seed=17)

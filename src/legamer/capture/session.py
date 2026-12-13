@@ -58,9 +58,7 @@ class WindowSegment(EpisodeRecorder):
         self.meta=EpisodeMeta('window-capture',self.episode_id,session.session_id,
             hashlib.sha256(session.goal_text.encode()).hexdigest()[:24],0,session.split,'window_capture',start_ns=start_ns,end_ns=start_ns)
         self.info=session.info
-        p=self.stage/'raw'/'events'/f'{self.episode_id}.jsonl';p.parent.mkdir(parents=True)
-        self._raw_fp=p.open('x',encoding='utf-8',newline='\n')
-        self.rgb=self.stage/'frames.rgb';self._rgb_fp=self.rgb.open('xb')
+        self._open_spools()
 
     def append(self,image,state,capture_ns,available_ns,events):
         begin=len(self.raw)
@@ -148,14 +146,13 @@ class CaptureSession:
             fps=20,video_codec='h264',labeler_version='window-unlabeled-v1',quality_psnr_min=MIN_PSNR_DB,**self.video)
         if self.input_enabled:
             from ..core.window_labels import LABELER_VERSION,CONFIG,CONFIG_ID
-            self.info.update(schema_version='0.4',labeler_version=LABELER_VERSION,compiler_config=CONFIG,compiler_config_id=CONFIG_ID)
+            self.info.update(schema_version='0.4',labeler_version=LABELER_VERSION,compiler_config=CONFIG.copy(),compiler_config_id=CONFIG_ID)
         if action_format=='action-v2':
-            from ..core.window_labels import v2_label_config
+            from ..core.window_labels import label_config_id, v2_label_config
             config=v2_label_config(self.motion)
-            self.info.update(schema_version='0.5',profile=self.motion.profile,action_format='action-v2',labeler_version=config['version'],compiler_config=config,compiler_config_id=hashlib.sha256(json.dumps(config,sort_keys=True,separators=(',',':')).encode()).hexdigest())
+            self.info.update(schema_version='0.5',profile=self.motion.profile,action_format='action-v2',labeler_version=config['version'],compiler_config=config,compiler_config_id=label_config_id(config))
         if getattr(backend,'spatial_recipe',None):self.info.update(spatial_recipe=backend.spatial_recipe,canvas_hw=[448,768])
         if self.deployment_contract is not None:self.info['deployment_contract']=self.deployment_contract.to_dict()
-        self.info=json.loads(json.dumps(self.info))  # Compare persisted JSON lists, including MotionSpec axis ranges.
         info=self.root/'meta'/'info.json'
         if info.exists() and json.loads(info.read_text(encoding='utf-8'))!=self.info:raise ValueError('dataset schema/config mismatch')
         self.hwnd=hwnd;self.pid=state.pid;self.backend=backend;self.clock=clock

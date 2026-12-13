@@ -187,8 +187,8 @@ class _TeacherRecorder(EpisodeRecorder):
             self.stage.mkdir(parents=True,exist_ok=False);self._owns_stage=True
             info=self.root/'meta/info.json'
             if info.exists() and json.loads(info.read_text(encoding='utf8'))!=self.info:raise ValueError('teacher dataset config mismatch')
-            path=self.stage/'raw/events'/f'{self.episode_id}.jsonl';path.parent.mkdir(parents=True);self._raw_fp=path.open('x',encoding='utf8')
-            self.rgb=self.stage/'frames.rgb';self._rgb_fp=self.rgb.open('xb');self._capture(SimpleNamespace(task_done=False),0,0)
+            self._open_spools(newline=None)
+            self._capture(SimpleNamespace(task_done=False),0,0)
         except BaseException:self.discard();raise
     def _capture(self,effect,available_ns,event_begin):
         obs=self.env.observe();image=np.asarray(obs.image)
@@ -224,9 +224,12 @@ class _TeacherRecorder(EpisodeRecorder):
             for p in sorted((p for p in intended.rglob('*') if p.is_dir()),key=lambda p:len(p.parts),reverse=True):p.rmdir()
             intended.rmdir()
         if not (self.root/'meta/episodes'/f'{self.episode_id}.parquet').exists():
-            for folder,ext in [('videos/screen','mp4'),('frames/screen','parquet'),('signals','parquet'),('annotations/outcomes','parquet'),('raw/events','jsonl')]:
-                p=self.root/folder/f'{self.episode_id}.{ext}'
-                if p.is_file():p.unlink()
+            from ..dataset.replay import _required_episode_assets
+
+            for relative in sorted(_required_episode_assets(self.episode_id)):
+                path = self.root/relative
+                if path.is_file():
+                    path.unlink()
         self.close()
         pending=self.root/'.pending'
         if pending.exists() and not any(pending.iterdir()):pending.rmdir()

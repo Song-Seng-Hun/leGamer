@@ -389,11 +389,10 @@ class AsyncPipeline:
             if not artifact or not Path(artifact).is_file():raise ValueError('armed runtime requires learned policy_checkpoint')
         if contract is not None:
             if policy.kwargs.get('action_format','action-v1')!=contract.action_format or policy.kwargs.get('action_profile','ui_client_px')!=contract.action_profile:raise ValueError('policy/deployment format/profile mismatch')
-            from ..core.action_v2 import MotionSpec
-            m=policy.kwargs.get('motion')
-            if m is not None:
-                m=dict(m);m['axis_range']=tuple(m.get('axis_range',(256.,256.)))
-                if MotionSpec(**m)!=contract.motion:raise ValueError('policy/deployment MotionSpec mismatch')
+            from ..core.action_v2 import MotionSpec, motion_config_kwargs
+            motion = policy.kwargs.get('motion')
+            if motion is not None and MotionSpec(**motion_config_kwargs(motion)) != contract.motion:
+                raise ValueError('policy/deployment MotionSpec mismatch')
             if 'binding' in actuator.kwargs:
                 b=actuator.kwargs['binding']
                 if b.get('action_format','action-v1')!=contract.action_format or b.get('profile','ui_client_px')!=contract.action_profile or tuple(b.get('axis_range',(256.,256.)))!=contract.motion.axis_range or b.get('coordinate_transform_id','client-physical:identity-v1')!=contract.motion.coordinate_transform_id:raise ValueError('actuator/deployment binding mismatch')
