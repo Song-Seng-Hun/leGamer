@@ -57,9 +57,12 @@ def run_rest_round(policy,*,round_dir,rollout_fn,grade_fn,train_steps=8,trainer_
             if close is not None:close()
             _release_cuda()
         phase='update';policy.to(device)
-        from .trainer import MixedGameTrainer
+        from .trainer import MixedGameTrainer, _quality_reference_weights
         trainer=MixedGameTrainer(policy,{'round':episodes,**base_roots},**kwargs)
-        weights=[float(trainer.quality_weights[game][ref.episode_id][ref.tick_index]) for game in trainer.mixed.game_names for ref in trainer.mixed.games[game]]
+        weights = [float(weight) for game in trainer.mixed.game_names
+                   for _, batch in _quality_reference_weights(
+                       trainer.datasets[game], trainer.mixed.games[game], trainer.quality_weights[game],
+                   ) for weight in batch]
         if not weights or min(weights)<=0:raise RuntimeError('nonpositive quality tick reached update')
         history=trainer.train_steps(train_steps)
         if not all(np.isfinite(row['loss']) for row in history):raise RuntimeError('nonfinite ReST update')

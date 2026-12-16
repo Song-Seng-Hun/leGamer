@@ -17,6 +17,12 @@ python -I -B scripts/teacher_distill.py rollout --teacher scripted --episodes 2 
 ```
 The checkpoint dimension must match the portable vision checkpoint (our current 3L eye uses 1024). Without a vision checkpoint, the CLI initializes our own encoder; frozen random features are only a plumbing smoke test. Use `--unfreeze-vision` to train that encoder. Specialist saves reject unrelated checkpoint formats, and loads validate the full action semantics.
 
+For repeated CPU specialist exports, add `--decision-cache E:\runs\specialist-actions.sqlite`
+to the rollout command. The local database has a 16 MiB page limit and holds action
+IDs keyed by exact RGB, model state, and CPU runtime. Cache misses run the specialist.
+The virtual game, current return gate, and output validation run on every export.
+The JSON summary includes `decision_cache_hits` and `teacher_forwards` when enabled.
+
 ## Limits and interpretation
 - Screen-observable decisions only: the reference adapter detects visible colored regions; the scripted teacher reads public goal text. Neither reads oracle target IDs to choose an action. The built-in RGB-only specialist task fixes a goal color per model (`--goal-color red` by default); it does not demonstrate variable text-goal understanding.
 - PPO discounts per high-level decision, not per elapsed PC tick; macros can take different real times. Terminal states stop bootstrapping; time-budget truncation uses the next value. Training is bounded by episodes, actions, epochs and minibatches.

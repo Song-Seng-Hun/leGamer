@@ -6,7 +6,9 @@ from dataclasses import replace,asdict
 import json
 from collections import OrderedDict,deque
 from contextlib import contextmanager
+from functools import lru_cache
 import time,math
+import numpy as np
 from torch.utils.checkpoint import checkpoint
 import torch.nn.functional as F
 import torch
@@ -27,6 +29,19 @@ try:
     from hnets.multimodal_session import MultimodalSession,PlatonSlotFusion,SessionConflict
 except ImportError as exc:
     raise ImportError('H-nets adapter requires torch and an installed H-nets package or LEGAMER_HNETS_SOURCE') from exc
+
+
+@lru_cache(maxsize=128)
+def _goal_utf8(text):
+    # frombuffer needs writable storage. Only the widened copy leaves _goal_ids.
+    return bytearray(text, 'utf8')
+
+
+def _goal_ids(text, device):
+    if len(text) <= 32:
+        return torch.tensor([list(text.encode('utf8')) or [256]], device=device, dtype=torch.long)
+    encoded = _goal_utf8(text) if len(text) <= 512 else bytearray(text, 'utf8')
+    return torch.frombuffer(encoded, dtype=torch.uint8).view(1, -1).to(device=device, dtype=torch.long)
 
 
 def detached(value):
@@ -185,7 +200,7 @@ class HNetBCPolicy(nn.Module):
             return object.__new__(UnifiedPlatonPolicy)
         return super().__new__(cls)
 
-    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None,deployment_contract=None):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None,deployment_contract=None,with_audio=False,audio_cfg=None):
         super().__init__()
         if action_profile not in ("ui_client_px","game_raw_counts"):raise ValueError("unknown action profile")
         if architecture not in ('legacy','unified_haru'):raise ValueError('unknown policy architecture')
@@ -197,6 +212,7 @@ class HNetBCPolicy(nn.Module):
         self.successful_updates=0;self.artifact_verified=False;self.state_recipe='confirmed-prior-step-v1'
         self.action_format=action_format
         if action_format=='action-v2':
+            if motion is None and self.deployment_contract is not None:motion=self.deployment_contract.motion
             if motion is None and action_profile=='ui_client_px':motion=HMotionSpec()
             if motion is None:raise ValueError('FPS v2 requires explicit raw-count MotionSpec')
             if not isinstance(motion,HMotionSpec):motion=HMotionSpec(**vars(motion))
@@ -233,6 +249,9 @@ class HNetBCPolicy(nn.Module):
         self.action=ActionHNetV2(ActionV2Config(d_center=d,hidden_dim=256,horizon=horizon)) if action_format=='action-v2' else ActionHNet(action_cfg)
         if architecture=='legacy':self.action.decoder.condition=NormalizedCondition(2*d,self.action.cfg.hidden_dim)
         self.fusion=PlatonSlotFusion(d) if architecture=='legacy' else None
+        if type(with_audio) is not bool or (audio_cfg is not None and not with_audio):
+            raise ValueError('audio config requires explicit audio opt-in')
+        self.audio_encoder = self.audio_adapter = None
         self.session=BoundedSession(self.lm,vision_adapter=self.vision_adapter,action_model=self.action,
                                       platon_fusion=self.fusion,enable_platon=architecture=='legacy',max_center_tokens=max_center_tokens,use_cuda_graph=False)
 
@@ -246,6 +265,16 @@ class HNetBCPolicy(nn.Module):
         if mem_placement=='post_center' and num_mem_tokens:
             nn.init.zeros_(self.memory.read_scale)
         self.reset_count=0;self.reset_history=deque(maxlen=64);self._in_chunk=False;self.profile_latency=False
+        if with_audio:
+            from math import gcd
+            from hnets.audio_hnet import AudioCentralAdapter, AudioHNet, AudioHNetConfig
+            settings = dict(audio_cfg or {})
+            settings.update(d_lv3=d, with_decoder=False, use_flow_head=False)
+            settings.setdefault('head_dim', gcd(64, d))
+            config = AudioHNetConfig(**settings)
+            self.audio_encoder = AudioHNet(config)
+            self.audio_adapter = AudioCentralAdapter(d, config.acoustic_dim, config.adapter_init_scale)
+            self.session.audio_adapter = self.audio_adapter
         self.reset_memory()
 
     def _apply(self,fn):
@@ -255,8 +284,13 @@ class HNetBCPolicy(nn.Module):
             self.reset_memory('discontinuity')
         return result
 
+    def _load_from_state_dict(self, *args, **kwargs):
+        self._goal_bias_cache = None
+        return super()._load_from_state_dict(*args, **kwargs)
+
     def reset_memory(self,reason='episode_start'):
         if not isinstance(reason,str) or not reason:raise ValueError('explicit reset reason required')
+        self._goal_bias_cache = None
         self.session.reset();self.mem_state=self.memory.reset_state();self._binding=None;self._last_decision=None;self._goal_text=None
         self._context_start_ns=None if reason in ('window_change','user_takeover','source_change','discontinuity') else 0
         self._seen=OrderedDict();self.reset_count+=1;self.reset_history.append(reason);self.last_timings={}
@@ -272,7 +306,7 @@ class HNetBCPolicy(nn.Module):
         if self.training or type(steps) is not int or steps<1:raise ValueError('eval policy and positive warmup budget required')
         active=self.realtime_accel=='auto' and next(self.parameters()).is_cuda
         self.session.set_acceleration(active)
-        policy_names=('mem_state','_binding','_last_decision','_goal_text','_context_start_ns','_vision_state','_last_clip','_last_shared_hidden','last_talk','last_timings')
+        policy_names=('mem_state','_binding','_last_decision','_goal_text','_context_start_ns','_vision_state','_last_clip','_last_shared_hidden','last_talk','last_timings','_goal_bias_cache')
         saved={name:getattr(self,name) for name in policy_names};saved['_seen']=self._seen.copy()
         session_names=('session_epoch','revision','event_seq','last_available_at_ms','center_state','text_cache','last_hidden','last_kind','session_mode','raw_cursors','observations','frames','pending_proposals','tape')
         prior={name:getattr(self.session,name) for name in session_names}
@@ -313,14 +347,38 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2,pen_enabled=False):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2,pen_enabled=False,audio_cfg=None,_expected_frozen_lm_sha256=None,_offline_lm_hash_cache=None):
         if type(pen_enabled) is not bool or pen_enabled and architecture!='unified_platon':raise ValueError('pen_enabled requires unified_platon architecture')
+        frozen_lm_sha256=None
+        checkpoint_stamp = None
+        if architecture=='unified_platon':
+            from ..dataset.recorder import digest
+            path=Path(path).resolve(strict=True)
+            before=path.stat()
+            # Only the offline trainer provides a hash cache. Artifact checks
+            # use a full read before native execution can become eligible.
+            if _offline_lm_hash_cache is not None and _expected_frozen_lm_sha256 is None:
+                from ..dataset.staging_asset_cache import archive_stamp
+                from ..tools.stt_model_hash import cached_weight_sha256
+                checkpoint_stamp = archive_stamp(path)
+                frozen_lm_sha256 = cached_weight_sha256(path, _offline_lm_hash_cache)
+            else:
+                frozen_lm_sha256=digest(path)
+            if _expected_frozen_lm_sha256 is not None and frozen_lm_sha256!=_expected_frozen_lm_sha256:
+                raise ValueError('Platon frozen LM SHA-256 mismatch')
         checkpoint=torch.load(path,map_location='cpu',mmap=True,weights_only=False)
         saved=dict(checkpoint['config'])
         saved['stages']=tuple(StageSpec(**s) for s in saved['stages']); saved['center']=CenterSpec(**saved['center'])
         lm=HierarchicalHNetLM(HierarchicalHNetConfig(**saved))
         lm.load_state_dict(checkpoint['model'],strict=True)
-        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,architecture=architecture,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel,action_profile=action_profile,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,motion=motion,deployment_contract=deployment_contract,**({'with_audio':with_audio,'central_every_n_ticks':central_every_n_ticks,'pen_enabled':pen_enabled} if architecture=='unified_platon' else {})).to(device)  # No half conversion: lattice weights must stay FP32.
+        if frozen_lm_sha256 is not None:
+            after=path.stat()
+            if (not os.path.samestat(before,after)
+                    or (before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_size,after.st_mtime_ns,after.st_ctime_ns)
+                    or (checkpoint_stamp is not None and archive_stamp(path) != checkpoint_stamp)):
+                raise ValueError('Platon frozen LM checkpoint changed while loading')
+        model=cls(lm,horizon=horizon,vision_cfg=vision_cfg,num_mem_tokens=num_mem_tokens,max_center_tokens=max_center_tokens,vision_backend=vision_backend,architecture=architecture,mem_placement=mem_placement,mem_write_mode=mem_write_mode,realtime_accel=realtime_accel,action_profile=action_profile,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,motion=motion,deployment_contract=deployment_contract,**({'with_audio':with_audio,'central_every_n_ticks':central_every_n_ticks,'pen_enabled':pen_enabled} if architecture=='unified_platon' else {'with_audio':with_audio,'audio_cfg':audio_cfg})).to(device)  # No half conversion: lattice weights must stay FP32.
+        if frozen_lm_sha256 is not None:model.frozen_lm_sha256=frozen_lm_sha256
         model.reset_memory();model.source_step=checkpoint['step']
         return model
 
@@ -338,14 +396,63 @@ class HNetBCPolicy(nn.Module):
         if self.action_format=='action-v1':values['profile']=self.action.cfg.profiles[0]
         return (HActionStateV2 if self.action_format=='action-v2' else HActionState)(**values)
 
+    def _goal_features(self, text, device):
+        cacheable = not self.training and not torch.is_grad_enabled()
+        if cacheable:
+            autocast = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else None
+            key = (text, device, autocast)
+            cached = self._goal_bias_cache
+            if cached is not None and cached[0] == key:
+                return cached[1]
+        else:
+            self._goal_bias_cache = None
+
+        ids = _goal_ids(text, device)
+        if self.architecture == 'unified_haru':
+            goal = self.goal_text_projection(self.lm.embed(ids).mean(1))
+        elif self.vision_backend == 'hit':
+            goal = self.goal_embedding(ids).mean(1)
+        else:
+            # Frozen native byte embeddings, kept in FP32 before the goal projection.
+            goal = self.goal_text_projection(self.lm.embed(ids).mean(1).float())
+        features = (ids, goal, self.goal_projection(goal).unsqueeze(1) * .1)
+        if cacheable:
+            self._goal_bias_cache = (key, features)
+        return features
+
+    def _audio_tokens(self, sample, device):
+        audio, tokens, embed = sample.get('audio'), sample.get('audio_tokens'), sample.get('audio_embed')
+        if sum(value is not None for value in (audio, tokens, embed)) > 1:
+            raise ValueError('choose one audio input')
+        if audio is None and tokens is None and embed is None:
+            return None
+        if self.audio_encoder is None:
+            raise ValueError('audio requires with_audio=True')
+        if audio is not None:
+            fields = audio if isinstance(audio, dict) else {'mel': audio}
+            mel = torch.as_tensor(fields['mel'], device=device, dtype=torch.float32)
+            acoustic = fields.get('acoustic')
+            valid = fields.get('valid')
+            if acoustic is not None:
+                acoustic = torch.as_tensor(acoustic, device=device, dtype=mel.dtype)
+            if valid is not None:
+                valid = torch.as_tensor(valid, device=device, dtype=torch.bool)
+            packet = self.audio_encoder(mel, acoustic=acoustic, valid=valid)['packet']
+            indices = packet.valid[0].nonzero(as_tuple=True)[0]
+            return self.audio_adapter.project_audio(packet)[:, indices] if indices.numel() else None
+        tokens = torch.as_tensor(tokens if tokens is not None else embed, device=device)
+        if (tokens.ndim != 3 or tokens.shape[0] != 1 or not tokens.shape[1]
+                or tokens.shape[-1] != self.lm.cfg.center.dim or not tokens.dtype.is_floating_point):
+            raise ValueError('audio tokens must be floating [1,T,Dcenter]')
+        return tokens
+
     def _unified_features(self,sample):
         started=self._clock();device=next(self.parameters()).device
         active=self.realtime_accel=='auto' and device.type=='cuda' and not self.training and not torch.is_grad_enabled()
         if active!=self.session.accel_active:
             self.reset_memory('execution_mode');self.session.set_acceleration(active)
         at_ms=self._lifecycle(sample);state=self._state(sample['state'])
-        ids=torch.tensor([list(sample.get('goal_text','').encode('utf8')) or [256]],device=device,dtype=torch.long)
-        goal=self.goal_projection(self.goal_text_projection(self.lm.embed(ids).mean(1))).unsqueeze(1)*.1
+        _, _, goal = self._goal_features(sample.get('goal_text', ''), device)
         images=torch.as_tensor(sample['images'],device=device,dtype=torch.float32)/255.
         if self.frame_stack==4:
             if sample.get('frame_stack')!=4 or images.shape[0]!=4:raise ValueError('temporal4 sample required')
@@ -354,7 +461,7 @@ class HNetBCPolicy(nn.Module):
         mark=self._clock()
         packet,self._vision_state=self.vision.encode_stream_step(image,self._vision_state,frame_id=at_ms,use_cuda_graph=None if active else False)
         vision_ms=(self._clock()-mark)*1000;mark=self._clock()
-        out=self.session.step_parallel(packet,state,self.session.stamp(at_ms,source='window',frame_seq=at_ms,target_version=sample.get('target_version','')),decode_action=False,action_state_bias=goal)
+        out=self.session.step_parallel(packet,state,self.session.stamp(at_ms,source='window',frame_seq=at_ms,target_version=sample.get('target_version','')),decode_action=False,action_state_bias=goal,audio_tokens=self._audio_tokens(sample, device))
         self._last_shared_hidden=out['hidden']
         self.last_timings=dict(vision=vision_ms,center=(self._clock()-mark)*1000,memory=0.,action=0.,total=(self._clock()-started)*1000)
         return out['hidden'],state
@@ -371,12 +478,8 @@ class HNetBCPolicy(nn.Module):
         if active!=self.session.accel_active:
             self.reset_memory('execution_mode');self.session.set_acceleration(active)
         at_ms=self._lifecycle(sample)
-        state=self._state(sample['state']);ids=torch.tensor([list(sample['goal_text'].encode('utf-8')) or [256]],device=device,dtype=torch.long)
-        if self.vision_backend=='hit':goal=self.goal_embedding(ids).mean(1)
-        else:
-            # Frozen native byte embeddings, no benchmark parser/category labels.
-            goal=self.goal_text_projection(self.lm.embed(ids).mean(1).float())
-        goal_token=.1*self.goal_projection(goal).unsqueeze(1)
+        state = self._state(sample['state'])
+        ids, goal, goal_token = self._goal_features(sample['goal_text'], device)
         timing={k:0. for k in ('vision','center','memory','action')}
         mark=self._clock()
         if sample['goal_text']!=self._goal_text:
@@ -440,7 +543,12 @@ class HNetBCPolicy(nn.Module):
         timing['memory']+=(self._clock()-mark)*1000
         mark=self._clock()
         action_token=self.action.central_adapter.project(self.action.state_encoder([state]))
-        self.session.consume_aligned_slot({'vision':tokens,'action':action_token},self.session.stamp(at_ms,source='window'),idle_modalities=('audio',))
+        streams = {'vision': tokens, 'action': action_token}
+        audio = self._audio_tokens(sample, device)
+        if audio is not None:
+            streams['audio'] = audio
+        self.session.consume_aligned_slot(streams,self.session.stamp(at_ms,source='window'),
+                                          idle_modalities=('audio',) if audio is None else ())
         self.session.consume_action(state,self.session.stamp(at_ms,source='snapshot'))
         hidden=self.session.action_readout()+goal_token
         timing['center']+=(self._clock()-mark)*1000
@@ -461,7 +569,7 @@ class HNetBCPolicy(nn.Module):
         self.mem_state=self.memory.write(base_hidden,self.mem_state)
         return hidden
 
-    def loss(self,sample):
+    def loss(self,sample,*,score_only=False):
         if self.action_format=='action-v2':
             from ..core.action_v2 import MotionSpec as RecordMotionSpec
             observed_motion=sample.get('motion')
@@ -471,6 +579,14 @@ class HNetBCPolicy(nn.Module):
         hidden,state=self.features(sample)
         device=hidden.device
         steps=sample['target_steps']
+        mask=torch.tensor(sample['action_loss_mask'][None],device=device,dtype=torch.bool)
+        if score_only and self.action_format == 'action-v1' and 'talk_target_ids' not in sample:
+            from ..core.codec import ActionStep
+
+            # The immutable v1 codec labels have already checked all target
+            # ranges, including padding. The native head checks the mask.
+            if len(steps) == self.action.cfg.horizon and all(type(step) is ActionStep for step in steps):
+                return self.action(hidden, [state], mask)
         targets=dict(dx=torch.tensor([[s.dx for s in steps]],device=device),dy=torch.tensor([[s.dy for s in steps]],device=device),
             channels=torch.tensor([[s.commands for s in steps]],device=device),wheel=torch.tensor([[s.wheel_y for s in steps]],device=device),
             text=torch.tensor([[int(s.text is not None) for s in steps]],device=device))
@@ -478,7 +594,6 @@ class HNetBCPolicy(nn.Module):
             if 'channel_label_mask' not in sample:raise ValueError('v2 training requires observed channel_label_mask')
             targets['channel_label_mask']=torch.as_tensor(sample['channel_label_mask'],device=device,dtype=torch.bool).unsqueeze(0)
             targets['training_capabilities']=torch.tensor(caps,device=device,dtype=torch.bool).view(1,1,112).expand(1,len(steps),112)
-        mask=torch.tensor(sample['action_loss_mask'][None],device=device,dtype=torch.bool)
         result=self.action.compute_action_losses(hidden,[state],targets,valid_steps=mask)
         result['central_hidden']=hidden
         if self.architecture=='unified_haru':
@@ -568,6 +683,15 @@ class HNetBCPolicy(nn.Module):
         metadata=payload['metadata']
         if not isinstance(metadata,dict):raise ValueError('v2 checkpoint metadata required')
         expected=self.checkpoint_metadata(metadata.get('training_capabilities'))
+        if 'frozen_lm_sha256' in metadata:
+            actual=getattr(self,'frozen_lm_sha256',None)
+            if actual is None or metadata['frozen_lm_sha256']!=actual:
+                raise ValueError('Platon frozen LM SHA-256 mismatch')
+            expected['frozen_lm_sha256']=actual
+        else:
+            # Old learned weights can be opened offline without claiming
+            # that their missing training provenance was verified.
+            expected.pop('frozen_lm_sha256',None)
         if getattr(self,'model_variant',None)=='action-v3':
             # Old v3 snapshots predate range metadata; accept only the old exact
             # layout/range. New snapshots must pin both fields.
@@ -577,7 +701,7 @@ class HNetBCPolicy(nn.Module):
                 expected['action_config'].pop('anchor_layout')
         if 'state_recipe' not in metadata:expected.pop('state_recipe')
         elif metadata['state_recipe'] in ('legacy-zero-v0','confirmed-prior-step-v1'):expected['state_recipe']=metadata['state_recipe']
-        else:raise ValueError('unknown state conditioning recipe')
+        elif metadata['state_recipe']!=expected['state_recipe']:raise ValueError('unknown state conditioning recipe')
         legacy='deployment_contract' not in metadata
         if legacy:
             if self.deployment_contract is not None:raise ValueError('legacy v2 recipe unverified; explicit migration/retraining required')
@@ -630,6 +754,7 @@ class UniversalVisionPriors(nn.Module):
     """
     def __init__(self):
         super().__init__()
+        self._coordinate_cache = None
         self.sobel=nn.Conv2d(1,2,3,padding=0,bias=False)
         self.project=nn.Conv2d(13,3,1,bias=False)
         with torch.no_grad():
@@ -642,13 +767,33 @@ class UniversalVisionPriors(nn.Module):
             self.project.weight[:,7:10,0,0].copy_(torch.eye(3)*.05)
             self.project.weight[:,10:13,0,0].copy_(torch.eye(3)*.05)
 
+    def _apply(self, fn, recurse=True):
+        self._coordinate_cache = None
+        return super()._apply(fn, recurse=recurse)
+
+    def _coordinates(self, current):
+        height, width = current.shape[-2:]
+        key = (height, width, current.device, current.dtype)
+        # Captured operations own their grid independently of the eager cache.
+        capturing = current.is_cuda and torch.cuda.is_current_stream_capturing()
+        cached = self._coordinate_cache
+        if not capturing and cached is not None and cached[0] == key:
+            return cached[1]
+
+        # Build an ordinary tensor even when the first call is inference-only.
+        with torch.inference_mode(False):
+            y = torch.linspace(-1, 1, height, device=current.device, dtype=current.dtype)
+            x = torch.linspace(-1, 1, width, device=current.device, dtype=current.dtype)
+            yy, xx = torch.meshgrid(y, x, indexing='ij')
+            coords = torch.stack((xx, yy))[None]
+        if not capturing:
+            self._coordinate_cache = (key, coords)
+        return coords
+
     def forward(self,current,previous):
         if current.shape!=previous.shape or current.ndim!=4 or current.shape[1]!=3:
             raise ValueError('expected matching [B,3,H,W] frames')
-        b,_,h,w=current.shape
-        yy,xx=torch.meshgrid(torch.linspace(-1,1,h,device=current.device,dtype=current.dtype),
-                             torch.linspace(-1,1,w,device=current.device,dtype=current.dtype),indexing='ij')
-        coords=torch.stack([xx,yy])[None].expand(b,-1,-1,-1)
+        coords = self._coordinates(current).expand(current.shape[0], -1, -1, -1)
         edge=self.sobel(F.pad(current.mean(1,keepdim=True),(1,1,1,1),mode='replicate'))
         contrast=current-F.avg_pool2d(F.pad(current,(1,1,1,1),mode='replicate'),3,stride=1)
         return self.project(torch.cat([current,coords,edge,contrast,current-previous],dim=1))
@@ -954,6 +1099,7 @@ class ConvVisionBridge(nn.Module):
     existing CentralPrefixAdapter and session clocks own central dispatch.
     """
     tokens_per_frame=4
+    _spatial_grid = None
     def __init__(self,dim):
         super().__init__()
         self.encoder=AwakeVisionProbe('conv').encoder
@@ -964,6 +1110,40 @@ class ConvVisionBridge(nn.Module):
         nn.init.zeros_(self.offset.weight);nn.init.zeros_(self.offset.bias)
         self.project=nn.Sequential(nn.Linear(133,dim),nn.LayerNorm(dim))
         self.role=nn.Parameter(torch.randn(4,dim)*.01)
+
+    def _apply(self, fn, recurse=True):
+        self._spatial_grid = None
+        return super()._apply(fn, recurse=recurse)
+
+    def _geometry(self, image_hw, feature_hw, device):
+        height, width = image_hw
+        h, w = feature_hw
+        stride = getattr(self, 'spatial_stride', 8)
+        offset = getattr(self, 'spatial_offset', 0)
+        key = (image_hw, feature_hw, device, torch.get_default_dtype(), stride, offset)
+        cacheable = h*w <= 32_768 and not torch.compiler.is_compiling()
+        if cacheable and device.type == 'cuda':
+            with torch.cuda.device(device):
+                # Keep graph warmup/capture and eager work on other streams independent.
+                cacheable = (torch.cuda.current_stream() == torch.cuda.default_stream()
+                             and not torch.cuda.is_current_stream_capturing())
+        cached = self._spatial_grid
+        if cacheable and cached is not None and cached[0] == key:
+            coords, spacing = cached[1]
+            return coords.clone(), spacing.clone()
+
+        # Geometry is used by autograd even when its first caller is inference-only.
+        with torch.inference_mode(False):
+            y = (torch.arange(h, device=device)*stride + offset)/(height-1)
+            x = (torch.arange(w, device=device)*stride + offset)/(width-1)
+            yy, xx = torch.meshgrid(y, x, indexing='ij')
+            coords = torch.stack((xx, yy), -1).float().clamp(0, 1).reshape(1, h*w, 2)
+            spacing = torch.tensor([stride/(width-1), stride/(height-1)], device=device)
+        if cacheable:
+            self._spatial_grid = key, (coords, spacing)
+            # forward_details also exposes geometry to training/diagnostic callers.
+            return coords.clone(), spacing.clone()
+        return coords, spacing
 
     def encode_images(self,images,query):
         return self.encoder[3:](self.film(self.encoder[:3](images),query))
@@ -980,11 +1160,9 @@ class ConvVisionBridge(nn.Module):
         _,c,h,w=x.shape;values=x.flatten(2).transpose(1,2)
         scores=(self.key(x).flatten(2).transpose(1,2).float()*self.appearance(q).float()[:,None]).sum(-1)/8
         weights=scores.softmax(-1)
-        stride=getattr(self,'spatial_stride',8);offset=getattr(self,'spatial_offset',0)
-        yy,xx=torch.meshgrid((torch.arange(h,device=x.device)*stride+offset)/(images.shape[-2]-1),(torch.arange(w,device=x.device)*stride+offset)/(images.shape[-1]-1),indexing='ij')
-        coords=torch.stack([xx,yy],-1).float().clamp(0,1).reshape(1,h*w,2).expand(n,-1,-1)
+        coords, spacing = self._geometry(images.shape[-2:], (h,w), x.device)
+        coords = coords.expand(n,-1,-1)
         offsets=self.offset(x).float().tanh().flatten(2).transpose(1,2)
-        spacing=torch.tensor([stride/(images.shape[-1]-1),stride/(images.shape[-2]-1)],device=x.device)
         peak=PeakSpatialReadout.peak_coordinates(scores,coords,offsets,spacing)
         index=scores.argmax(-1);batch=torch.arange(n,device=x.device)
         features=torch.stack([values.mean(1),(weights[:,:,None].to(values.dtype)*values).sum(1),values[batch,index],values.amax(1)],1)
@@ -1104,6 +1282,12 @@ class HiTRGBDecoder(nn.Module):
         x=self.layers[:3](x)
         x=F.leaky_relu(self.fuse8(torch.cat([x,self.skip8(middle)],1)),.1)
         x=self.layers[3:6](x)
+        if self.training and x.is_cuda and torch.is_grad_enabled():
+            # The high-resolution tail is deterministic and retains large activations.
+            return checkpoint(self._finish_rgb,x,stem,use_reentrant=False,preserve_rng_state=False)
+        return self._finish_rgb(x,stem)
+
+    def _finish_rgb(self,x,stem):
         x=F.leaky_relu(self.fuse4(torch.cat([x,self.skip4(stem)],1)),.1)
         return self.layers[6:](x).sigmoid()
 
@@ -1153,27 +1337,40 @@ class LearnedHiTPrecisionBridge(HiTPrecisionBridge):
         deep=torch.cat([first,second],-1).transpose(1,2).reshape(n,160,h,w)
         return deep,(stem,middle) if collect_skips else None
 
+    def reconstruction_objective(self, images, query=None, *, weight=.1):
+        """Compute the training objective without evaluation diagnostics."""
+        return self._reconstruction_result(images, query, weight, diagnostics=False)['loss']
+
     def reconstruction_loss(self,images,query=None,*,weight=.1):
-        """Add result['loss'] to the task objective during training only.
+        """Return the reconstruction objective and evaluation diagnostics.
 
         RGB input is NCHW in[0,1]. Reconstruction uses learned stride4/8/16
         feature maps, never raw RGB skips. Explicit calls may evaluate held-out reconstruction;
         ordinary eval/predict does not execute this task or its decoder.
         """
+        return self._reconstruction_result(images, query, weight, diagnostics=True)
+
+    def _reconstruction_result(self, images, query, weight, *, diagnostics):
         if query is None:query=images.new_zeros(images.size(0),15)
         features,skips=self.encode_with_skips(self.priors(images,images),query,collect_skips=True)
         rgb=self.reconstruction_decoder(features,skips)[...,:images.shape[-2],:images.shape[-1]]
         target=images.float();rgbf=rgb.float()
-        l1=F.l1_loss(rgbf,target);mse=F.mse_loss(rgbf,target)
-        weights,detail=self.detail_regions(target)
+        if diagnostics:
+            weights,detail=self.detail_regions(target)
+        else:
+            weights,_,_=self._detail_weights(target)
         error=(rgbf-target).abs().mean(1,keepdim=True)
         weighted_l1=(error*weights).sum()/weights.sum()
         weighted_mse=((rgbf-target).square().mean(1,keepdim=True)*weights).sum()/weights.sum()
         edge=F.l1_loss(rgbf[...,1:,:]-rgbf[...,:-1,:],target[...,1:,:]-target[...,:-1,:])
         edge=edge+F.l1_loss(rgbf[...,:,1:]-rgbf[...,:,:-1],target[...,:,1:]-target[...,:,:-1])
+        loss=weight*(weighted_l1+.5*weighted_mse+.5*edge)
+        if not diagnostics:
+            return {'loss': loss}
+        l1=F.l1_loss(rgbf,target);mse=F.mse_loss(rgbf,target)
         detail_l1=(error*detail).sum()/detail.sum().clamp_min(1)
-        return dict(loss=weight*(weighted_l1+.5*weighted_mse+.5*edge),l1=l1,mse=mse,
-                    weighted_l1=weighted_l1,detail_l1=detail_l1,edge=edge,rgb=rgb,features=features)
+        return dict(loss=loss,l1=l1,mse=mse,weighted_l1=weighted_l1,
+                    detail_l1=detail_l1,edge=edge,rgb=rgb,features=features)
 
     @staticmethod
     def detail_regions(target):
@@ -1183,13 +1380,18 @@ class LearnedHiTPrecisionBridge(HiTPrecisionBridge):
         Flat images retain unit weights; detail masks use the same fixed rule
         for the reconstruction and per-frame mean-color evaluation baseline.
         """
+        weights,local,scale=LearnedHiTPrecisionBridge._detail_weights(target)
+        detail=(local>1.5*scale)&(local>1e-4)
+        return weights,detail.to(target.dtype)
+
+    @staticmethod
+    def _detail_weights(target):
         contrast=(target-F.avg_pool2d(F.pad(target,(1,1,1,1),mode='replicate'),3,stride=1)).abs().mean(1,keepdim=True)
         local=F.max_pool2d(contrast,5,stride=1,padding=2)
         scale=local.mean((-2,-1),keepdim=True)
         weights=1+8*(local/(scale+1e-4)).clamp_max(8)
         weights=weights/weights.mean((-2,-1),keepdim=True)
-        detail=(local>1.5*scale)&(local>1e-4)
-        return weights,detail.to(target.dtype)
+        return weights,local,scale
 
     def localization_loss(self,details,target_uv,input_hw):
         """Explicit label-only training task; logits keep gradients when sharp.
@@ -1214,7 +1416,10 @@ class LearnedHiTPrecisionBridge(HiTPrecisionBridge):
 # Unified architecture shares the one explicit torch import boundary.
 import hashlib,codecs
 from hnets.action_v2 import ActionStateV2 as HState,ActionStepV2 as HStep,MotionSpec as HMotion
-from ..core.action_v2 import MotionSpec,ActionStateV2,ActionStepV2,ActionChunkV2,create_executor
+from ..core.action_v2 import (MotionSpec, ActionStateV2, ActionStepV2, ActionChunkV2,
+                             create_executor, client_pixel_position, client_pixel_target, quantize_motion)
+from ..core.codec import ActionConflict
+from ..core.action_timing import first_due_index
 from ..core.deployment import DeploymentContract,format_goal
 
 class UnifiedPlatonPolicy(HNetBCPolicy):
@@ -1226,14 +1431,23 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
                  num_mem_tokens=0,mem_placement='pre_center',mem_write_mode='broadcast',anchor_layout=None):
         from hnets.platon_unified import UnifiedPlatonModel
         from hnets.action_hnet_v3 import ActionHNetV3Config
+        from ..core.vision_geometry import CANVAS_HW
+        if vision_cfg is None:
+            from hnets.vision_hit import PartialWindowVisionHiTConfig
+            vision_cfg=PartialWindowVisionHiTConfig(img_size=CANVAS_HW,t_patch=4,grouping_mode='fixed').to_dict()
         nn.Module.__init__(self)
         if architecture!='unified_platon' or action_format!='action-v2' or type(horizon) is not int or not 1<=horizon<=4 or num_mem_tokens or vision_backend not in (None,'hit'):raise ValueError('unified_platon requires action-v2 wire, horizon1..4, direct HiT, no extra MEM')
         if realtime_accel not in ('auto','off'):raise ValueError('invalid acceleration mode')
         self.architecture=architecture;self.action_format=action_format;self.model_variant='action-v3';self.pen_enabled=pen_enabled
-        self.input_profile=action_profile;self.motion=HMotion(**vars(motion)) if motion else HMotion()
+        from ..core.deployment import DeploymentContract
+        recipe=deployment_contract
+        if recipe is not None and not isinstance(recipe,DeploymentContract):recipe=DeploymentContract.from_dict(recipe)
+        if motion is None and recipe is not None:motion=recipe.motion
+        self.input_profile=action_profile;self.motion=HMotion(**vars(motion)) if motion is not None else HMotion()
         if self.motion.profile!=action_profile:raise ValueError('action-v3 requires matching explicit MotionSpec profile')
         if anchor_layout is None:anchor_layout='multiscale13' if max(self.motion.axis_range)>256 else 'uniform9'
         self.realtime_accel=realtime_accel;self.horizon=horizon;self.frame_stack=4
+        self.first_action_index = 0
         if type(generate_talk) is not bool or type(max_talk_bytes) is not int or not 0<=max_talk_bytes<=256:raise ValueError('explicit talk toggle and byte budget required')
         self.generate_talk=generate_talk;self.max_talk_bytes=max_talk_bytes
         dims=(lm.cfg.stages[0].dim,lm.cfg.stages[1].dim,lm.cfg.center.dim)
@@ -1242,8 +1456,11 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
             central_every_n_ticks=central_every_n_ticks,action_chunk_horizon=4,max_center_tokens=max_center_tokens,use_cuda_graph=False,pen_enabled=pen_enabled)
         self.frame_size=self.vision.cfg.img_hw;self.deployment_contract=None
         self.state_recipe='confirmed-prior-step-v1'
+        self.frozen_lm_sha256=None
+        self._record_frozen_lm_binding=True
         self.successful_updates=0;self.artifact_verified=False;self.training_capabilities=None;self._in_chunk=False
-        if deployment_contract is not None:self.bind_deployment_contract(deployment_contract)
+        if recipe is not None:self.bind_deployment_contract(recipe)
+        self._accel_active=False
         self.reset_count=0;self.reset_memory()
     @property
     def lm(self):return self.core.lm
@@ -1264,19 +1481,30 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
     def reset_memory(self,reason='episode_start'):
         self.core.session.reset();self._state_bundle=None;self._binding=None;self._decision=None;self._goal=None;self._goal_bytes=[]
         self._talk_decoder=codecs.getincrementaldecoder('utf8')(errors='replace');self._talk_text=''
-        self.last_talk=None;self.last_timings={};self._last_out=None;self._last_shared_hidden=None;self._accel_active=False;self.reset_count+=1
+        self.last_talk=None;self.last_timings={};self._last_out=None;self._last_shared_hidden=None;self.reset_count+=1
+        # Capture graphs take state as inputs and remain valid across episode resets.
     def detach_memory(self):
         self._state_bundle=detached(self._state_bundle)
         self.session.center_state=detached(self.session.center_state)
     def bind_deployment_contract(self,value):
         c=value if isinstance(value,DeploymentContract) else DeploymentContract.from_dict(value)
         if c.action_profile!=self.input_profile or vars(c.motion)!=vars(self.motion) or c.frame_size!=self.frame_size:raise ValueError('Platon deployment mismatch')
-        if c.frame_size!=(448,768) or c.spatial_recipe!='aspect-letterbox-448x768-v1':raise ValueError('Platon native recipe requires448x768 letterbox')
+        from ..core.vision_geometry import CANVAS_HW,RECIPE
+        if c.frame_size!=CANVAS_HW or c.spatial_recipe!=RECIPE:raise ValueError('Platon native recipe requires448x768 letterbox')
         self.deployment_contract=c;self.artifact_verified=False
-    def features(self,sample):
+    @property
+    def memory_stream_fields(self):
+        fields = ('episode_id', 'target_version')
+        # The observed-state model runs on live observations. Recording
+        # provenance is available to the labeler, not the live model process.
+        if self.state_recipe == 'observed-state-v2':
+            return fields
+        return (*fields, 'control_source', 'input_epoch')
+
+    def features(self,sample,*,defer_talk=False):
         if self.deployment_contract is not None:self.deployment_contract.match(sample.get('deployment_contract'))
         goal,source=format_goal(sample.get('goal_text',''),sample.get('goal_source'))
-        binding=(sample.get('episode_id'),sample.get('target_version'),sample.get('control_source'),sample.get('input_epoch'))
+        binding=tuple(sample.get(key) for key in self.memory_stream_fields)
         decision=sample['decision_ns']
         if self._binding!=binding or self._decision is not None and decision<=self._decision or sample.get('discontinuity'):self.reset_memory('boundary')
         if self._state_bundle is not None and not self._in_chunk:self.detach_memory()
@@ -1287,9 +1515,15 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         dev=self.lm.embed.weight.device;has_text=bool(self._goal_bytes)
         token=self._goal_bytes.pop(0) if has_text else self.lm.cfg.bos_id
         state=HState(**vars(sample['state']))
-        past=sample.get('committed_step');has_action=past is not None
-        past=HStep(**vars(past)) if has_action else HStep('no-confirmed-action',0,kind='PAD')
-        if not has_action:state=replace(state,kind='SOURCE_MISSING')
+        if self.state_recipe=='observed-state-v2':
+            # Human demonstrations carry physical input history, not executor
+            # receipts. Use the current observation in both train and live.
+            state=replace(state,last_executed=(0.,0.,0.))
+            past=None
+        else:
+            past=sample.get('committed_step')
+            if past is None:state=replace(state,kind='SOURCE_MISSING')
+        past=HStep(**vars(past)) if past is not None else HStep('no-confirmed-action',0,kind='PAD')
         images=torch.as_tensor(sample['images'],device=dev).permute(1,0,2,3).unsqueeze(0)
         enabled=self.realtime_accel=='auto' and dev.type=='cuda' and not self.training and not torch.is_grad_enabled()
         if enabled!=self._accel_active:
@@ -1305,30 +1539,74 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
             action_state=PenActionState(state,PenValues.from_dict(sample['pen_state']) if sample.get('pen_state') else PenValues(),tuple(sample.get('pen_observation_mask',NO_PEN)))
         elif any(sample.get('pen_observation_mask',())):raise ValueError('active pen input requires pen_enabled policy')
         out=self.core.step(images,torch.tensor([[token]],device=dev),action_state,past,self._state_bundle,text_valid=has_text,
-            action_valid=True,emit_text=self.generate_talk and self.max_talk_bytes>0,**sample.get('audio_inputs',{}))
+            action_valid=True,emit_text=self.generate_talk and self.max_talk_bytes>0 and not defer_talk,
+            _static_clip_content_id=sample.get('_static_clip_content_id') if enabled else None,
+            **sample.get('audio_inputs',{}))
         self._state_bundle=out['state'];self._last_out=out;self._last_shared_hidden=out['memory']
-        ids=out['text_ids'].detach().cpu().flatten().tolist()
+        self._record_talk(out['text_ids'])
+        return out['memory'],state
+
+    def _record_talk(self,text_ids):
+        ids=text_ids.detach().cpu().flatten().tolist() if text_ids.numel() else []
         if ids:self._talk_text=(self._talk_text+self._talk_decoder.decode(bytes(ids),final=False))[-512:]
         self.last_talk=dict(ids=ids,text=self._talk_text) if ids else None
-        return out['memory'],state
-    def _forecast(self,state,count):
+
+    def finish_live_talk(self):
+        # Finish this tick's text on the model owner after action publication.
+        out=self._last_out
+        if not self.generate_talk or not self.max_talk_bytes or out is None or out['text_emitted']:return
+        state=out['state']
+        previous=state['previous_text']
+        valid=torch.ones_like(previous[:,0],dtype=torch.bool)
+        logits,ids,text_state=self.core.text.readout_chunk(out['readout_memory'],previous,state['text_out'],valid,
+            count=self.core.text_chunk_bytes,use_cuda_graph=self.core.use_cuda_graph)
+        state.update(text_out=text_state,previous_text=ids[:,-1:])
+        out.update(text_logits=logits,text_ids=ids,text_emitted=True)
+        self._record_talk(ids)
+    def _forecast(self,state,count,*,start_index=None,motion_carry=(0.,0.),stop_at_boundary=False):
+        if stop_at_boundary:
+            self.boundary_releases = None
+        first = self.first_action_index if start_index is None else start_index
+        if first >= count:
+            return [], [], ()
         # Readouts branch from actual input state; speculative output never commits itself.
         out=self._last_out;hand=out['state']['action'];prediction=out['action'];rows=[];states=[];steps=[]
+        if self.state_recipe=='observed-state-v2':
+            state=replace(state,last_executed=(0.,0.,0.))
         local=ActionStateV2(**vars(state));motion=MotionSpec(**vars(self.motion))
         pending=local.pending_tap;sample_supported=local.supported
+        cursor = (client_pixel_position(local.cursor_uv, local.width, local.height)
+                  if local.profile == 'ui_client_px' and local.cursor_position_valid else None)
         executor=create_executor(motion=motion,state=replace(local,pending_tap=(False,)*112),allowed=tuple(a and not b for a,b in zip(local.supported,pending)),lease_until_ms=1000)
-        for i in range(count):
-            rows.append(prediction);states.append(state)
+        # The first readout branches from the actual state at the first
+        # executable deadline. A guaranteed-expired prefix never advances it.
+        for i in range(first, count):
             step=self.action.materialize(prediction,[state],motion=self.motion)[0].steps[0]
-            steps.append(replace(ActionStepV2(**vars(step)),step_id=str(i),offset_ms=i*50))
+            raw_step = replace(ActionStepV2(**vars(step)), step_id=str(i), offset_ms=i*50)
+            preview_step = replace(raw_step, offset_ms=0)
+            executed = preview_step
+            if cursor is not None and (step.dx or step.dy):
+                delta, next_carry = quantize_motion((step.dx, step.dy), motion_carry)
+                try:
+                    cursor = client_pixel_target(cursor, delta, local.width, local.height)
+                except ActionConflict:
+                    if stop_at_boundary:
+                        self.boundary_releases = tuple(i for i, command in enumerate(raw_step.commands)
+                                                       if command == 2 and state.owned[i])
+                        break
+                    # Training keeps every readout, with no synthetic effects
+                    # from a rejected step.
+                    preview_step = executed = ActionStepV2(preview_step.step_id, 0, kind='PAD')
+                else:
+                    motion_carry = next_carry
+                    executed = replace(preview_step, dx=delta[0], dy=delta[1])
+            rows.append(prediction);states.append(state);steps.append(raw_step)
             if i+1==count:break
             now=executor.now_ms
-            chunk=ActionChunkV2('preview', (replace(steps[-1],offset_ms=0),),1,profile=local.profile,motion=motion,capabilities=local.supported,start_ms=now,available_at_ms=now)
+            chunk=ActionChunkV2('preview', (preview_step,),1,profile=local.profile,motion=motion,capabilities=local.supported,start_ms=now,available_at_ms=now)
             executor.submit(chunk);executor.advance(now+50)
-            uv=local.cursor_uv
-            if local.profile=='ui_client_px' and local.cursor_position_valid:
-                uv=(max(0.,min(1.,uv[0]+step.dx/max(1,local.width-1))),max(0.,min(1.,uv[1]+step.dy/max(1,local.height-1))))
-            local=executor.snapshot(cursor_uv=uv,cursor_visible=local.cursor_visible,cursor_position_valid=local.cursor_position_valid,width=local.width,height=local.height,cursor_kind='predicted',last_executed=(step.dx,step.dy,step.wheel_y))
+            uv = local.cursor_uv if cursor is None else (cursor[0] / max(1, local.width-1), cursor[1] / max(1, local.height-1))
+            local=executor.snapshot(cursor_uv=uv,cursor_visible=local.cursor_visible,cursor_position_valid=local.cursor_position_valid,width=local.width,height=local.height,cursor_kind='predicted',last_executed=(executed.dx,executed.dy,executed.wheel_y))
             local=replace(local,pending_tap=tuple(a or b for a,b in zip(local.pending_tap,pending)),supported=sample_supported)
             state=HState(**vars(local))
             forecast_state=state
@@ -1338,29 +1616,67 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
                 v=prediction['pen_values'][0].detach().cpu().tolist()
                 pen=PenValues(*v[:4],*(bool(x) for x in v[4:]))
                 forecast_state=PenActionState(state,pen,self.action.pen_capabilities)
-            prediction=self.action(out['readout_memory'],[forecast_state],[HStep(**vars(step))],hand,use_cuda_graph=self.core.use_cuda_graph)
+            prediction=self.action(out['readout_memory'],[forecast_state],[HStep(**vars(executed))],hand,use_cuda_graph=self.core.use_cuda_graph)
             hand=prediction['state']
         return rows,states,tuple(steps)
     def loss(self,sample):
         if not self.pen_enabled and any(any(m) for m in sample.get('pen_label_mask',())):raise ValueError('pen labels require pen_enabled policy')
-        self.features(sample);targets=sample['target_steps'];rows,_,_=self._forecast(HState(**vars(sample['state'])),min(self.horizon,len(targets)))
         caps=sample.get('training_capabilities')
         if not isinstance(caps,tuple) or len(caps)!=112 or any(type(v) is not bool for v in caps):raise ValueError('explicit training capabilities required')
+        if self.deployment_contract is not None and caps!=self.deployment_contract.capability_limits:
+            raise ValueError('training capabilities must equal deployment capability limits')
         if sample.get('motion') is None or vars(sample['motion'])!=vars(self.motion):raise ValueError('training MotionSpec mismatch')
+        # Dataset state carries no execution authority. Simulate the declared
+        # device inside this loss, preserving observed held/unknown ownership.
+        rollout_state=replace(sample['state'],supported=caps)
+        self.features(dict(sample,state=rollout_state))
+        targets=sample['target_steps']
+        count = min(self.horizon, len(targets))
+        first = min(count, max(self.first_action_index, sample.get('first_executable_action', 0)))
+        rows, states, _ = self._forecast(HState(**vars(rollout_state)), count, start_index=first)
+        active = [(i, row, targets[i], state)
+                  for i, (row, state) in enumerate(zip(rows, states, strict=True), first)
+                  if sample['action_loss_mask'][i]]
         losses=[]
-        for i,row in enumerate(rows):
-            if not sample['action_loss_mask'][i]:continue
-            target=targets[i];dev=row['motion'].device
-            if target.text is not None or abs(target.dx)>self.motion.axis_range[0] or abs(target.dy)>self.motion.axis_range[1]:raise ValueError('action-v3 target outside supported motion/text contract')
-            xy=torch.tensor([[target.dx,target.dy]],device=dev)
+        if active:
+            dev = active[0][1]['motion'].device
+            for _, _, target, _ in active:
+                if target.text is not None or abs(target.dx)>self.motion.axis_range[0] or abs(target.dy)>self.motion.axis_range[1]:raise ValueError('action-v3 target outside supported motion/text contract')
+            points = [(target.dx, target.dy) for _, _, target, _ in active]
+            integer_points = [type(x) is int and type(y) is int for x, y in points]
+            # Preserve the old per-step dtype when integer and float points are mixed.
+            packed_xy = (torch.tensor(points, device=dev)
+                         if all(integer_points) or not any(integer_points) else None)
+            actions = np.asarray([(*target.commands, target.wheel_y + 1)
+                                  for _, _, target, _ in active], dtype=np.int64)
+            packed_actions = torch.as_tensor(actions, device=dev)
+            button_targets, wheel_targets = packed_actions[:, :112], packed_actions[:, 112]
+            observed = np.asarray([sample['channel_label_mask'][i] for i, _, _, _ in active])
+            held = np.asarray([state.held for _, _, _, state in active])
+            owned = np.asarray([state.owned for _, _, _, state in active])
+            # UP on a foreign hold fails executor preflight. Keep all other
+            # supervision, including a release of a hold acquired by this plan.
+            foreign_release = (actions[:, :112] == 2) & held & ~owned
+            packed_masks = torch.as_tensor(observed & caps & ~foreign_release, device=dev)
+            if len(active) == 1:
+                row = active[0][1]
+                button_logits = row['raw_channel_logits'].reshape(-1, 4)
+                wheel_logits = row['wheel_logits'][:, 0]
+            else:
+                button_logits = torch.cat([row['raw_channel_logits'].reshape(-1, 4)
+                                           for _, row, _, _ in active], dim=0)
+                wheel_logits = torch.cat([row['wheel_logits'][:, 0] for _, row, _, _ in active], dim=0)
+            button_ce = F.cross_entropy(button_logits, button_targets.reshape(-1),
+                                        reduction='none').view_as(button_targets)
+            wheel_ce = F.cross_entropy(wheel_logits, wheel_targets, reduction='none')
+        for j, (i, row, _, _) in enumerate(active):
+            xy = packed_xy[j:j + 1] if packed_xy is not None else torch.tensor([points[j]], device=dev)
             anchor=(xy[:,None]-self.action.anchors[None]).square().sum(-1).argmin(-1)
             hidden=row['hidden'][:,0];residual=self.action.residual_head(torch.cat((hidden,self.action.anchor_embedding(anchor)),-1))
             half=self.action.anchor_half[anchor]
             loss=F.cross_entropy(row['coarse_logits'][:,0],anchor)+F.smooth_l1_loss(residual/half,(xy-self.action.anchors[anchor])/half)
-            labels=torch.tensor(target.commands,device=dev).view(1,112)
-            mask=torch.tensor(sample['channel_label_mask'][i],device=dev)&torch.tensor(caps,device=dev)
-            ce=F.cross_entropy(row['raw_channel_logits'].reshape(-1,4),labels.flatten(),reduction='none')
-            loss=loss+(ce*mask).sum()/mask.sum().clamp_min(1)+F.cross_entropy(row['wheel_logits'][:,0],torch.tensor([target.wheel_y+1],device=dev))
+            mask = packed_masks[j]
+            loss=loss+(button_ce[j]*mask).sum()/mask.sum().clamp_min(1)+wheel_ce[j]
             if self.pen_enabled and 'pen_target_steps' in sample:
                 from hnets.action_pen import pen_loss
                 from hnets.action_devices import PenValues
@@ -1370,16 +1686,45 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         loss=torch.stack(losses).mean() if losses else self._last_out['action']['raw_channel_logits'].sum()*0
         return dict(loss=loss,action_loss=loss,central_hidden=self._last_out['memory'])
     @torch.no_grad()
-    def predict_chunk(self,sample,*,commit_prefix=None,generate_talk=None,**kwargs):
+    def predict_chunk(self,sample,*,commit_prefix=None,generate_talk=None,defer_talk=False,**kwargs):
         count=self.horizon if commit_prefix is None else commit_prefix
         if type(count) is not int or not 1<=count<=self.horizon:raise ValueError('invalid prefix')
-        self.features(sample);rows,_,steps=self._forecast(HState(**vars(sample['state'])),count)
+        self.features(sample, defer_talk=defer_talk)
+        state = HState(**vars(sample['state']))
+        first = min(self.first_action_index, count)
+        self.forecast_start_index = None
+        self.forecast_checked_ns = None
+        self.boundary_releases = None
+        forecast_options = {'motion_carry': sample['motion_carry']} if 'motion_carry' in sample else {}
+        lead_ns = sample.get('suffix_plan_lead_ns') if self.first_action_index else None
+        if lead_ns is None:
+            rows, _, steps = self._forecast(state, count, **forecast_options)
+        else:
+            anchor = sample['capture_decision_ns']
+            first = min(count, max(first, first_due_index(anchor, time.monotonic_ns(), lead_ns)))
+            while True:
+                rows, _, steps = self._forecast(state, count, start_index=first, stop_at_boundary=True,
+                                                 **forecast_options)
+                checked_ns = time.monotonic_ns()
+                next_first = min(count, first_due_index(anchor, checked_ns, lead_ns))
+                if next_first <= first:
+                    self.forecast_checked_ns = checked_ns
+                    break
+                # Features are unchanged. Restart the hand from the observed state.
+                first = next_first
+            self.forecast_start_index = first
+            if first < count:
+                if not steps:
+                    return None
+                count = first + len(steps)
+        steps = tuple(ActionStepV2(str(i), i * 50) for i in range(first)) + steps
         chunk=ActionChunkV2('platon-'+str(sample['decision_ns']),steps,count,profile=self.input_profile,motion=MotionSpec(**vars(self.motion)),capabilities=sample['state'].supported)
         if not self.pen_enabled:return chunk
         from ..device_actions import PenActionChunk
         from ..core.action_devices import PenValues
         values=[r['pen_values'][0].detach().cpu().tolist() for r in rows]
-        return PenActionChunk(**dict(vars(chunk),schema='kbm-pen-v1',pen_steps=tuple(PenValues(*v[:4],*(bool(x) for x in v[4:])) for v in values),pen_capabilities=self.action.pen_capabilities))
+        pen_steps = (PenValues(),) * first + tuple(PenValues(*v[:4], *(bool(x) for x in v[4:])) for v in values)
+        return PenActionChunk(**dict(vars(chunk),schema='kbm-pen-v1',pen_steps=pen_steps,pen_capabilities=self.action.pen_capabilities))
     @torch.no_grad()
     def prewarm(self,sample,*,steps=2):
         if self.training:raise ValueError('eval prewarm required')
@@ -1390,7 +1735,13 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         self.core.session=MultimodalSession(self.lm,vision_adapter=nn.Identity(),action_model=self.action,enable_platon=False,rolling_window=True,max_center_tokens=original.max_center_tokens,use_cuda_graph=False)
         self._state_bundle=None;self._binding=None;self._decision=None;self._goal=None;self._goal_bytes=[]
         try:
-            for i in range(steps):self.predict_chunk(dict(sample,decision_ns=sample['decision_ns']+i*50_000_000))
+            for i in range(steps):
+                self.predict_chunk(dict(sample, decision_ns=sample['decision_ns']+i*50_000_000,
+                                        _static_clip_content_id=None))
+            if self._accel_active:
+                # Capture the projection-free graph before the realtime ready signal.
+                frame = self._state_bundle['vision'].prev_frame
+                self.vision.encode_stream_step(frame, _static_clip_content_id=-1)
         finally:
             if self._accel_active:
                 original.graph_runner=self.core.session.graph_runner;original._auto_cuda_graph=True
@@ -1399,7 +1750,12 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
             self._talk_decoder.setstate(decoder)
     def checkpoint_metadata(self,training_capabilities):
         value=super().checkpoint_metadata(training_capabilities)
-        recipe=dict(version='platon-runtime-v1',geometry=list(self.frame_size),spatial='aspect-letterbox-448x768-v1',goal='source-tags-v1',instruction='ttl-version-v1',state='confirmed-prior-step-v1',phase='observation-future-suffix-v1',submission_lead_ns=35_000_000)
+        if self._record_frozen_lm_binding and self.frozen_lm_sha256 is not None:
+            value['frozen_lm_sha256']=self.frozen_lm_sha256
+        recipe=dict(version='platon-runtime-v1',geometry=list(self.frame_size),spatial='aspect-letterbox-448x768-v1',goal='source-tags-v1',instruction='ttl-version-v1',state=self.state_recipe,phase='observation-future-suffix-v1',submission_lead_ns=35_000_000)
+        if self.first_action_index:
+            recipe.update(phase='observation-executable-suffix-v2')
+            recipe.pop('submission_lead_ns')
         value.update(model_variant='action-v3',horizon=self.horizon,central_every_n_ticks=self.core.central_every_n_ticks,with_audio=self.core.with_audio,recipe=recipe,
                      recipe_hash=hashlib.sha256(json.dumps(recipe,sort_keys=True,separators=(',',':')).encode()).hexdigest())
         if self.pen_enabled:
@@ -1408,9 +1764,25 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         return value
     def load_policy_checkpoint(self,payload):
         meta=payload.get('metadata') if isinstance(payload,dict) else None
-        if not isinstance(meta,dict) or meta.get('state_recipe')!='confirmed-prior-step-v1':raise ValueError('Platon confirmed-state recipe required')
-        self._load_policy_tensors(self.unpack_policy_checkpoint(payload),mismatch='Platon checkpoint tensor mismatch')
+        state_recipe=meta.get('state_recipe') if isinstance(meta,dict) else None
+        if state_recipe not in ('confirmed-prior-step-v1','observed-state-v2'):raise ValueError('supported Platon state recipe required')
+        recipe = meta.get('recipe')
+        first = int(isinstance(recipe, dict) and recipe.get('phase') == 'observation-executable-suffix-v2')
+        if state_recipe=='observed-state-v2' and not first:
+            raise ValueError('Platon observed-state recipe requires executable suffix')
+        if first and (self.deployment_contract is None or self.deployment_contract.capture_target != 'window_client'
+                      or self.pen_enabled or self.horizon < 2):
+            raise ValueError('Platon executable suffix requires a native keyboard/mouse recipe and two or more slots')
+        original = self.first_action_index,self.state_recipe
+        self.first_action_index,self.state_recipe = first,state_recipe
+        try:
+            self._load_policy_tensors(self.unpack_policy_checkpoint(payload),mismatch='Platon checkpoint tensor mismatch')
+        except Exception:
+            self.first_action_index,self.state_recipe = original
+            raise
         self.training_capabilities=tuple(meta['training_capabilities'])
-        self.successful_updates=meta['successful_updates'];self.artifact_verified=self.deployment_contract is not None and self.successful_updates>0
+        self.successful_updates=meta['successful_updates']
+        self._record_frozen_lm_binding='frozen_lm_sha256' in meta
+        self.artifact_verified=self._record_frozen_lm_binding and self.deployment_contract is not None and self.successful_updates>0
         self.invalidate_policy_runtime()
     def invalidate_policy_runtime(self):self.core.clear_cuda_graphs();self.reset_memory('artifact_change')

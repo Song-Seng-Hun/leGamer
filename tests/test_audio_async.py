@@ -287,7 +287,7 @@ def test_cancel_returns_while_previous_video_is_sealing(tmp_path,monkeypatch,fai
                 assert first not in list_episodes(tmp_path)
             else:
                 assert first in list_episodes(tmp_path) and discard not in list_episodes(tmp_path)
-                assert (tmp_path/'audio'/f'{first}.flac').is_file()
+                assert (tmp_path/'audio'/f'{first}.micref').is_file()
                 assert (tmp_path/'game_audio'/f'{first}.flac').is_file()
                 assert not mic.path.exists() and not games[n].path.exists()
                 assert not list((tmp_path/'.pending').iterdir())

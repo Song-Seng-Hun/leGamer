@@ -1,12 +1,14 @@
 """PySide6 shell. Capture/encoding runs on a separate single I/O owner thread."""
-import ctypes as C,os,math,threading,time
+import ctypes as C,os,math,sys,threading,time
 from ctypes import wintypes as W
 from PySide6.QtCore import Qt,QObject,QThread,QTimer,Signal,Slot,QAbstractNativeEventFilter,QUrl,QMetaObject
 from PySide6.QtGui import QDesktopServices,QFontDatabase,QCursor
 from PySide6.QtWidgets import QApplication,QDialog,QSystemTrayIcon,QWidget
 from .state import SessionController,TrayStatus,InputHudState,SubtitleState,overlays_wanted,recording_folder_name
 from .icons import tray_icon,app_icon
-from .tray_menu import TrayMenu
+from .tray_menu import TrayMenu,WINDOW_FOCUS_WAIT_TEXT
+from ..core.frame_stack import FRAME_PERIOD_NS
+from ..core.runtime_tuning import runtime_tuning
 from .border import CaptureBorder,HoverHold,capture_area,border_label
 from .hud import SubtitleOverlay,dodge_toward
 from .input_hud import InputOverlay
@@ -15,11 +17,14 @@ from .key_capture import KeyCaptureDialog
 from .preview import compose
 from .native import native_allowed,GlobalHotkeys,ReadOnlyInputPreview,SideButtonToggle
 from ..core.schema import TextEvent
+from ..core.vision_geometry import CANVAS_HW
 from ..core.recording_profile import measure,stage
 
 class IoWorker(QObject):
     changed=Signal(object);windows=Signal(object);closed=Signal();target_selected=Signal(str)
-    def __init__(self,controller,*,max_long_side=768,game_name=None,exe_aliases=None,capture_target='monitor'):super().__init__();self.controller=controller;self.max_long_side=max_long_side;self.timer=None;self.recording_period=None;self.prepared=False;self.initial_game_name=game_name;self.initial_exe_aliases=dict(exe_aliases or {});self.initial_capture_target=capture_target;self.next_monitor_prepare=0.
+    def __init__(self,controller,*,max_long_side=768,game_name=None,exe_aliases=None,capture_target='monitor'):
+        super().__init__();self.controller=controller;self.max_long_side=max_long_side;self.timer=None;self.recording_period=None;self.prepared=False;self.initial_game_name=game_name;self.initial_exe_aliases=dict(exe_aliases or {});self.initial_capture_target=capture_target;self.next_monitor_prepare=0.
+        self.prewarm_interval_s=runtime_tuning().capture_prewarm_interval_ms/1000
     @Slot()
     def initialize(self):
         from ..capture.backend import Win32Backend
@@ -27,16 +32,21 @@ class IoWorker(QObject):
             from ..capture.monitor import MonitorBackend
             self.controller.set_game_name(self.initial_game_name);self.controller.set_exe_aliases(self.initial_exe_aliases)
             self.controller.backend=Win32Backend(max_long_side=self.max_long_side);self.controller.monitor_backend=MonitorBackend(max_long_side=self.max_long_side)
-            if self.max_long_side==768:
+            if self.max_long_side==max(CANVAS_HW):
                 from ..capture.modern import ModernCaptureBackend
-                self.controller.backend=ModernCaptureBackend(Win32Backend(frame_size=(448,768)))
-                self.controller.monitor_backend=ModernCaptureBackend(MonitorBackend(frame_size=(448,768)),target_kind='monitor')
+                self.controller.backend=ModernCaptureBackend(Win32Backend(frame_size=CANVAS_HW))
+                self.controller.monitor_backend=ModernCaptureBackend(MonitorBackend(frame_size=CANVAS_HW),target_kind='monitor')
             from .session import prepare_recording_runtime
             prepare_recording_runtime();self.prepared=True
+            if isinstance(self.controller,SessionController):
+                from .recording_storage import MIB,pending_capture_usage
+                count,size=pending_capture_usage(self.controller.output_dir)
+                if count:
+                    self.controller.pending_capture_notice=f'시작 시 발견한 미완료 영상 {count}개 · 원본 {size/MIB:.1f} MiB'
             from .monitor_tracking import MonitorTrackingProbe
             self.controller.monitor_tracking_probe=MonitorTrackingProbe()
             if self.initial_capture_target=='active_window':self.controller.select_active_window()
-            self.timer=QTimer(self);self.timer.setTimerType(Qt.PreciseTimer);self.timer.timeout.connect(self.tick);self.timer.start(50)
+            self.timer=QTimer(self);self.timer.setTimerType(Qt.PreciseTimer);self.timer.timeout.connect(self.tick);self.timer.start(FRAME_PERIOD_NS//1_000_000)
         except Exception as e:self.controller.status=TrayStatus.ERROR;self.controller.error=str(e)
         self.publish_state()
     def recording_timer(self,active):
@@ -59,16 +69,21 @@ class IoWorker(QObject):
             try:self.controller.poll()
             except Exception as error:self.controller.status=TrayStatus.ERROR;self.controller.error=str(error)
         with measure('publish_state'):self.publish_state()
-        backend=getattr(self.controller,'monitor_backend',None)
         now=time.monotonic()
         if (self.prepared and isinstance(self.controller,SessionController)
                 and self.controller.status==TrayStatus.IDLE and self.controller.session is None
-                and not self.controller.stop_requested.is_set()
-                and now>=self.next_monitor_prepare and hasattr(backend,'prepare_idle_monitor')
-                and not (os.environ.get('LEGAMER_CAPTURE_PROFILE')=='1'
-                         and os.environ.get('LEGAMER_PROFILE_COLD_DXGI')=='1')):
-            self.next_monitor_prepare=now+1.
-            backend.prepare_idle_monitor()
+                and not self.controller.stop_requested.is_set() and now>=self.next_monitor_prepare):
+            controller=self.controller
+            if controller.uses_monitor_video():
+                backend=controller.monitor_backend
+                if hasattr(backend,'prepare_idle_monitor') and not (os.environ.get('LEGAMER_CAPTURE_PROFILE')=='1'
+                        and os.environ.get('LEGAMER_PROFILE_COLD_DXGI')=='1'):
+                    self.next_monitor_prepare=now+self.prewarm_interval_s
+                    backend.prepare_idle_monitor()
+            elif controller.target_kind=='active_window' and hasattr(controller.backend,'prepare_idle_window'):
+                self.next_monitor_prepare=now+self.prewarm_interval_s
+                candidate=controller._follow_foreground()
+                controller.backend.prepare_idle_window(candidate.state if candidate is not None else None)
 
     @Slot(str,object)
     def command(self,name,value):
@@ -80,6 +95,8 @@ class IoWorker(QObject):
             if name=='display_changed':
                 invalidate=getattr(self.controller.monitor_backend,'invalidate_idle_monitor',None)
                 if invalidate is not None:invalidate()
+                invalidate_window=getattr(getattr(self.controller,'backend',None),'invalidate_idle_window',None)
+                if invalidate_window is not None:invalidate_window()
                 self.next_monitor_prepare=time.monotonic()+.75
             elif name=='pick':self.windows.emit([w for w in self.controller.list_windows() if w['pid']!=os.getpid() and w['client_rect'][0]>=2 and w['client_rect'][1]>=2])
             elif name=='select':self.controller.select_target(int(value));self.target_selected.emit('active_window')
@@ -105,6 +122,9 @@ class IoWorker(QObject):
             elif name=='mark_mistake':self.controller.mark_feedback(-1.,event_tag='mistake')
             elif name=='quit':
                 if self.shutdown():self.closed.emit();return
+            if name in ('select','monitor'):
+                invalidate_window=getattr(getattr(self.controller,'backend',None),'invalidate_idle_window',None)
+                if invalidate_window is not None:invalidate_window()
         except Exception as e:self.controller.status=TrayStatus.ERROR;self.controller.error=str(e)
         self.publish_state()
         if cancel_profile is not None:
@@ -144,7 +164,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
 class TrayApp(QObject):
     command=Signal(str,object);ffmpeg_found=Signal(bool,str)
     phone_toggle=Signal()   # emitted from phone-remote handler threads; queued onto the GUI thread's toggle_record
-    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=768,auto_game_dir=True,auto_game_delay_s=0.0,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=True,observer_factory=None,game_name=None,action_format='action-v1',motion=None,live_subtitles=True,live_subtitle_model=None):
+    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=max(CANVAS_HW),auto_game_dir=True,auto_game_delay_s=None,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,feedback_bridge_port=None,record_audio=False,audio_source_factory=None,capture_input=True,observer_factory=None,game_name=None,action_format='action-v1',motion=None,live_subtitles=True,live_subtitle_model=None):
         super().__init__();self.application=QApplication.instance();self.application.setQuitOnLastWindowClosed(False)
         # The Windows offscreen plugin has no system font database. Register
         # installed fonts so exported verification images include real text.
@@ -175,20 +195,21 @@ class TrayApp(QObject):
         # Demo never writes preferences to disk; normal mode keeps them outside the dataset root.
         self.prefs_path=None if demo else (prefs_path or default_prefs_path());self.prefs_error=''
         demo_prefs=RecordingPrefs(SystemAudioMode.ON,MicMode.TEXT_ONLY,WebcamMode.FACE_RIG_ONLY)  # shows every badge kind
-        try:self.prefs=RecordingPrefs.load(self.prefs_path) if self.prefs_path else demo_prefs
-        except (OSError,ValueError) as error:self.prefs=RecordingPrefs();self.prefs_error=f'기록 설정 파일을 읽지 못해 기본값 사용: {error}'
+        default_target='active_window' if action_format=='action-v2' else 'monitor'
+        try:self.prefs=RecordingPrefs.load(self.prefs_path,default_capture_target=default_target) if self.prefs_path else demo_prefs
+        except (OSError,ValueError) as error:self.prefs=RecordingPrefs(capture_target=default_target);self.prefs_error=f'기록 설정 파일을 읽지 못해 기본값 사용: {error}'
         if self.game_name_override:
             self.prefs.remember_game_name(self.game_name_override);self.save_prefs()
-        self.state['target_kind']='monitor';self.state['tracking_mode']=self.prefs.capture_target
+        self.state['target_kind']=self.prefs.capture_target if action_format=='action-v2' else 'monitor';self.state['tracking_mode']=self.prefs.capture_target
         actions={name:(lambda checked=False,n=name:self.action(n)) for name in ('record','pick','monitor','active_window','folder','power')}
-        self.menu=TrayMenu({**actions,'toggle':self.toggle_record,'settings':self.open_settings})
+        self.menu=TrayMenu({**actions,'toggle':self.toggle_record,'settings':self.open_settings},window_capture=action_format=='action-v2')
         self.menu.selected.connect(lambda hwnd:self.action('select',hwnd));self.menu.aboutToShow.connect(self.refresh_menu_qr)
         # Left click toggles recording/save; right click opens the native context menu.
         self.tray=QSystemTrayIcon(tray_icon('idle'),self);self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(lambda why:self.toggle_record() if why==QSystemTrayIcon.Trigger else None)
         if QSystemTrayIcon.isSystemTrayAvailable():self.tray.show()
         self.icon_rect=self.tray.geometry;self.cursor_pos=QCursor.pos   # hover sources for the capture-area border (tests swap these)
-        self.preview_timer=QTimer(self);self.preview_timer.timeout.connect(self.preview_tick);self.preview_timer.start(20)
+        self.preview_timer=QTimer(self);self.preview_timer.timeout.connect(self.preview_tick);self.preview_timer.start(runtime_tuning().preview_poll_ms)
         if demo:
             self.demo_count=0;self.demo_timer=QTimer(self);self.demo_timer.timeout.connect(self.demo_tick);self.demo_timer.start(600)
             self.state.update(status='recording',target=1,target_pid=0,active=True);self.demo_tick()
@@ -198,7 +219,15 @@ class TrayApp(QObject):
             from ..capture.monitor import MonitorBackend
             self.preview=ReadOnlyInputPreview(Win32Backend());self.side_button=SideButtonToggle(self.preview.api)
             self.monitor_preview=ReadOnlyInputPreview(MonitorBackend(),self.preview.api)
-            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=feedback_bridge,record_audio=self.cli_record_audio or self.prefs.mic!=MicMode.OFF,audio_source_factory=audio_source_factory,capture_input=capture_input,observer_factory=observer_factory,action_format=action_format,record_game_audio=self.prefs.system_audio==SystemAudioMode.ON,motion=motion,sound_player=self.play_cue,live_subtitles=live_subtitles,live_subtitle_model=live_subtitle_model);self.worker=IoWorker(self.controller,max_long_side=max_long_side,game_name=self.game_name_override,exe_aliases=self.prefs.exe_aliases,capture_target=self.prefs.capture_target);self.thread=QThread(self)
+            port = self.prefs.effective_feedback_bridge_port(feedback_bridge_port)
+            if self.feedback_bridge is None and port is not None:
+                from ..runtime.feedback_bridge import ANTI_CHEAT_NOTICE, LoopbackFeedbackBridge
+                print(ANTI_CHEAT_NOTICE, file=sys.stderr)
+                try:
+                    self.feedback_bridge = LoopbackFeedbackBridge(port=port)
+                except OSError as error:
+                    self.prefs_error = f'피드백 브리지 시작 실패: {error}'
+            self.controller=SessionController(output_dir,auto_game_dir=auto_game_dir,auto_game_delay_s=auto_game_delay_s,feedback_bridge=self.feedback_bridge,record_audio=self.cli_record_audio or self.prefs.mic!=MicMode.OFF,audio_source_factory=audio_source_factory,capture_input=capture_input,observer_factory=observer_factory,action_format=action_format,record_game_audio=self.prefs.system_audio==SystemAudioMode.ON,motion=motion,sound_player=self.play_cue,live_subtitles=live_subtitles,live_subtitle_model=live_subtitle_model);self.worker=IoWorker(self.controller,max_long_side=max_long_side,game_name=self.game_name_override,exe_aliases=self.prefs.exe_aliases,capture_target=self.prefs.capture_target);self.thread=QThread(self)
             self.worker.moveToThread(self.thread);self.thread.started.connect(self.worker.initialize);self.worker.target_selected.connect(self.capture_target_selected)
             self.command.connect(self.worker.command,Qt.QueuedConnection);self.worker.changed.connect(self.apply_state);self.worker.windows.connect(lambda rows:self.menu.set_windows(rows,self.state.get('target')))
             self.worker.closed.connect(self.finish_quit);self.thread.start()
@@ -243,6 +272,7 @@ class TrayApp(QObject):
             dialog.exe_alias_removed.connect(self.remove_exe_alias);dialog.folder_requested.connect(lambda:self.action('folder'))
             dialog.phone_remote_chosen.connect(self.set_phone_remote);dialog.phone_token_requested.connect(self.rotate_phone_token)
             dialog.sound_cues_chosen.connect(self.set_sound_cues)
+            dialog.feedback_port_chosen.connect(self.set_feedback_bridge_port)
         if self.phone is not None:self.phone.refresh_ip()   # the PC may have changed networks since the server started
         if self.ffmpeg_probe is None:   # ffmpeg -version/-encoders can take seconds; never block hotkeys on it
             self.ffmpeg_probe=threading.Thread(target=lambda:self.ffmpeg_found.emit(*self.find_ffmpeg()),name='ffmpeg-probe',daemon=True);self.ffmpeg_probe.start()
@@ -303,6 +333,11 @@ class TrayApp(QObject):
         """SessionController's sound player, called on the I/O thread; reads the switch at call time so a settings change applies at once."""
         from .sound_cues import play
         return play(name,enabled=self.prefs.sound_cues,demo=self.demo)
+    def set_feedback_bridge_port(self,port):
+        self.prefs.set_feedback_bridge_port(port)
+        self.save_prefs()
+        self.refresh_settings()
+
     def set_sound_cues(self,on):
         self.prefs.set_sound_cues(on);self.save_prefs();self.apply_state(self.state)
     def refresh_menu_qr(self):
@@ -351,9 +386,9 @@ class TrayApp(QObject):
         if name in ('monitor','active_window','select') and self.state.get('active'):return
         if self.demo:
             if name=='pick':self.menu.set_windows([dict(hwnd=1,title='데모 창 · 실제 녹화 없음',pid=0)],self.state['target'])
-            elif name=='select':self.state.update(target=value,target_kind='monitor',tracking_mode='window',tracking_target=value,tracked_target_label=None)
+            elif name=='select':self.state.update(target=value,target_kind='window' if self.action_format=='action-v2' else 'monitor',tracking_mode='window',tracking_target=value,tracked_target_label=None)
             elif name=='monitor':self.state.update(target=None,target_kind='monitor',tracking_mode='monitor',tracking_target=None,tracked_target_label=None)
-            elif name=='active_window':self.state.update(target=None,target_kind='monitor',tracking_mode='active_window',tracking_target=None,tracked_target_label='추적 창 없음')
+            elif name=='active_window':self.state.update(target=None,target_kind='active_window' if self.action_format=='action-v2' else 'monitor',tracking_mode='active_window',tracking_target=None,tracked_target_label=None if self.action_format=='action-v2' else '추적 창 없음')
             elif name=='record':self.state.update(status='recording',active=True,emergency=False)
             elif name in ('save','cancel'):self.state.update(status='idle',active=False,emergency=False);self.inputs.clear();self.subtitle.clear()
             elif name=='stop':self.state.update(status='paused_focus',active=True,emergency=True);self.inputs.clear()
@@ -378,7 +413,8 @@ class TrayApp(QObject):
         if status==TrayStatus.ERROR:self.closing=False
         self.menu.phone_url=self.phone.url() if self.phone is not None else ''
         self.menu.set_state(self.state);self.tray.setIcon(tray_icon('idle' if self._saving else status.value))
-        tip=f"{'데모 · 녹화 없음' if self.demo else status.value} · 세그먼트 {state.get('segment_count',0)} · 드롭 {state.get('drop_count',0)}"
+        status_text=WINDOW_FOCUS_WAIT_TEXT if state.get('waiting_for_window_focus') else status.value
+        tip=f"{'데모 · 녹화 없음' if self.demo else status_text} · 세그먼트 {state.get('segment_count',0)} · 드롭 {state.get('drop_count',0)}"
         if state.get('tracked_target_label'):tip=state['tracked_target_label']+' · '+tip
         if state.get('audio_finalize_notice') and status!=TrayStatus.ERROR:tip=state['audio_finalize_notice']+'\n'+tip
         if state.get('pending_audio_jobs'):tip+=f" · 오디오 저장 중 ({state['pending_audio_jobs']}건)"
@@ -407,6 +443,14 @@ class TrayApp(QObject):
             tip+=' · 검은 화면 감지: 캡처 경로를 확인하세요'
             if not getattr(self,'black_warned',False):self.tray.showMessage('leGamer','검은 화면이 계속됩니다. 전체 화면에서는 테두리가 안 보일 수 있어요.',QSystemTrayIcon.Warning,5000);QApplication.beep()
         self.black_warned=bool(state.get('black_frame_active'))
+        storage_level=state.get('storage_level','')
+        if state.get('pending_capture_notice'):
+            tip=state['pending_capture_notice']+'\n'+tip
+        if state.get('storage_notice'):
+            tip=state['storage_notice']+'\n'+tip
+            if storage_level!=getattr(self,'storage_notice_level',''):
+                self.tray.showMessage('leGamer',state['storage_notice'],QSystemTrayIcon.Warning,5000)
+        self.storage_notice_level=storage_level
         if self._saving:tip='저장 중… · '+tip;self.border.hide()
         self.tray.setToolTip(tip)
         if overlays_wanted(self.state):

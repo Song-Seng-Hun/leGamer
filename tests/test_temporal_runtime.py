@@ -12,6 +12,33 @@ from legamer.dataset.window import ObservationAssembler,LeGamerWindowDataset
 from legamer.runtime.async_pipeline import AsyncPipeline,AsyncConfig,BackendSpec,SharedLatest
 
 
+@pytest.mark.parametrize('frame_size', [(448, 768), (256, 256)])
+def test_builtin_backends_use_runtime_canvas_from_default_or_legacy_recipe(frame_size):
+    from legamer.core.deployment import DeploymentContract
+    from legamer.runtime.async_backends import HNetPolicyBackend, WindowCaptureSource
+
+    height,width=frame_size
+    if frame_size==(448,768):
+        assert DeploymentContract().frame_size==frame_size
+        config=AsyncConfig()
+    else:
+        legacy=DeploymentContract(frame_size=frame_size,spatial_recipe='full-target-bilinear-square-v1')
+        config=AsyncConfig(deployment_contract=legacy.to_dict())
+        with pytest.raises(ValueError,match='spatial recipe mismatch'):
+            AsyncConfig(deployment_contract=legacy.to_dict(),width=768)
+    assert (config.height,config.width)==frame_size
+    runtime=AsyncPipeline(BackendSpec(WindowCaptureSource),
+                          BackendSpec(HNetPolicyBackend,dict(action_format='action-v2')),
+                          BackendSpec(FakeActuator),config=config)
+    try:
+        assert runtime.slots[0].frame_shape==(3,height,width)
+        assert runtime.specs['capture'].kwargs['frame_size']==frame_size
+        assert runtime.specs['model'].kwargs['frame_size']==frame_size
+    finally:
+        runtime.stop()
+
+
+
 class FakeCapture:
     def __init__(self,age_ms=0):
         assert 'torch' not in sys.modules
@@ -23,7 +50,7 @@ class FakeCapture:
 
 
 class FakePolicy:
-    accepts_reused_clip = True
+    accepts_borrowed_clip = True
 
     def __init__(self,delay=.13,crash='',stall_after=0):self.delay=delay;self.crash=crash;self.stall_after=stall_after;self.calls=0;self.warmed=False
     def prewarm(self,sample):
@@ -82,15 +109,32 @@ class FakeActuator:
         return not self.driver.owned
 
 
-def test_temporal_padding_bounded_ring_and_irregular_no_future():
-    ring=RecentFrameStack();rows=[];images={};assembler=ObservationAssembler(frame_stack=4)
+@pytest.mark.parametrize('latest_tail', (False, True))
+def test_temporal_padding_bounded_ring_and_irregular_no_future(latest_tail):
+    ring=RecentFrameStack(latest_tail=latest_tail);rows=[];images={};assembler=ObservationAssembler(frame_stack=4,latest_tail=latest_tail)
     for i,at in enumerate((0,20,51,80,120,151,180,249)):
         at*=1_000_000;image=np.full((3,8,8),i,np.uint8);fid=f'f{i}'
-        rows.append(FrameRecord(fid,'ep','screen',i,at,at,'v'));images[fid]=image
-        live=ring.push(image,capture_ns=at,available_ns=at,frame_seq=i,frame_id=fid,target_version='v')
+        capture = max(0, at - 2_000_000)
+        version = 'v1' if i < 5 else 'v2'
+        rows.append(FrameRecord(fid,'ep','screen',i,capture,at,version));images[fid]=image
+        live=ring.push(image,capture_ns=capture,available_ns=at,frame_seq=i,frame_id=fid,target_version=version)
         offline=assembler.assemble('ep',at,rows,images.__getitem__)
-        assert live['frame_ids']==offline['frame_ids'] and np.array_equal(live['images'],offline['images'])
-        assert live['frame_sample_ns']==offline['frame_sample_ns']
+        assert offline.keys() - {'episode_id', 'goal_text', 'state'} == live.keys()
+        for key, value in live.items():
+            if isinstance(value, np.ndarray):
+                np.testing.assert_array_equal(offline[key], value, strict=True)
+            else:
+                assert offline[key] == value
+        assert live['target_version'] == version
+        if latest_tail:
+            assert live['frame_ids'][-1] == fid
+            assert live['frame_sample_ns'][-1] == at
+            baseline=ObservationAssembler(frame_stack=4).assemble('ep',at,rows,images.__getitem__)
+            assert live['frame_ids'][:-1] == baseline['frame_ids'][:-1]
+            np.testing.assert_array_equal(live['images'][:-1],baseline['images'][:-1])
+        if i in (0, 5):
+            assert live['frame_ids'] == (fid,)*4
+            assert live['frame_pad_mask'].tolist() == [True, True, True, False]
         assert all(a<=t<=at for a,t in zip(live['frame_available_ns'],live['frame_sample_ns']))
         assert len(ring.slots)==4
         assert np.diff(live['frame_requested_ns']).tolist()==[FRAME_PERIOD_NS]*3
@@ -99,6 +143,137 @@ def test_temporal_padding_bounded_ring_and_irregular_no_future():
         clip=regular.push(np.full((3,2,2),i,np.uint8),capture_ns=i*FRAME_PERIOD_NS,available_ns=i*FRAME_PERIOD_NS,frame_seq=i)
         assert clip['images'][:,0,0,0].tolist()==[0]*(4-i)+list(range(1,i+1))
     with pytest.raises(ValueError):assembler.assemble('ep',0,[FrameRecord('future','ep','screen',0,1,1,'v')],images.__getitem__)
+
+
+def test_latency_replay_keeps_latest_causal_observation_and_masks_expired_slots():
+    from legamer.core.action_timing import LatencyReplay
+    from legamer.core.action_v2 import ActionChunkV2, ActionStepV2
+    from legamer.runtime.chunk_runner import plan_phase
+
+    ms = 1_000_000
+    observations = [(0, 0, 0, False), (1, 20*ms, 20*ms, False),
+                    (2, 50*ms, 50*ms, False), (3, 61*ms, 61*ms, False),
+                    (4, 120*ms, 120*ms, True), (5, 410*ms, 0, False)]
+    schedule = dict(LatencyReplay(65, 65).select(observations, 4))
+    assert schedule == {0:2, 3:2, 4:2, 5:4}
+    plan = ActionChunkV2('test', tuple(ActionStepV2(str(i), i*50) for i in range(4)), 4)
+    assert plan_phase(plan, 61*ms, 130*ms, timing_policy='live_suffix', action_anchor_ns=61*ms)[0] == schedule[3]
+    with pytest.raises(ValueError, match='stale_observation'):
+        plan_phase(plan, 0, 475*ms, timing_policy='live_suffix', action_anchor_ns=410*ms)
+    with pytest.raises(ValueError, match='1..400ms'):
+        LatencyReplay(True, 65)
+
+
+def test_latency_replay_validates_only_latest_read_publication():
+    from legamer.core.action_timing import LatencyReplay
+
+    ms = 1_000_000
+    observations = [(i, at*ms, at*ms, False)
+                    for i, at in enumerate((0, 20, 45, 80, 88, 100))]
+    replay = LatencyReplay(65, 65)
+    arrivals = list(replay.arrivals(observations, 4, unavailable_ticks={2, 4}))
+    # At 65 ms invalid frame 2 overwrites valid frame 1 and takes no model
+    # time. Frame 4 is overwritten before a read and introduces no reset.
+    assert arrivals == [(0, 0, 65*ms, 2, False),
+                        (3, 80*ms, 145*ms, 2, True),
+                        (5, 100*ms, 210*ms, 3, False)]
+
+
+def test_latency_replay_drops_shifted_phase_without_replacing_the_previous_plan():
+    from legamer.core.action_timing import LatencyReplay
+
+    ms = 1_000_000
+    rows = [(0, 0, 0, False), (1, 22*ms, 22*ms, False), (2, 115*ms, 115*ms, False)]
+    previous = LatencyReplay(40, 18)
+    replay = LatencyReplay(40, 18, forecast_ready_ms=13)
+    assert previous.execution_windows(rows, 4) == [(0, 1, 2), (1, 2, 3), (2, 1, 4)]
+    assert replay.execution_windows(rows, 4) == [(0, 1, 3), (1, 4, 4), (2, 1, 4)]
+    assert list(replay.select(rows, 4)) == [(0, 1), (1, 4), (2, 1)]
+    with pytest.raises(ValueError, match='forecast-ready time'):
+        LatencyReplay(40, 18, forecast_ready_ms=19)
+
+
+def test_replay_uses_runtime_lead_deadman_and_horizon():
+    from legamer.core.action_v2 import ActionChunkV2, ActionStepV2
+    from legamer.runtime.async_pipeline import AsyncConfig
+    from legamer.runtime.chunk_runner import plan_phase
+
+    ms = 1_000_000
+    runtime = AsyncConfig(timing_policy='live_suffix', plan_lead_ms=25, deadman_ms=45)
+    replay = runtime.latency_replay(30, 30)
+    plan = ActionChunkV2('timed', tuple(ActionStepV2(str(i), i*50) for i in range(4)), 4)
+    anchors = [(0, 0, 0, False), (1, 100*ms, 85*ms, False)]
+    assert list(replay.select(anchors, 4)) == [(0, 2), (1, 4)]
+    kwargs = dict(timing_policy=runtime.timing_policy, plan_lead_ms=runtime.plan_lead_ms,
+                  deadman_ms=runtime.deadman_ms)
+    assert plan_phase(plan, 0, 30*ms, **kwargs)[0] == 2
+    with pytest.raises(ValueError, match='stale_observation'):
+        plan_phase(plan, 85*ms, 130*ms, action_anchor_ns=100*ms, **kwargs)
+    assert AsyncConfig(timing_policy='live_suffix').latency_replay(30, 30).plan_lead_ms == 15
+    with pytest.raises(ValueError, match='requires live_suffix'):
+        AsyncConfig().latency_replay(30, 30)
+    with pytest.raises(ValueError, match='differs from replay runtime horizon'):
+        replay.execution_windows(anchors, 8)
+
+
+def test_latency_replay_trains_only_slots_due_before_a_valid_replacement():
+    from legamer.core.action_timing import LatencyReplay
+
+    ms = 1_000_000
+    replay = LatencyReplay(25, 25)
+    observations = [(0, 0, 0, False), (1, 25*ms, 25*ms, False),
+                    (2, 51*ms, 51*ms, True), (3, 404*ms, 0, False)]
+    # Slot 1 ties with replacement and survives. The recovery drops the
+    # second plan before any of its actions, and a stale plan cannot replace it.
+    assert replay.execution_windows(observations, 4) == [(0, 1, 2), (1, 1, 1), (2, 1, 4), (3, 4, 4)]
+    fractional = [(0, 1, 1, False), (1, 25*ms + 1, 25*ms + 1, False)]
+    assert replay.execution_windows(fractional, 4) == [(0, 1, 1), (1, 1, 4)]
+
+
+def test_latency_replay_stale_motion_keeps_previous_queue_and_recurrent_observation():
+    from legamer.core.action_timing import LatencyReplay
+
+    ms = 1_000_000
+    replay = LatencyReplay(25, 25)
+    observations = [(0, 0, 0, False), (1, 25*ms, 25*ms, False),
+                    (2, 95*ms, 95*ms, False)]
+    neutral = (0., 0.)
+    moves = {
+        0: (neutral, (.25, 0.), (1., 0.), (1., 0.)),
+        1: (neutral, (1., 0.), neutral, neutral),
+        2: (neutral,) * 4,
+    }
+    assert replay.execution_windows(observations, 4) == [(0, 1, 2), (1, 1, 2), (2, 1, 4)]
+    assert replay.execution_windows(observations, 4, motion_for_tick=moves.__getitem__) == [
+        (0, 1, 3), (1, 4, 4), (2, 1, 4),
+    ]
+    # A move already present in the observed cursor is not stale.
+    observations[1] = (1, 50*ms, 50*ms, False)
+    assert replay.execution_windows(observations[:2], 4, motion_for_tick=moves.__getitem__) == [
+        (0, 1, 2), (1, 1, 4),
+    ]
+
+
+def test_tick_selection_preserves_causal_filter_and_seeded_stride():
+    from legamer.dataset.window import _select_episode_ticks
+
+    for stride in ((1, 1), (1, 3)):
+        old_rng, new_rng = np.random.default_rng(5), np.random.default_rng(5)
+        for stack, frame_indices in (
+            (4, [-1, -1, 0, 0, 1, 2, 3]),
+            (4, []),
+            (4, [-1, -1]),
+            (1, [-1, 0, 1, 1]),
+        ):
+            expected = []
+            tick = 0
+            while tick < len(frame_indices):
+                if stack == 1 or frame_indices[tick] >= 0:
+                    expected.append(tick)
+                tick += int(old_rng.integers(stride[0], stride[1] + 1))
+            actual = _select_episode_ticks(np.asarray(frame_indices, dtype=np.int64), stack, stride, new_rng)
+            assert actual.typecode == 'I' and list(actual) == expected
+            assert old_rng.bit_generator.state == new_rng.bit_generator.state
 
 
 def test_recording_replay_window_and_jitter_share_temporal_contract(tmp_path):
@@ -132,6 +307,35 @@ def test_recording_replay_window_and_jitter_share_temporal_contract(tmp_path):
             assert sample['state'].dt == ds.tick_dt[eid, tick] / 1e9 == tick_delta * FRAME_PERIOD_NS / 1e9
         replay=episode['replay'];clips=list(replay.temporal_observations())
         assert clips[0]['images'].shape==(4,3,256,256) and len(clips)==len(replay.frames)
+
+
+def test_label_can_use_the_last_published_clip_without_reselecting_at_label_tick():
+    from types import SimpleNamespace
+    from legamer.dataset.window import ObservationAssembler
+
+    ms = 1_000_000
+    ring = RecentFrameStack()
+    frames = []
+    pictures = {}
+    for i, at in enumerate((5, 63)):
+        frame = dict(capture_ns=(at - 2) * ms, available_ns=at * ms, frame_seq=i,
+                     frame_id=str(i), target_version='window')
+        image = pictures[frame['frame_id']] = np.full((3, 8, 8), i, np.uint8)
+        frames.append(SimpleNamespace(episode_id='ep', **frame))
+        published = ring.push(image, **frame)
+
+    assembler = ObservationAssembler(frame_stack=4)
+    label_ns = 120 * ms
+    old = assembler.assemble('ep', label_ns, frames, pictures.__getitem__)
+    matched = assembler.assemble('ep', label_ns, frames, pictures.__getitem__,
+                                 frame_decision_ns=published['decision_ns'])
+    assert old['frame_ids'] != published['frame_ids']
+    assert matched['frame_ids'] == published['frame_ids']
+    assert matched['decision_ns'] == label_ns
+    for key in ('images', 'frame_pad_mask', 'frame_age_ns'):
+        np.testing.assert_array_equal(matched[key], published[key])
+    with pytest.raises(ValueError, match='frame decision exceeds label decision'):
+        assembler.assemble('ep', label_ns, frames, pictures.__getitem__, frame_decision_ns=label_ns+1)
 
 
 def test_temporal_adapter_and_trainer_boundary_in_fresh_process(tmp_path):
@@ -172,14 +376,15 @@ def _runtime(tmp_path,**policy):
 
 
 @pytest.mark.parametrize("reuse_clip", [False, True])
-def test_frame_ring_matches_causal_stack_after_jitter_and_wrap(reuse_clip):
+@pytest.mark.parametrize("latest_tail", [False, True])
+def test_frame_ring_matches_causal_stack_after_jitter_and_wrap(reuse_clip, latest_tail):
     import multiprocessing as mp
     from legamer.runtime.async_pipeline import SharedFrameRing, _ModelClipCache
 
     cache = _ModelClipCache() if reuse_clip else None
     ring=SharedFrameRing(AsyncConfig(width=8,height=8),mp.get_context('spawn'))
-    legacy=RecentFrameStack(frame_size=(8,8))
-    producer=RecentFrameStack(frame_size=(8,8))
+    legacy=RecentFrameStack(frame_size=(8,8),latest_tail=latest_tail)
+    producer=RecentFrameStack(frame_size=(8,8),latest_tail=latest_tail)
     previous=None
     try:
         for seq,available_ms in enumerate((0,20,30,70,95,101,144,167,209,300,600,650,703,754)):
@@ -200,13 +405,45 @@ def test_frame_ring_matches_causal_stack_after_jitter_and_wrap(reuse_clip):
             assert published==seq+1 and ring.read(published,clip_cache=cache) is None
             assert received.pop('frame_seq')==seq
             assert received.pop('capture_ts_ns')==stamps['capture_ns']
+            if latest_tail:
+                assert received['frame_capture_ns'][-1]==stamps['capture_ns']
+                assert received['frame_ids'][-1]==str(seq)
             assert received.keys()==expected.keys()
             for key,value in expected.items():
                 if isinstance(value,np.ndarray):np.testing.assert_array_equal(received[key],value)
                 else:assert received[key]==value
             if previous is None:previous=received['images']
-        assert np.all(previous==0)  # Owned consumer output survives ring wrap and source mutation.
+            if reuse_clip:
+                assert cache.frames.shape[0] == 6
+                assert received['images'].base is previous.base
+        if not reuse_clip:
+            assert np.all(previous==0)  # Owned consumer output survives ring wrap and source mutation.
     finally:ring.close(unlink=True)
+
+
+def test_frame_ring_certifies_only_one_capture_content_per_clip():
+    import multiprocessing as mp
+    from legamer.runtime.async_pipeline import SharedFrameRing
+
+    ring = SharedFrameRing(AsyncConfig(width=8,height=8),mp.get_context('spawn'))
+    stack = RecentFrameStack(frame_size=(8,8),latest_tail=True)
+    try:
+        content_ids = []
+        for seq, content in enumerate((1, 1, 1, 1, 2, 2, 2, 2, None)):
+            image = np.full((3,8,8), seq if content is None else content, np.uint8)
+            now = seq*50_000_000+1
+            ring.publish_capture(stack,image,capture_ns=now-1,available_ns=now,
+                                 frame_seq=seq,frame_id=str(seq),target_version='t',
+                                 content_generation=content)
+            _, sample = ring.read()
+            cert = sample.get('_static_clip_content_id')
+            if cert is not None:
+                assert np.all(sample['images'] == cert)
+            assert sample['frame_capture_ns'][-1] == now-1
+            content_ids.append(cert)
+        assert content_ids == [1,1,1,1,None,None,None,2,None]
+    finally:
+        ring.close(unlink=True)
 
 
 def _start_ready(runtime):
@@ -251,11 +488,16 @@ def test_real_spawn_shm_latest_replace_continuation_and_cleanup(tmp_path):
     runtime,audit=_runtime(tmp_path,delay=.13)
     _start_ready(runtime);result=runtime.wait(2.5);state=_assert_clean(runtime,result,audit)
     assert result['captured']>result['inferences']>=3 and result['replacements']>=3,result
-    plans=[e['frame_seq'] for e in result['events'] if e['role']=='model' and e['kind']=='plan']
+    plan_events=[e for e in result['events'] if e['role']=='model' and e['kind']=='plan']
+    plans=[e['frame_seq'] for e in plan_events]
     assert any(b-a>1 for a,b in zip(plans,plans[1:]))
+    assert any(e['previous_busy_ns']>0 for e in plan_events if e['previous_frame_seq'] in plans)
+    phases=[e for e in result['events'] if e['role']=='actuator' and e['kind']=='phase']
+    assert any(e['frame_seq'] in plans and 0<=e['start_to_actuator_ns']<=e['anchor_to_actuator_ns'] for e in phases)
     steps=[e for e in result['events'] if e['kind']=='step']
     assert any(e['index']>0 for e in steps)
-    assert all(e['scheduled_ns']==e['observation_capture_ns']+e['index']*50_000_000 for e in steps)
+    assert all(e['scheduled_ns']==e['action_anchor_ns']+e['index']*50_000_000 for e in steps)
+    assert all(e['observation_capture_ns']<=e['action_anchor_ns'] for e in steps)
     assert all(e['index']>0 for e in steps)  # Expired t0 is never shifted to dispatch time.
     latest=None
     for event in result['events']:

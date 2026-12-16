@@ -1,0 +1,12 @@
+{
+  "preview_poll_ms": 20,
+  "capture_prewarm_interval_ms": 1000,
+  "window_settle_ms": 350,
+  "auto_game_delay_ms": 0,
+  "audio_finalize_slots": 4,
+  "audio_backlog": 8,
+  "model_frame_poll_ms": 2,
+  "model_state_poll_ms": 3,
+  "runtime_wait_poll_ms": 10,
+  "runtime_shutdown_wait_ms": 3000
+}

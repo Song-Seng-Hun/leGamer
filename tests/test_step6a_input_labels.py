@@ -44,6 +44,17 @@ def test_compiler_causal_held_motion_click_wheel_and_exact_recompile():
     assert rows[-1]['unsupported_reason']=='partial_tick'
 
 
+def test_compiler_reuses_events_in_overlapping_observation_windows():
+    events = [raw(0, 0, 'input_state', value=snapshot()), raw(1, 80, 'down', 'W')]
+    rows = compile_window_labels(events, frames(), start_ns=0, input_enabled=True,
+                                 decisions=[65*MS, 75*MS, 115*MS, 280*MS])
+    key = CHANNELS.index('W')
+    assert [row['raw_begin'] for row in rows] == [1, 1, 2, 2]
+    assert [json.loads(row['action_json'])['commands'][key] for row in rows[:2]] == [1, 1]
+    assert rows[2]['held_before'][key]
+    assert rows[3]['unsupported_reason'] == 'partial_tick'
+
+
 def test_compiler_keeps_last_available_frame_in_input_order():
     # Late frames and equal timestamps must not displace an eligible later row.
     frame_rows = [
@@ -90,6 +101,19 @@ def test_unknown_late_snapshot_and_takeover_never_leak_held_state():
     delayed=[raw(0,0,'input_state',value=snapshot(),available=80)]
     rows=compile_window_labels(delayed,frames(),start_ns=0,input_enabled=True)
     assert not rows[1]['input_state_known'] and not rows[1]['loss_mask']
+
+
+def test_late_button_only_masks_decisions_before_its_availability():
+    events=[raw(0,0,'input_state',value=snapshot()),
+            raw(1,30,'down','W',available=80),raw(2,120,'up','W')]
+    rows=compile_window_labels(events,frames(),start_ns=0,input_enabled=True)
+    assert rows[1]['unsupported_reason']=='late_input'
+    assert not rows[1]['loss_mask'] and not rows[1]['input_state_known']
+    assert not any(rows[1]['held_before']) and rows[1]['input_epoch']==-1
+    w=CHANNELS.index('W')
+    assert rows[2]['loss_mask'] and rows[2]['held_before'][w]
+    assert json.loads(rows[2]['action_json'])['commands'][w]==2
+    assert rows[3]['loss_mask'] and not rows[3]['held_before'][w]
 
 
 def record(root,*,enabled=True,split='train',lose=None,unknown=False):
@@ -225,4 +249,4 @@ def test_observer_close_failure_preserves_pending_handles_closed(tmp_path):
     s=CaptureSession(tmp_path,123,backend=b,clock=c,observer=o);s.poll();segment=s.segment
     with pytest.raises(RuntimeError,match='teardown pending'):s.close()
     assert segment._closed and segment.rgb.exists() and not list_episodes(tmp_path)
-    assert not (tmp_path/'.writer.lock').exists() and s.closed
+    assert (tmp_path/'.writer.lock').exists() == (os.name != 'nt') and s.closed

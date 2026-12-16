@@ -12,8 +12,12 @@ anchored to the first available frame of the current target epoch. Each
 position selects the latest frame with capture/availability no later than that
 position. Startup targets clamp to first availability and replicate the first
 frame: 0000,0001,0012,0123. Capture jitter can repeat a source or defer the newest
-source until the next grid position. Requested grid times, effective startup
-sample times, source capture/availability times and padding are explicit.
+source until the next grid position. Verified selected-window training,
+recorded replay and live inference keep the first three grid positions and
+use the newest available frame in the final slot. Its effective sample time
+is the publication time, while the requested grid times remain explicit.
+Safety checks use the capture time of the newest frame actually in the clip.
+Startup sample times, source capture/availability times and padding are explicit.
 
 RecentFrameStack retains four canonical slots and one pending source; it never
 accumulates raw history. A target-version transition resets it. Shared resize
@@ -26,7 +30,9 @@ samples model decision intervals50-150ms while clip positions stay50ms apart.
 state.dt measures the selected decision interval. Action labels remain
 consecutive50ms horizon steps. Existing mixed-game weighting is retained. The
 trainer forwards these options to every game dataset and rejects policy/stack
-mismatch. Raw recordings are assembled through the shared selector at loading.
+mismatch. For temporal Action V2 live recordings, training reconstructs the
+last clip the capture process could have published at the label time. The
+50 ms label grid and target actions retain their original timestamps.
 
 scripts/import_video.py --frame-stack 4 extracts at20Hz; conflicting explicit
 fps is rejected. The legacy default import stays10Hz.
@@ -46,9 +52,17 @@ kwargs. No default desktop target or armed input driver is selected. Structure:
   "capture":{"factory":"legamer.runtime.async_backends:WindowCaptureSource","kwargs":{"hwnd":123,"pid":42}},
   "policy":{"factory":"legamer.runtime.async_backends:HNetPolicyBackend","kwargs":{"architecture":"unified_haru","checkpoint":"E:/models/lm.pt","policy_checkpoint":"E:/models/temporal-policy.pt"}},
   "actuator":{"factory":"legamer.runtime.async_backends:SafeActuatorBackend","kwargs":{"binding":{"hwnd":123,"pid":42,"geometry":[256,256,0,0],"obs_id":"host","lease_until_ms":123456789},"allow_os_input":false}},
-  "runtime":{"width":256,"height":256,"goal_text":"task","target_version":"host-epoch"}
+  "runtime":{"goal_text":"task","target_version":"host-epoch"}
 }
 ```
+
+The recorder, temporal trainer and async runtime share a 448×768 (H×W) default
+canvas. Runtime dimensions follow a declared deployment recipe. To run a legacy
+square artifact, supply its original recipe or explicitly configure 256×256.
+The actuator binding geometry still describes the actual Windows client area.
+The built-in selected-window Platon policy and safe actuator use 160 state
+history slots of 8 KiB each. Custom backend pairs retain 16 KiB slots for
+longer step IDs or text. Timestamp lookup and transport format are shared.
 
 Supply a future lease using time.monotonic_ns()//1_000_000. Default DryRunDriver
 rejects action execution. Armed input additionally requires the verified v2

@@ -1,8 +1,10 @@
 """Deterministic physical-window labels. Raw events + frame coverage are authoritative."""
+from bisect import bisect_left
 from dataclasses import asdict
 import hashlib,json,math
 from .codec import ActionStep,CHANNELS,MOTION,RawEvent,compile_raw_events
 from .schema import ns
+from .frame_stack import iter_label_frames
 from .action_registry import CHANNELS_V2,CHANNEL_TABLE_HASH
 from .action_v2 import ActionStepV2,MotionSpec,compile_continuous,encode_label,motion_config_dict
 
@@ -15,6 +17,7 @@ CONFIG=dict(version=LABELER_VERSION,tick_ns=50_000_000,profile='ui_client_px',
             motion='adjacent-delta-sum-nearest-no-saturation',source='demo|user_takeover',text=False)
 CONFIG_ID=label_config_id(CONFIG)
 SOURCES=('demo','policy','user_takeover')
+SHELL_FOCUS_VIDEO_ONLY='shell_focus_video_only'
 
 
 def input_snapshot(value,*,action_format='action-v1'):
@@ -31,12 +34,22 @@ def input_snapshot(value,*,action_format='action-v1'):
     return value
 
 
-def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='action-v1',motion=None):
+def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='action-v1',motion=None,
+                          decisions=None,_encode_v2=encode_label):
+    return list(iter_window_labels(raw, frames, start_ns=start_ns, input_enabled=input_enabled,
+                                   action_format=action_format, motion=motion,
+                                   decisions=decisions, _encode_v2=_encode_v2))
+
+
+def iter_window_labels(raw, frames, *, start_ns, input_enabled, action_format='action-v1',
+                       motion=None, decisions=None, _encode_v2=encode_label):
     """20Hz future-action targets; observed state uses only information known at t.
 
     A tick is supervised only after its entire interval has been observed. No
     interpolation across a focus/source boundary or unknown state is permitted.
     The last partial interval remains present and explicitly masked.
+    For in-memory training, decisions are sorted unique observation-aligned
+    times. Those 50ms intervals may overlap and omit the persisted subtick audit.
     """
     if action_format not in ('action-v1','action-v2'):raise ValueError('unknown label action format')
     v2=action_format=='action-v2';channels=CHANNELS_V2 if v2 else CHANNELS;n=len(channels)
@@ -46,9 +59,13 @@ def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='act
     config_id=label_config_id(config)
     motion_json = json.dumps(config['motion']) if v2 else None
     ns(start_ns);raw=tuple(raw);frames=tuple(frames)
-    if v2 and motion.motion_profile=='GAME_RAW_COUNTS' and (not any(r.kind=='input_state' for r in raw) or not all(r.value.get('motion_source')=='raw_input' for r in raw if r.kind=='input_state')):
-        raise ValueError('raw-count labels require genuine Raw Input snapshots')
-    if not frames:return []
+    if v2 and motion.motion_profile=='GAME_RAW_COUNTS':
+        snapshots=[r for r in raw if r.kind=='input_state']
+        video_only=raw and all(r.kind=='boundary' and isinstance(r.value,dict)
+                              and r.value.get('reason')==SHELL_FOCUS_VIDEO_ONLY for r in raw)
+        if (not snapshots and not video_only) or any(r.value.get('motion_source')!='raw_input' for r in snapshots):
+            raise ValueError('raw-count labels require genuine Raw Input snapshots')
+    if not frames:return
     eid=frames[0]['episode_id']
     if any(f['episode_id']!=eid for f in frames) or any(r.episode_id!=eid or r.sequence!=i for i,r in enumerate(raw)):
         raise ValueError('cross-episode or unordered raw records')
@@ -65,16 +82,9 @@ def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='act
             ns(f['input_observed_until_ns'])
             if f['input_observed_until_ns']>f['available_ns']:raise ValueError('input coverage beyond observed frame')
     coverage=max((f.get('input_observed_until_ns',start_ns) for f in frames),default=start_ns)
-    end_reason=frames[-1].get('input_end_reason','partial_tick')
-    rows=[];offset=0;past=0;held=[False]*n;supported=[False]*n;known=False;source='demo';epoch=-1
-    # A later frame in input order wins once it becomes available. Keep
-    # only frames that can win, including when timestamps arrive out of order.
-    candidates = []
-    for frame in reversed(frames):
-        available = frame['available_ns']
-        if not candidates or available < candidates[-1][0]:
-            candidates.append((available, frame))
-    frame = None
+    end_reason=frames[-1].get('input_end_reason') or 'partial_tick'
+    channel_indices = {name: index for index, name in enumerate(channels)}
+    offset=0;past=0;held=[False]*n;supported=[False]*n;known=False;source='demo';epoch=-1
 
     def apply(r):
         nonlocal known,source,epoch,held,supported
@@ -83,22 +93,35 @@ def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='act
             source=value['control_source'];epoch=value['epoch']
         elif r.kind=='boundary':known=False;source=r.value['control_source'];epoch=-1;held=[False]*n;supported=[False]*n
         elif r.kind=='unsupported':known=False;epoch=-1;held=[False]*n;supported=[False]*n
-        elif known and r.kind in ('down','up') and r.channel in channels:held[channels.index(r.channel)]=r.kind=='down'
-    for tick in range((frames[-1]['available_ns']-start_ns)//CONFIG['tick_ns']+1):
-        lo=start_ns+tick*CONFIG['tick_ns'];hi=lo+CONFIG['tick_ns']
+        elif known and r.kind in ('down','up') and isinstance(r.channel, str):
+            index = channel_indices.get(r.channel)
+            if index is not None:
+                held[index] = r.kind == 'down'
+    if decisions is None:
+        decisions = range(start_ns, frames[-1]['available_ns'] + 1, CONFIG['tick_ns'])
+        event_times = None
+    else:
+        # Distinct observation anchors can yield overlapping 50ms intervals.
+        event_times = [event.occurred_ns for event in raw]
+    for tick, (lo, frame) in enumerate(iter_label_frames(frames, decisions)):
+        pending_state=False
+        hi=lo+CONFIG['tick_ns']
         while past<len(raw) and (raw[past].occurred_ns<lo or (raw[past].occurred_ns==lo and raw[past].kind in ('input_state','boundary','unsupported'))):
             r=raw[past]
-            if r.available_ns<=lo:apply(r)
-            else:known=False;epoch=-1;held=[False]*n;supported=[False]*n
+            if r.available_ns>lo:
+                # Availability is monotonic. Retry this event at the next decision.
+                pending_state=True
+                break
+            apply(r)
             past+=1
-        before=list(held);state_known=known
-        begin=offset
+        state_known=known and not pending_state
+        before=list(held) if state_known else [False]*n
+        begin=offset if event_times is None else bisect_left(event_times, lo)
         while offset<len(raw) and raw[offset].occurred_ns<hi:offset+=1
         group=raw[begin:offset]
-        while candidates and candidates[-1][0] <= lo:
-            _, frame = candidates.pop()
         reason=None;step=step_type(str(tick),tick*50)
         if not input_enabled:reason='capture_unlabeled';state_known=False
+        elif pending_state and known:reason='late_input'
         elif not state_known:reason='unknown_initial_state'
         elif source=='policy':reason='policy_source'
         elif hi>coverage:reason=end_reason
@@ -108,52 +131,69 @@ def compile_window_labels(raw,frames,*,start_ns,input_enabled,action_format='act
         elif any(r.available_ns>hi for r in group):reason='late_input'
         elif any(r.kind=='input_state' and r.occurred_ns>lo for r in group):reason='state_reinitialized_mid_tick'
         if input_enabled and reason is None:
-            actions=[];physical=list(before);repeat_count=0
+            actions=[];physical=list(before)
+            moves = []
+            first_move = last_move = 0
+            unsupported_action = False
             for r in group:
                 if r.kind in ('input_state','boundary'):continue
-                if r.kind in ('down','up') and r.channel in channels:
-                    j=channels.index(r.channel)
-                    if r.kind=='down' and physical[j]:repeat_count+=1;continue
-                    physical[j]=r.kind=='down'
+                if r.kind in ('down','up'):
+                    index = channel_indices.get(r.channel) if isinstance(r.channel, str) else None
+                    if index is None:
+                        unsupported_action = True
+                    else:
+                        if r.kind == 'down' and physical[index]:
+                            continue
+                        physical[index] = r.kind == 'down'
+                        if not supported[index]:
+                            unsupported_action = True
+                elif r.kind == 'move':
+                    last_move = len(actions)
+                    if not moves:
+                        first_move = last_move
+                    moves.append(r.value)
+                elif r.kind == 'text':
+                    unsupported_action = True
                 actions.append(r)
-            if any(r.kind=='text' or (r.kind in ('up','down') and (r.channel not in channels or not supported[channels.index(r.channel)])) for r in actions):
+            if unsupported_action:
                 reason='unsupported_channel_or_text'
             else:
-                moves=[i for i,r in enumerate(actions) if r.kind=='move']
-                dx=sum(r.value[0] for r in actions if r.kind=='move');dy=sum(r.value[1] for r in actions if r.kind=='move')
+                dx = sum(value[0] for value in moves)
+                dy = sum(value[1] for value in moves)
                 if v2:
-                    saturated=any(abs(v)>limit for v,limit in zip((dx,dy),motion.axis_range)) or any(any(abs(v)>limit for v,limit in zip(r.value,motion.axis_range)) for r in actions if r.kind=='move')
+                    saturated=any(abs(v)>limit for v,limit in zip((dx,dy),motion.axis_range)) or any(any(abs(v)>limit for v,limit in zip(value,motion.axis_range)) for value in moves)
                 else:
-                    saturated=max(abs(dx),abs(dy))>256 or any(max(abs(v) for v in r.value)>256 for r in actions if r.kind=='move')
+                    saturated=max(abs(dx),abs(dy))>256 or any(max(abs(v) for v in value)>256 for value in moves)
                 if not all(math.isfinite(v) for v in (dx,dy)) or saturated:reason='motion_saturated'
-                elif moves and moves!=list(range(moves[0],moves[-1]+1)):reason='interleaved_motion'
+                elif moves and last_move - first_move + 1 != len(moves):reason='interleaved_motion'
                 else:
                     compact=[]
                     transition=list(before)
                     for r in actions:
                         if r.kind in ('down','up'):
-                            j=channels.index(r.channel)
+                            j = channel_indices[r.channel]
                             if r.kind=='up' and not transition[j]:reason='up_without_observed_hold'
                             transition[j]=r.kind=='down'
                     for i,r in enumerate(actions):
                         if r.kind=='move':
-                            if i!=moves[0]:continue
+                            if i!=first_move:continue
                             value=(dx,dy)
                         else:value=r.value
                         compact.append(RawEvent(0,r.kind,r.channel,value))
                     compiled=compile_continuous(compact,motion=motion,initial_held=tuple(before),observed_label_mask=tuple(supported)) if v2 else compile_raw_events(compact,initial_held=tuple(before))
                     if compiled.unsupported:reason=compiled.unsupported[0][1]
                     elif reason is None and compiled.steps:step=step_type(str(tick),tick*50,**{k:v for k,v in asdict(compiled.steps[0]).items() if k not in ('step_id','offset_ms','action_format')})
-        rows.append(dict(episode_id=eid,tick_index=tick,decision_ns=lo,labeler_version=config['version'] if input_enabled else 'window-unlabeled-v1',
+        row=dict(episode_id=eid,tick_index=tick,decision_ns=lo,labeler_version=config['version'] if input_enabled else 'window-unlabeled-v1',
             compiler_config_id=config_id if input_enabled else None,frame_id=frame['frame_id'] if frame else None,
             raw_begin=begin,raw_stop=offset,held_before=before,input_state_known=state_known,
-            supported=list(supported) if state_known and input_enabled else [False]*n,control_source=source,input_epoch=epoch,
-            loss_mask=reason is None,unsupported_reason=reason,action_json=(encode_label(step,motion=motion,observed_label_mask=tuple(supported)) if v2 else json.dumps(asdict(step))) if reason is None else None))
-        rows[-1].update(ordered_subtick_version='physical-events-ns-v1',ordered_subtick_json=json.dumps([
-            dict(offset_ns=r.occurred_ns-lo,available_offset_ns=r.available_ns-lo,kind=r.kind,channel=r.channel,value=r.value)
-            for r in group if r.kind not in ('input_state','boundary')],separators=(',',':')))
-        if v2:rows[-1].update(action_format='action-v2',channel_table_hash=CHANNEL_TABLE_HASH,motion_json=motion_json)
-    return rows
+            supported=list(supported) if state_known and input_enabled else [False]*n,control_source=source,input_epoch=epoch if state_known else -1,
+            loss_mask=reason is None,unsupported_reason=reason,action_json=(_encode_v2(step,motion=motion,observed_label_mask=tuple(supported)) if v2 else json.dumps(asdict(step))) if reason is None else None)
+        if v2:row.update(action_format='action-v2',channel_table_hash=CHANNEL_TABLE_HASH,motion_json=motion_json)
+        if event_times is None:
+            row.update(ordered_subtick_version='physical-events-ns-v1',ordered_subtick_json=json.dumps([
+                dict(offset_ns=r.occurred_ns-lo,available_offset_ns=r.available_ns-lo,kind=r.kind,channel=r.channel,value=r.value)
+                for r in group if r.kind not in ('input_state','boundary')],separators=(',',':')))
+        yield row
 
 
 def v2_label_config(motion):

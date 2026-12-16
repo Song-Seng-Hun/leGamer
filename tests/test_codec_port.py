@@ -126,6 +126,15 @@ class CodecTests(unittest.TestCase):
         result=compile_raw_events(raw)
         self.assertFalse(result.unsupported)
         self.assertEqual(result.steps[0].commands[CHANNELS.index('A')],3)
+        raw = (RawEvent(0,'down','A'), RawEvent(5,'down','B'),
+               RawEvent(10,'up','A'), RawEvent(15,'up','B'),
+               RawEvent(50,'down','A'))
+        result = compile_raw_events(raw)
+        self.assertEqual(result.raw, raw)
+        self.assertFalse(result.unsupported)
+        self.assertEqual(result.steps[0].commands[CHANNELS.index('A')], 3)
+        self.assertEqual(result.steps[0].commands[CHANNELS.index('B')], 3)
+        self.assertEqual(result.steps[1].commands[CHANNELS.index('A')], 1)
         raw=(RawEvent(0,'move','',(8,0)),RawEvent(10,'down','LMB'),RawEvent(30,'up','LMB'))
         self.assertFalse(compile_raw_events(raw).unsupported)
         raw=(RawEvent(0,'down','A'),RawEvent(60,'down','A'))

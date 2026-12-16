@@ -1,5 +1,6 @@
 """Opt-in recorder timings; no pixels, keys, audio, polling thread or native hooks."""
 from array import array
+from bisect import bisect_right
 from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -15,6 +16,7 @@ _TRACE_LIMIT=24000
 _TRACE_RECORD=Struct('<IQqq')  # stage ID, thread ID, start and duration in microseconds
 _TRACE_STAGES=frozenset({
     'io_tick_total','controller_poll','publish_state','poll_total','monitor_tracking','input_observe',
+    'recording_storage_check','feedback_drain','session_poll_call','retired_audio_collect','game_audio_schedule',
     'dxgi_acquire','dxgi_poll_copy','source_snapshot_copy','native_letterbox',
     'capture_target_status','capture_source_setup','capture_source_close','capture_monitor_enumeration',
     'capture_source_create','capture_native_import','dxgi_create_duplication',
@@ -50,6 +52,32 @@ def process_io_bytes():
     return {name:getattr(counters,name) for name,_ in Counters._fields_}
 
 
+def frame_gap_callback_timing(gaps, spans):
+    # Measure wall time in the recorder callback on the existing trace clock.
+    callbacks = sorted((start, start + duration) for stage, _, start, duration in spans if stage == 'io_tick_total')
+    starts = [start for start, _ in callbacks]
+    ends = [end for _, end in callbacks]
+    rows = []
+    for _, _, first, last in gaps:
+        # Both frame marks must be enclosed by retained callbacks. Gaps across a
+        # truncated trace or a handover lack enough evidence for attribution.
+        start_index = bisect_right(starts, first) - 1
+        end_index = bisect_right(starts, last) - 1
+        if start_index < 0 or last <= first or first > ends[start_index] or last > ends[end_index]:
+            rows.append(None)
+            continue
+        cursor = first
+        busy = longest_outside = 0
+        for start, end in callbacks[start_index:end_index + 1]:
+            start = min(last, max(cursor, start))
+            end = min(last, max(start, end))
+            longest_outside = max(longest_outside, start - cursor)
+            busy += end - start
+            cursor = end
+        rows.append([busy, last - first - busy, longest_outside])
+    return rows
+
+
 class RecordingProfile:
     def __init__(self,path):
         self.path=Path(path);self.lock=threading.Lock();self.save_lock=threading.Lock();self.samples={};self.started=time.perf_counter();self.cpu=os.times()
@@ -58,6 +86,8 @@ class RecordingProfile:
         self.trace=bytearray();self.trace_count=0;self._trace_stage_ids={}
         self.frame_gaps=deque(maxlen=256);self.frame_gap_count=0;self.last_frame_stamp=None
         self.subtitle_inputs=None
+        self.capture_transitions=deque(maxlen=64)
+        self.capture_transition_count=0
     def add(self,name,seconds,*,started=None):
         with self.lock:
             self._record_sample(name,seconds)
@@ -93,6 +123,12 @@ class RecordingProfile:
                 self.frame_gaps.append((previous[0],capture_ns,previous[1],offset))
                 self.frame_gap_count+=1
             self.last_frame_stamp=(capture_ns,offset)
+    def capture_transition(self, event, reason=''):
+        offset_us=round((time.perf_counter()-self.started)*1e6)
+        with self.lock:
+            self.capture_transitions.append((offset_us,event,reason[:320]))
+            self.capture_transition_count+=1
+
     def record_subtitle_inputs(self,times):
         origin_ns=round(self.started*1_000_000_000)
         rows=[]
@@ -141,6 +177,10 @@ class RecordingProfile:
                     dropped_spans=dropped_spans,
                     gap_columns=['previous_capture_ns','capture_ns','previous_offset_us','offset_us'],
                     frame_gaps_over_100ms=list(self.frame_gaps),dropped_gaps=self.frame_gap_count-len(self.frame_gaps))
+                if self.capture_transitions:
+                    result['timing_trace']['capture_transition_columns']=['offset_us','event','reason']
+                    result['timing_trace']['capture_transitions']=list(self.capture_transitions)
+                    result['timing_trace']['dropped_capture_transitions']=self.capture_transition_count-len(self.capture_transitions)
                 if self.subtitle_inputs is not None:
                     result['timing_trace']['subtitle_inputs']=dict(sample_rate=16000,
                         columns=['mic_start_sample','mic_end_sample_exclusive','decode_start_us','decode_end_us'],
@@ -149,10 +189,14 @@ class RecordingProfile:
             # Expand the native records only for JSON, after releasing capture's lock.
             ordered_trace=chain(_TRACE_RECORD.iter_unpack(trace[trace_split:]),
                                 _TRACE_RECORD.iter_unpack(trace[:trace_split]))
-            result['timing_trace']['spans']=[
+            timing_trace=result['timing_trace']
+            timing_trace['spans']=[
                 (trace_stage_names[stage_id],thread_id,start_us,duration_us)
                 for stage_id,thread_id,start_us,duration_us in ordered_trace
             ]
+            timing_trace['gap_callback_columns']=['in_io_callback_us','outside_io_callback_us','longest_outside_callback_us']
+            timing_trace['gap_callback_timing']=frame_gap_callback_timing(timing_trace['frame_gaps_over_100ms'],
+                                                                       timing_trace['spans'])
         metrics={}
         for name,v in snapshot.items():
             ordered=sorted(v['recent']);n=len(ordered)

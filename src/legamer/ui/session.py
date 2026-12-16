@@ -45,8 +45,8 @@ class UiCaptureSession(CaptureSession):
         super()._on_committed(segment);self.committed_count+=1
         callback=getattr(self,'feedback_commit',None)
         if callback is not None:callback(segment)
-    def _drop(self,reason,*,count=1):
-        self._note_drop(reason,count)
+    def _drop(self,reason,*,count=1,error=None):
+        self._note_drop(reason,count,error=error)
         self.resume_split=self.segment is not None;self.geometry=None
         return False
     def cancel_current_segment(self):
@@ -60,7 +60,7 @@ class UiCaptureSession(CaptureSession):
             raise ValueError('unsafe pending discard target')
         if segment._committed or (self.root/'meta/episodes'/f'{segment.episode_id}.parquet').exists():
             raise ValueError('committed segment cannot be discarded')
-        allowed={target/'frames.rgb',target/'raw/events'/f'{segment.episode_id}.jsonl'}
+        allowed={target/'frames.rgb',target/'raw/events'/f'{segment.episode_id}.jsonl',segment.recovery_journal}
         actual={p for p in target.rglob('*') if p.is_file() or p.is_symlink()}
         directories={target/'raw',target/'raw/events'}
         if {p for p in target.rglob('*') if p.is_dir()}!=directories:raise ValueError('unexpected staging directories')

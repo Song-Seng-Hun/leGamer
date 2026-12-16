@@ -4,7 +4,7 @@
 > Do NOT use the mod bridge on commercial or online games with anti-cheat systems. For anti-cheat protected games, use live hotkey tagging or post-hoc grading instead. Agents must follow this restriction. This bridge receives user/mod-provided events only; it never reads game memory, injects game code, or synthesizes OS input.
 
 ## Three channels, one optional sidecar
-`feedback/<episode_id>.parquet` contains `episode_id`, `occurred_ns` (capture-session clock nanoseconds), `source` (`mod_bridge`, `hotkey`, `posthoc`), finite `reward`, optional cumulative `score`, `event_tag`, optional `outcome` (`win/loss/neutral`), and retroactive `window_ms`.
+`feedback/<episode_id>.parquet` contains `episode_id`, `occurred_ns` (capture-session clock nanoseconds), `source` (`mod_bridge`, `hotkey`, `posthoc`, `auto_grade`), finite `reward`, optional cumulative `score`, `event_tag`, optional `outcome` (`win/loss/neutral`), and retroactive `window_ms`.
 
 The sidecar is evaluator metadata, never a policy observation. Original frames, signals, media, episode markers and hashes are not rewritten. Missing sidecar means neutral weight 1. Sidecars are single-writer, atomic replacements; the grader appends existing rows. Do not grade the same episode concurrently. Training snapshots weights at trainer construction; restart the trainer to pick up new grades.
 
@@ -34,6 +34,12 @@ Scalar grades use `event_tag=episode_summary`, `window_ms=0` and episode end tim
 
 ## Reward-weighted BC fine-tuning
 `scripts/train_step9c_multigame.py --use-quality-weights ...`, or `MixedGameTrainer(..., use_quality_weights=True, exclude_negative=True, max_quality_weight=3)`.
+
+Feedback sidecars of at least 8 KiB reuse a disposable Arrow range map from
+`.feedback-range-cache` when the feedback bytes and training tick times match.
+Quality settings such as the maximum weight and negative-event exclusion are
+applied on each run. The original sidecars remain the source of the reward data.
+
 
 Default OFF leaves the original sampling RNG/loss path unchanged. ON sums applicable rewards per tick. Negative net reward gives weight0; positive net reward gives `min(3, 1+reward)`. Neutral is1. Whole-episode win multiplies by1.5 (capped); loss defaults0. A neutral outcome alone does not erase a negative reward. The winning outcome never rescues a negative tick. Excluded anchors are removed before sampling and excluded future horizon targets are masked, so mistakes do not re-enter through an earlier anchor. If all eligible ticks are removed, training raises a clear error. Per-game balancing is recalculated on remaining ticks.
 

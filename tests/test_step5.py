@@ -48,7 +48,7 @@ def test_cancel_preserves_committed_and_focus_pending(tmp_path):
         assert list_episodes(tmp_path)==committed
         assert ReplayEnv(tmp_path,committed[0]).validate()['frame_count']==2
     finally:s.close()
-    assert not (tmp_path/'.writer.lock').exists()
+    assert (tmp_path/'.writer.lock').exists() == (os.name != 'nt')
 
 
 def test_discard_refuses_unexpected_file(tmp_path):
@@ -191,7 +191,8 @@ def test_core_import_boundary_and_demo_cli(tmp_path):
     assert r.returncode==0,r.stderr
     for folder in ('core','dataset','capture','exec'):
         for p in (repo/'src/legamer'/folder).rglob('*.py'):
-            assert 'import torch' not in p.read_text() and 'PySide6' not in p.read_text()
+            source = p.read_text(encoding='utf-8')
+            assert 'import torch' not in source and 'PySide6' not in source
     output=tmp_path/'demo.png'
     r=subprocess.run([sys.executable,'-I','-B',str(repo/'scripts/legamer_tray.py'),'--demo-hud','--export-preview',str(output),'--quit-after','.3'],capture_output=True,text=True,timeout=20)
     assert r.returncode==0,r.stderr

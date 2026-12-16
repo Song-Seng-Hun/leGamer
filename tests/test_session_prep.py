@@ -1,4 +1,5 @@
 import json
+import pytest
 
 def test_monitor_start_keeps_writer_lock_and_batches_durable_journal(tmp_path,monkeypatch):
     from legamer.capture import session as mod
@@ -18,6 +19,8 @@ def test_monitor_start_keeps_writer_lock_and_batches_durable_journal(tmp_path,mo
         rows=[json.loads(line) for line in session.journal_path.read_text().splitlines()]
         assert [row['kind'] for row in rows]==['start','target']
         assert rows[1]['capture_target']=='monitor'
-        assert session.lock.read_text()==session.session_id
+        assert session.lock.is_file()
+        with pytest.raises(FileExistsError):
+            mod.open_writer_lease(session.lock)
     finally:
         session.close()

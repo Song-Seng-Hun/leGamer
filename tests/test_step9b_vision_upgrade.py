@@ -22,6 +22,34 @@ def test_learned_eye_aspect_four_tokens_and_no_inference_decoder(hw):
     assert result.attn_weights.size(-1)==((hw[0]+m.spatial_stride-1)//m.spatial_stride)*((hw[1]+m.spatial_stride-1)//m.spatial_stride)
     assert torch.isfinite(result.tokens).all() and result.slot_coords.min()>=0 and result.slot_coords.max()<=1
 
+
+def test_precision_bridge_reuses_inference_grid_with_fresh_training_outputs():
+    import torch
+    from legamer.adapters.hnets import ConvVisionBridge
+
+    torch.set_num_threads(1)
+    model = ConvVisionBridge(64)
+    args = (torch.rand(1, 3, 64, 96), torch.zeros(1, 64), (.7, .2), torch.zeros(1, 64))
+    with torch.inference_mode():
+        _, _, coords, _, spacing = model.forward_details(*args)
+        expected_coords, expected_spacing = coords.clone(), spacing.clone()
+        coords.zero_()
+        spacing.zero_()
+    cached = model._spatial_grid
+    packet, _, coords, _, spacing = model.forward_details(*args)
+    assert model._spatial_grid is cached
+    assert torch.equal(coords, expected_coords) and torch.equal(spacing, expected_spacing)
+    packet.tokens[0, 1, 0].backward()
+    assert model.key.weight.grad is not None
+
+    with torch.no_grad():
+        _, _, wide, _, wide_spacing = model.forward_details(torch.rand(1, 3, 64, 128), *args[1:])
+    assert wide.shape[-2] == 128 and wide_spacing[0] != spacing[0]
+    assert model._spatial_grid is not cached
+    model.to(dtype=torch.float64)
+    assert model._spatial_grid is None
+
+
 def test_ragged_window_ignores_invalid_content_and_matches_native_on_even_grid():
     import torch
     m=eye()

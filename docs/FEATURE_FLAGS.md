@@ -175,37 +175,27 @@ See [ACTION_DEVICES.md](ACTION_DEVICES.md) for schemas, masks and limitations.
 
 
 ### Tray video and process tracking
-The production tray always records the whole leftmost monitor. The game/audio
-tracking menu pins a selected process or follows the foreground automatically;
-an absent/closed tracked window never pauses monitor video. Process audio is
-disabled while no process is tracked; the microphone remains continuous. A
-stable process change seals an episode before changing process-audio ownership.
-The recording directory stays fixed; `window_tracking_json` frame metadata and
-the session journal record tracking changes. Manual game names remain primary.
-`capture_target` preferences and old monitor/active_window commands are retained
-as tracking aliases. A selected HWND is intentionally not persisted at restart.
-The explicit window-only SessionController injection (no monitor_backend) remains
-for existing API/tests; CaptureSession window-client privacy gates are unchanged.
-Remove that branch only when its external API consumers migrate to monitor video.
-Changed errors are recorded locally in `diagnostics/recorder_errors.jsonl` under
-the output root, so pythonw tooltip truncation does not hide the actual cause.
 
+Action V2 defaults to the foreground window when there is no saved target.
+Select a window under **녹화 대상** to pin its client area, or select
+**최상단 창 (자동)** to follow eligible foreground windows. The recorder
+uses the same 448×768 client-area letterboxing as native execution. The
+selected-window focus and process checks govern video and input admission.
+The border and title identify the current recorded client area.
 
-Tray tracking priority: selected live foreign process -> eligible foreground ->
-topmost visible non-shell foreign window in Z-order -> ordinary monitor fallback.
-All choices keep monitor video; no candidate is not an error or a video gate.
-Process audio waits without a candidate; it never falls back to a system mix.
-Folder-name fallback uses the same native topmost selector. See RECORDING_PROFILE.md
-for preserving the existing recording format/range when enabling profiling.
+**영상: 왼쪽 모니터 전체** explicitly selects full-monitor video. This mode
+and the Action V1 tracking menu use the selected or eligible topmost window
+for process audio and game naming. Monitor video continues without a
+tracked process. Process audio waits for a candidate, and stable process
+changes seal the episode before switching audio ownership. Tracking changes
+are recorded in `window_tracking_json` and the session journal.
 
-Automatic foreground/Z-order tracking excludes NOACTIVATE, TRANSPARENT and
-DWM-cloaked windows, including candidates whose native style/cloak query failed.
-It also requires an unowned non-TOOLWINDOW app, or explicit APPWINDOW style;
-owned status cards without APPWINDOW are skipped even when clicked.
-TOPMOST or LAYERED alone does not exclude an ordinary app. Explicit manual
-selection is unchanged. These filters affect metadata/process-audio selection,
-never the full-monitor video field of view.
-
+The tray remembers the last capture mode. A manually selected HWND becomes
+automatic foreground selection on restart. If an existing Action V2 dataset
+has the other view contract, the tray uses a separate `-window-client` or
+`-monitor` game folder (a subfolder when using one fixed output root). The
+usual schema checks apply to the chosen folder. Changed errors are recorded
+in `diagnostics/recorder_errors.jsonl` under the output root.
 
 Recording readiness: normal tray startup prewarms pure CPU dependencies and
 codec capability probes; the record toggle is enabled after readiness. No
@@ -226,3 +216,30 @@ readiness; a missing package/DLL cannot disable video-only recording. Missing
 native FLAC support prevents microphone activation at its strict preflight.
 8/24/32bit game audio keeps the FFmpeg path (full32bit precision required).
 FFmpeg preflight remains for the recorder/video contract. No new user flag.
+
+
+### Offline IDM frozen vision features
+
+Use `train_idm.py --feature-cache PATH` for repeated training on the same clips
+with frozen vision. SQLite stores exact pooled features for a verified ordered
+triplet, encoder weights, and numeric runtime. Time deltas, labels and the
+trainable action head run each step. Use a local DB for repeated epochs or head
+comparisons. The first pass over new triplets adds cache writes. The DB is
+disposable and may contain derived information about recorded frames.
+
+### Persistent decoded training frames
+
+Use `train_step9c_multigame.py --frame-disk-cache PATH` when repeated runs on the
+same recordings regularly exceed the decoded RAM cache. Repeated reads reuse
+compressed four-frame RGB blocks shared across episodes and runs. A miss on
+unindexed video decodes and verifies the entire episode, then saves the
+requested block. The dataset verifies source media on load and checks every
+restored frame against its recorded pixel hash. A cold cache adds writes and
+compression.
+`--frame-disk-cache-mib` caps the main SQLite file (512 MiB by default).
+Older blocks are evicted as the payload budget fills. SQLite uses a temporary
+rollback journal while writing. A database already larger than the requested
+limit is reused read-only. Training decodes uncached frames from the video with
+the usual verification. Use a new path to populate a smaller cache. An explicit `MixedGameTrainer(cache_bytes=...)`
+budget is shared across game datasets. The automatic budget shares indexed
+datasets and retains separate caches for other video readers.

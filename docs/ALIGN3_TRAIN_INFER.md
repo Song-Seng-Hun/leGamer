@@ -10,9 +10,16 @@ the stable wire carrier remains action-v2/112 channels. Existing `legacy`
 and `unified_haru` backends remain separate current consumers.
 
 The default trainer samples ordered episode chunks (4 supervised observations).
-`--burn-in N` replays preceding observations without gradients before the chunk;
-`--chunk-steps N` sets the truncation budget. Condition dropout is sampled once per chunk. Each optimizer unit resets memory;
-same-episode time order and source/epoch lifecycle resets remain enforced.
+Stateful selected-window Platon policies using the observed-state recipe
+replay up to eight preceding observations without gradients before each chunk.
+Warm-up follows the policy's memory boundaries. Observed-state Platon resets
+on episode or target changes, an observation discontinuity, or a non-increasing
+observation clock. Recording input source and epoch still gate action labels.
+Confirmed-state Platon and other policies keep their provenance boundaries.
+`--burn-in N` overrides this budget, including 0 to
+disable it. Other policies default to 0. `--chunk-steps N` controls the
+supervised truncation budget. Condition dropout is sampled once per chunk.
+Each optimizer unit resets memory.
 No recurrent graph crosses an optimizer update. `--stateless` restores shuffled
 independent windows for a controlled comparison; use it for ablations or models
 whose state is intentionally reset every decision. No quality improvement is
@@ -43,7 +50,10 @@ The current observation decision is model-start time, with the original capture
 decision retained. Frame capture/availability and actuator sampled time remain
 distinct; none is replaced by production time. State older than deadman is refused.
 
-Every forecast microstep is anchored at observation_capture_ns + k*50ms. Strict mode's 35ms
+Every forecast microstep is scheduled at the capture-side observation decision
+plus k*50ms, matching the action-label decision convention. The decision is
+recorded before model start. Capture freshness and deadman still use the selected
+frame's actual capture timestamp. Strict mode's 35ms
 submission lead allows Windows host scheduling while preserving the original
 deadline. The whole accepted future suffix is queued once into the existing
 SafeExecutionController; its tick owns20Hz execution. The async loop does not
@@ -57,6 +67,11 @@ Strict mode deliberately prefers a stop over a changed drag/button history. It c
 frequently if a model puts every edge in t0 or is slower than its horizon; train
 and benchmark a suitable future horizon before native deployment. No 20Hz timing
 guarantee is inferred from fake tests.
+
+In live-suffix mode, the actuator services due steps from the current valid
+plan before it validates and commits a replacement for the same instruction.
+This uses the existing STOP, focus, lease, and lateness checks. Replacement
+phase is calculated after those steps and uses the current clock.
 
 Forecasts branch the hand state and simulate command legality on a virtual
 executor. They use the current readout memory and do not ingest future vision,
@@ -146,6 +161,67 @@ that stall beyond their lateness budget still stop. STOP/takeover,lease,geometry
 capability/MotionSpec/binding/observation errors,bounds,driver/receipt/cleanup
 errors remain terminal. Missed clicks are possible: quality and real Windows
 timer behavior still require live validation. Tests use fake clocks/drivers.
+
+New verified selected-window Platon keyboard/mouse policies use the
+`observation-executable-suffix-v2` checkpoint recipe. The action clock and the
+wire offsets stay at 0/50/100/150ms. Slot 0 carries KEEP and has no action loss,
+because positive submission lead always excludes it. The first action
+forecast uses actual observed state at the 50ms slot. Recorded raw labels remain
+available for replay. Training selects observations with valid suffix targets.
+Later slots remain eligible for training because receipt latency varies. Runtime
+still discards any expired prefix and validates the surviving plan. Previously
+saved policies keep their original checkpoint recipe and forecast.
+
+For a particular measured runtime, `--replay-latency-ms MODEL_BUSY START_TO_ACTUATOR`
+makes stateful selected-window training replay recorded frame publications and
+consume the newest available clip at each simulated model read. It requires unit
+tick stride because the busy-time schedule selects observations. Targets are
+compiled at the consumed publication's timestamp and masked for expired slots.
+An unavailable latest cursor publication can overwrite an older valid one.
+Replay skips it after the read without charging forecast time. The next valid
+observation marks a recovery only if the model actually read an unavailable
+publication after an earlier valid observation.
+Use the measured model-start-to-next-read eligibility and model-start-to-actuator
+phase-check durations in milliseconds. Pass `--replay-runtime-config PATH`
+with the same async JSON used by inference to take `plan_lead_ms`, `deadman_ms`,
+and `horizon` from its `runtime` object. That config must use `live_suffix`,
+and its horizon must match the training policy. Without the config, the replay
+uses the standard 15ms lead and 400ms observation age limit.
+Replay selects observations and masks slots expired at arrival or replaced
+before execution. Set `--replay-forecast-ready-ms MODEL_READY` to replay the
+delay between the model's final first-slot check and actuator admission. If
+that delay moves the first slot, replay masks the whole proposal and keeps the
+previous plan's schedule. The consumed observation still contributes recurrent
+context. Without this third duration, replay assumes no phase drift.
+For selected-window cursor recordings, replay uses eligible recorded movements
+as proxy proposals. When an older admitted plan changes the cursor or its
+fractional carry after the new observation, a replacement with XY motion keeps
+its observation but loses its action targets. The previous plan stays queued.
+Recorded movement is a proxy for model output. Other actuator admission checks
+are outside this fixed timing replay. Training
+without latency replay uses the existing sample selection.
+
+Repeated fixed-latency training runs reuse an episode's selected publications,
+state resets, and executable action ranges from a disposable Arrow cache.
+The cache key includes the verified recording assets, label recipe, and replay
+timings. Replay still validates the original episode assets before reading it.
+Aligned v2 labels are stored with packed masks and loader-ready action columns
+in the same disposable cache directory. Existing entries rebuild on first use.
+For local calibration, the async CLI's `--timing-log PATH` saves timing-only
+JSONL. Use `start_to_forecast_ns` from timed model `plan` events for
+`MODEL_READY`. Join `previous_busy_ns` by `previous_frame_seq` to actuator
+`start_to_actuator_ns` keyed by `frame_seq` for the other replay durations.
+Use a representative run with the intended backend and subtitle settings.
+The final model plan may have no subsequent busy sample. These are diagnostic
+events and the runtime may drop them under load.
+
+New selected-window Platon runs also record the `observed-state-v2` input
+recipe. Their model consumes the current cursor, held/pending state and
+observation interval without conditioning on prior human input or execution
+receipts. Missing history does not make a currently valid state missing.
+Runtime still tracks confirmed receipts and revalidates the actual actuator
+ledger before execution. Existing learned checkpoints keep their original
+prior-action conditioning when loaded or resumed.
 
 ### Motion range and masked observations
 

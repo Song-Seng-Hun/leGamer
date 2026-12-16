@@ -119,6 +119,38 @@ def test_recording_marks_bridge_segment_commit_and_cancel(tmp_path):
         assert not ctrl.mark_feedback(1.,event_tag='good_play')
 
 
+def test_recording_feedback_window_boundary_and_unordered_commits(tmp_path):
+    from types import SimpleNamespace
+    from legamer.ui.state import SessionController, TrayStatus
+
+    ctrl = SessionController(tmp_path)
+    ctrl.status = TrayStatus.RECORDING
+    now = 10_000_000_000
+    ctrl.session = SimpleNamespace(clock=SimpleNamespace(now_ns=lambda: now), segment=None)
+    events = []
+    ctrl.feedback = SimpleNamespace(add=events.append, flush=lambda root: None)
+    ctrl._feedback_start(tmp_path)
+
+    def commit(eid, end):
+        ctrl._feedback_committed(SimpleNamespace(
+            episode_id=eid, meta=SimpleNamespace(start_ns=end - 1),
+            frames=[{'available_ns': end}],
+        ))
+
+    commit('old', 5_999_999_999)
+    commit('at_cutoff', 6_000_000_000)
+    commit('recent', 9_000_000_000)
+    ctrl.session.segment = SimpleNamespace(episode_id='active', meta=SimpleNamespace(start_ns=now))
+    assert ctrl.mark_feedback(1., event_tag='good_play')
+    assert [event.episode_id for event in events] == ['at_cutoff', 'recent', 'active']
+    assert [eid for eid, _, _ in ctrl.feedback_segments] == ['old', 'at_cutoff', 'recent']
+
+    events.clear()
+    commit('out_of_order', 8_000_000_000)
+    assert ctrl.mark_feedback(-1., event_tag='mistake', window_ms=5000)
+    assert [event.episode_id for event in events] == ['old', 'at_cutoff', 'recent', 'out_of_order', 'active']
+
+
 def test_configurable_feedback_shortcuts_no_os_resources(tmp_path):
     from legamer.ui.native import GlobalHotkeys,parse_feedback_hotkey
     from test_step5 import NativeStub
@@ -140,7 +172,8 @@ def test_configurable_feedback_shortcuts_no_os_resources(tmp_path):
     assert [a[0] for a,kw in calls]==[1.,-1.]
 
 
-def test_quality_trainer_neutral_default_masking_and_weighted_gradient(tmp_path):
+def test_quality_trainer_neutral_default_masking_and_weighted_gradient(tmp_path, monkeypatch):
+    from legamer.dataset import feedback
     import torch
     from legamer.adapters.trainer import MixedGameTrainer,compute_joint_step_loss
     from legamer.adapters.hnets import HNetBCPolicy
@@ -152,7 +185,30 @@ def test_quality_trainer_neutral_default_masking_and_weighted_gradient(tmp_path)
     _,s1=plain._next_sample();_,s2=neutral._next_sample();assert s1['decision_ns']==s2['decision_ns'] and s2['quality_weight']==1 and 'quality_weight' not in s1
     signals=pq.read_table(root/'signals'/f'{eid}.parquet').to_pylist();at=signals[2]['decision_ns']
     write_episode_feedback(root,eid,[FeedbackEvent(eid,0,'posthoc',1.,event_tag='episode_summary'),FeedbackEvent(eid,at,'posthoc',-3.)])
-    trainer=MixedGameTrainer(policy,{'game':root},keep_idle_ratio=1.,drop_prob=0.,use_quality_weights=True,seed=5)
+    options = dict(keep_idle_ratio=1., drop_prob=0., use_quality_weights=True, seed=5)
+    from legamer.adapters import trainer as trainer_module
+
+    def scalar_filter(ds, refs, weights):
+        class ScalarTrainer:
+            quality_weights = {'game': weights}
+
+        return [ref for ref in refs
+                if (first := ds.first_train_action(ref.episode_id, ref.tick_index)) < ds.horizon
+                and MixedGameTrainer._feedback_weights(ScalarTrainer, ref, ref.decision_ns, first+1)[first] > 0]
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(trainer_module, '_quality_training_refs', scalar_filter)
+        baseline = MixedGameTrainer(policy, {'game': root}, **options)
+    monkeypatch.setattr(feedback, '_RANGE_CACHE_MIN_BYTES', 1)
+    MixedGameTrainer(policy, {'game': root}, **options)  # Populate real startup cache.
+    assert (root/'.feedback-range-cache'/f'{eid}.arrow').exists()
+    trainer = MixedGameTrainer(policy, {'game': root}, **options)
+    assert trainer.mixed.games == baseline.mixed.games
+    for _ in range(20):
+        a = baseline.mixed.sample(baseline.rng)
+        b = trainer.mixed.sample(trainer.rng)
+        assert (a.episode_id, a.tick_index) == (b.episode_id, b.tick_index)
+    np.testing.assert_array_equal(baseline.quality_weights['game'][eid][0], trainer.quality_weights['game'][eid][0])
     assert all(r.tick_index!=2 for r in trainer.mixed.games['game'])
     # Fix RNG selection to a valid earlier anchor: zero-weight future label must also be masked.
     refs=trainer.mixed.games['game'];trainer.mixed.sample=lambda rng:next(r for r in refs if r.tick_index==1)
@@ -167,3 +223,106 @@ def test_quality_trainer_neutral_default_masking_and_weighted_gradient(tmp_path)
     d=Dummy();weighted=compute_joint_step_loss(d,{},quality_weight=3,recon_weight=0);weighted['loss'].backward();assert d.x.grad==12
     write_episode_feedback(root,eid,[FeedbackEvent(eid,0,'posthoc',-1.,event_tag='episode_summary')])
     with pytest.raises(ValueError,match='excludes all'):MixedGameTrainer(policy,{'game':root},use_quality_weights=True)
+
+
+def test_quality_tick_filter_uses_first_executable_slot_on_aligned_timeline():
+    from types import SimpleNamespace
+    from legamer.adapters.trainer import MixedGameTrainer, _quality_training_refs
+    from legamer.core.frame_stack import FRAME_PERIOD_NS
+    from legamer.dataset.window import LeGamerWindowDataset
+
+    offsets = np.array([[0, 4], [2, 4], [4, 4], [3, 4], [1, 4]], dtype=np.uint8)
+    times = np.arange(12, dtype=np.int64) * FRAME_PERIOD_NS
+    weights = np.ones(len(times), dtype=np.float32)
+    weights[[2, 8]] = 0.0
+    dataset = object.__new__(LeGamerWindowDataset)
+    dataset.first_action_index = 1
+    dataset.horizon = 4
+    dataset.episodes = {'aligned': dict(replay_action_windows=offsets)}
+    refs = [SimpleNamespace(game='game', episode_id='aligned', tick_index=tick, decision_ns=at)
+            for tick, at in enumerate(times[:len(offsets)] + 1)]
+    trainer = SimpleNamespace(quality_weights={'game': {'aligned': (weights, times)}})
+    expected = [ref for ref in refs
+                if (first := dataset.first_train_action(ref.episode_id, ref.tick_index)) < dataset.horizon
+                and MixedGameTrainer._feedback_weights(trainer, ref, ref.decision_ns, first+1)[first] > 0]
+    assert [ref.tick_index for ref in expected] == [1, 3, 4]
+    assert _quality_training_refs(dataset, refs, trainer.quality_weights['game']) == expected
+
+
+def test_quality_range_cache_reuses_mapping_and_invalidates_exact_inputs(tmp_path, monkeypatch):
+    from legamer.dataset import feedback
+
+    eid = 'e'
+    marker = tmp_path/'meta/episodes'/f'{eid}.parquet'
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    events = [
+        FeedbackEvent(eid, 0, 'posthoc', .5, outcome='win', event_tag='episode_summary'),
+        FeedbackEvent(eid, 100_000_000, 'hotkey', -.8, window_ms=50),
+        FeedbackEvent(eid, 50_000_000, 'hotkey', .2, window_ms=50, outcome='loss'),
+        FeedbackEvent(eid, 0, 'posthoc', .0, outcome='loss', event_tag='episode_summary'),
+        FeedbackEvent(eid, 0, 'posthoc', .2, outcome='win', event_tag='episode_summary'),
+    ]
+    write_episode_feedback(tmp_path, eid, events)
+    signals = [{'decision_ns': ns} for ns in (0, 50_000_000, 50_000_000, 100_000_000, 150_000_000)]
+    monkeypatch.setattr(feedback, '_RANGE_CACHE_MIN_BYTES', 1)
+
+    def compare(rows, **settings):
+        expected = compute_tick_weights(rows, events, **settings)
+        found = feedback.episode_tick_weights(tmp_path, eid, rows, **settings)
+        np.testing.assert_array_equal(found, expected)
+
+    compare(signals)
+    alternatives = dict(outcome_loss_weight=.4, positive_gain=2., max_weight=1.25, exclude_negative=False)
+    expected = compute_tick_weights(signals, events, **alternatives)
+    with monkeypatch.context() as warm:
+        def unexpected(*args):
+            pytest.fail('warm range cache reparsed the feedback sidecar')
+        warm.setattr(feedback, '_read_feedback_events', unexpected)
+        np.testing.assert_array_equal(feedback.episode_tick_weights(tmp_path, eid, signals, **alternatives), expected)
+
+    layout = [dict(decision_ns=ns) for ns in (1, 50_000_000, 75_000_000, 100_000_000, 160_000_000)]
+    compare(layout, **alternatives)
+    compare(list(reversed(layout)), **alternatives)
+    events[1] = FeedbackEvent(eid, 100_000_000, 'hotkey', 2., window_ms=100)
+    write_episode_feedback(tmp_path, eid, events)
+    compare(layout, **alternatives)
+    cache = tmp_path/'.feedback-range-cache'/f'{eid}.arrow'
+    cache.write_bytes(b'broken')
+    compare(layout, **alternatives)
+    (tmp_path/'feedback'/f'{eid}.parquet').write_bytes(b'not parquet')
+    with pytest.raises(ValueError):
+        feedback.episode_tick_weights(tmp_path, eid, layout, **alternatives)
+
+
+def test_feedback_port_round_trip_settings_and_score(tmp_path):
+    import os
+    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+    from PySide6.QtWidgets import QApplication
+    from legamer.ui.prefs import RecordingPrefs
+    from legamer.ui.score_hud import ScoreOverlay
+    from legamer.ui.settings_dialog import SettingsDialog
+
+    application = QApplication.instance() or QApplication([])
+    prefs = RecordingPrefs()
+    assert prefs.feedback_bridge_port is None
+    prefs.set_feedback_bridge_port(17845)
+    path = tmp_path/'prefs.json'
+    prefs.save(path)
+    saved = RecordingPrefs.load(path)
+    assert saved.effective_feedback_bridge_port() == 17845
+    assert saved.effective_feedback_bridge_port(17846) == 17846
+    assert saved.feedback_bridge_port == 17845
+    dialog = SettingsDialog()
+    seen = []
+    dialog.feedback_port_chosen.connect(seen.append)
+    dialog.feedback_port.setValue(17846)
+    dialog.save_feedback_port()
+    dialog.feedback_port.setValue(0)
+    dialog.save_feedback_port()
+    assert seen == [17846, None]
+    score = ScoreOverlay(clock=lambda: 100)
+    score.reading = {'event_count': 1, 'score': 21, 'reward': 1.}
+    assert score.live() and score.primary_runs()[0][0] == '21'
+    score.close()
+    dialog.close()

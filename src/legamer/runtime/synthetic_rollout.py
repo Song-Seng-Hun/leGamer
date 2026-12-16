@@ -6,16 +6,38 @@ from ..core.schema import FrameRecord
 from ..dataset.window import ObservationAssembler
 
 
+class _RolloutObservationWindow:
+    """Retain only frames that the next causal observation can still select."""
+
+    def __init__(self, episode_id):
+        self.episode_id = episode_id
+        self.assembler = ObservationAssembler()
+        self.frames = []
+        self.pictures = {}
+
+    def assemble(self, now_ns, turn, observation, state):
+        fid = f'{self.episode_id}-{turn}'
+        self.frames.append(FrameRecord(fid, self.episode_id, 'screen', turn, now_ns, now_ns,
+                                       observation.target_version))
+        self.pictures[fid] = observation.image
+        oldest_target = now_ns + self.assembler.offsets_ns[0]
+        # Keep the newest causal frame at the oldest requested timestamp,
+        # even when a capture gap puts that frame before the window.
+        while len(self.frames) > 1 and self.frames[1].available_ns <= oldest_target:
+            del self.pictures[self.frames.pop(0).frame_id]
+        return self.assembler.assemble(self.episode_id, now_ns, self.frames, self.pictures.__getitem__,
+                                       goal_text=observation.goal_text, state=state)
+
+
 def rollout(env,predict,*,max_chunks=8,episode_id='live'):
     if type(max_chunks) is not int or max_chunks<1: raise ValueError('positive rollout budget required')
-    assembler=ObservationAssembler(); ex=VirtualExecutor(lease_until_ms=100_000)
-    frames=[]; pictures={}; history=0; false=0; rejected=0; success=False; trace=[]; timings=[]
+    observations=_RolloutObservationWindow(episode_id); ex=VirtualExecutor(lease_until_ms=100_000)
+    history=0; false=0; rejected=0; success=False; trace=[]; timings=[]
     try:
         for turn in range(max_chunks):
-            now=ex.now_ms*1_000_000; obs=env.observe(); fid=f'{episode_id}-{turn}'
-            frames.append(FrameRecord(fid,episode_id,'screen',turn,now,now,obs.target_version)); pictures[fid]=obs.image
+            now=ex.now_ms*1_000_000; obs=env.observe()
             state=replace(ex.snapshot(cursor_uv=obs.cursor_uv),supported=(True,)+(False,)*62,last_executed=(0.,0.,0.))
-            sample=assembler.assemble(episode_id,now,frames,pictures.__getitem__,goal_text=obs.goal_text,state=state)
+            sample=observations.assemble(now,turn,obs,state)
             before=obs.cursor_uv; start=time.perf_counter(); step=predict(sample); timings.append((time.perf_counter()-start)*1000)
             # Prediction is complete; evaluator-only target access cannot condition it.
             target=env._target()

@@ -10,6 +10,7 @@ import numpy as np
 _NO_WINDOW={'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {}
 
 from ..core.recording_profile import stage,measure
+from .ffmpeg_probe_cache import FFmpegProbeReceipt
 
 _CAPABILITY_CACHE={}
 _DECODE_SYNC_CACHE={}
@@ -53,6 +54,13 @@ def ffmpeg_path(path=None):
         except OSError:pass  # Preserve ordinary probe/error behavior for unavailable paths.
         with _CAPABILITY_LOCK:cached=_CAPABILITY_CACHE.get(key)
         if fingerprint is not None and cached==fingerprint:return executable
+        receipt = FFmpegProbeReceipt(Path(executable))
+        if receipt.hit:
+            with _CAPABILITY_LOCK:
+                if len(_CAPABILITY_CACHE)>=64 and key not in _CAPABILITY_CACHE:_CAPABILITY_CACHE.pop(next(iter(_CAPABILITY_CACHE)))
+                _CAPABILITY_CACHE[key]=fingerprint
+            return executable
+        version_output = b''
         for option in ('-version','-encoders'):
             try:
                 result=subprocess.run([executable,'-hide_banner','-loglevel','error',option],stdin=subprocess.DEVNULL,capture_output=True,timeout=10,**_NO_WINDOW)
@@ -61,8 +69,10 @@ def ffmpeg_path(path=None):
                 break
             if result.returncode:
                 reason=f"{option} exit {result.returncode}: {result.stderr.decode('utf-8',errors='replace')[-300:]}"
-            elif option=='-version' and not result.stdout.startswith(b'ffmpeg version '):
-                reason='invalid FFmpeg version signature'
+            elif option=='-version':
+                version_output = result.stdout
+                if not version_output.startswith(b'ffmpeg version '):
+                    reason='invalid FFmpeg version signature'
             elif option=='-encoders':
                 names={parts[1] for line in result.stdout.splitlines() if len(parts:=line.split())>=2 and len(parts[0])==6 and parts[0].startswith(b'V')}
                 if b'libx264' not in names:reason='required libx264 encoder unavailable'
@@ -72,6 +82,7 @@ def ffmpeg_path(path=None):
                 with _CAPABILITY_LOCK:
                     if len(_CAPABILITY_CACHE)>=64 and key not in _CAPABILITY_CACHE:_CAPABILITY_CACHE.pop(next(iter(_CAPABILITY_CACHE)))
                     _CAPABILITY_CACHE[key]=fingerprint
+            receipt.remember_encoder(version_output)
             return executable
         rejected.append(f'{executable}: {reason}')
     detail='; '.join(rejected) if rejected else 'no executable found on PATH'
@@ -85,6 +96,13 @@ def _decode_sync_args(ffmpeg):
     except OSError:key=None
     with _CAPABILITY_LOCK:cached=_DECODE_SYNC_CACHE.get(key) if key is not None else None
     if cached is not None:return cached
+    receipt = FFmpegProbeReceipt(Path(ffmpeg).resolve())
+    if receipt.mode is not None:
+        if key is not None:
+            with _CAPABILITY_LOCK:
+                if len(_DECODE_SYNC_CACHE)>=64:_DECODE_SYNC_CACHE.clear()
+                _DECODE_SYNC_CACHE[key]=receipt.mode
+        return receipt.mode
     result=subprocess.run([ffmpeg,'-hide_banner','-h','full'],stdin=subprocess.DEVNULL,capture_output=True,timeout=10,**_NO_WINDOW)
     if result.returncode:raise RuntimeError('FFmpeg decode timing capability probe failed')
     lines=[line.lstrip() for line in result.stdout.splitlines()]
@@ -95,6 +113,7 @@ def _decode_sync_args(ffmpeg):
         with _CAPABILITY_LOCK:
             if len(_DECODE_SYNC_CACHE)>=64:_DECODE_SYNC_CACHE.clear()
             _DECODE_SYNC_CACHE[key]=mode
+    receipt.remember_mode(mode)
     return mode
 
 
@@ -130,7 +149,10 @@ def verify_quality(original,decoded,video_profile):
     # One fixed gate for compressed pixels; lossless requires exact equality.
     metrics=quality_metrics(original,decoded)
     if video_profile=='lossless_rgb':
-        if not np.array_equal(original,decoded): raise ValueError('lossless pixel parity failed')
+        # The exact absolute-error sum is zero only when every byte matches.
+        # Empty arrays retain the previous pixel-equality result.
+        if original.size and metrics['mae'] != 0.:
+            raise ValueError('lossless pixel parity failed')
     elif video_profile=='h264_yuv420p':
         if metrics['psnr_db']<MIN_PSNR_DB: raise ValueError('compressed video quality below 30dB PSNR')
     else: raise ValueError('unknown video profile')
@@ -161,37 +183,46 @@ def capture_vfr_pts(capture_ns, origin_ns):
     return (capture_ns - origin_ns) // (1_000_000_000 // VFR_TIME_BASE_DEN)
 
 
-def _write_vfr(raw_path,output_path,*,width,height,fps,settings,timestamps_ns):
-    """Software H264 with one packet per observation and actual capture PTS.
-
-    Synthetic CFR stays on encode_video's existing FFmpeg path. PyAV is an
-    explicit capture dependency; missing codecs fail, never fall back to CFR.
-    """
-    from fractions import Fraction
-    import av
+def _vfr_pts(timestamps_ns):
     times=list(timestamps_ns)
     if not times or any(type(t) is not int or t<0 for t in times) or any(b<=a for a,b in zip(times,times[1:])):
         raise ValueError('VFR requires strictly increasing integer capture timestamps')
     pts=[capture_vfr_pts(t,times[0]) for t in times]
     if any(b<=a for a,b in zip(pts,pts[1:])):raise ValueError('VFR timestamps collide at microsecond precision')
-    frame_bytes=width*height*3
-    if Path(raw_path).stat().st_size!=len(pts)*frame_bytes:raise ValueError('VFR raw frame count mismatch')
+    return pts
+
+
+def _write_vfr(raw_path,output_path,*,width,height,fps,settings,timestamps_ns):
+    pts = _vfr_pts(timestamps_ns)
+    frame_bytes = width * height * 3
+    if Path(raw_path).stat().st_size != len(pts) * frame_bytes:
+        raise ValueError('VFR raw frame count mismatch')
+    with Path(raw_path).open('rb') as raw:
+        frames = (raw.read(frame_bytes) for _ in pts)
+        _write_vfr_frames(frames, output_path, width=width, height=height, fps=fps, settings=settings, pts=pts)
+    return pts
+
+
+def _write_vfr_frames(frames, output_path, *, width, height, fps, settings, pts):
+    """Encode software H.264 using one frame per validated capture timestamp."""
+    from fractions import Fraction
+    import av
+
     duration={p:(pts[i+1]-p if i+1<len(pts) else round(VFR_TIME_BASE_DEN/fps)) for i,p in enumerate(pts)}
     tb=Fraction(1,VFR_TIME_BASE_DEN)
     codec='libx264' if settings['video_profile']=='h264_yuv420p' else 'libx264rgb'
-    with av.open(str(output_path),'w') as container,Path(raw_path).open('rb') as raw:
+    with av.open(str(output_path),'w') as container:
         stream=container.add_stream(codec,rate=fps)
         stream.width=width;stream.height=height;stream.pix_fmt='rgb24' if settings['video_profile']=='lossless_rgb' else 'yuv420p';stream.time_base=tb
         stream.codec_context.time_base=tb;stream.codec_context.thread_count=1
         stream.options=dict(preset='fast',crf=str(settings['crf']),g='10',keyint_min='10',sc_threshold='0',bf='0')
-        for at in pts:
-            image=np.frombuffer(raw.read(frame_bytes),dtype=np.uint8).reshape(height,width,3)
+        for at, payload in zip(pts, frames, strict=True):
+            image=np.frombuffer(payload,dtype=np.uint8).reshape(height,width,3)
             frame=av.VideoFrame.from_ndarray(image,format='rgb24');frame.pts=at;frame.time_base=tb
             for packet in stream.encode(frame):
                 packet.duration=duration[packet.pts];container.mux(packet)
         for packet in stream.encode():
             packet.duration=duration[packet.pts];container.mux(packet)
-    return pts
 
 
 def _verify_vfr_frames(path,pts):
@@ -236,8 +267,8 @@ def _verified_vfr_pixels(path,pts,width,height):
         frames.close()
 
 
-def decode_vfr_range(path, timestamps_us, *, width, height):
-    """Seek to the preceding keyframe and yield only the requested PTS range."""
+def decode_vfr_range(path, timestamps_us, *, width, height, copy=True):
+    """Seek and yield CHW frames. With copy=False, retain the packed RGB backing."""
     from fractions import Fraction
     import av
     from av.video.reformatter import VideoReformatter
@@ -260,7 +291,8 @@ def decode_vfr_range(path, timestamps_us, *, width, height):
             if (frame.width,frame.height)!=(width,height):
                 raise ValueError('decoded video geometry mismatch')
             packed=reformatter.reformat(frame,format='rgb24').to_ndarray()
-            yield np.ascontiguousarray(packed.transpose(2,0,1))
+            image = packed.transpose(2, 0, 1)
+            yield np.ascontiguousarray(image) if copy else image
             index+=1
             if index==len(expected):
                 return

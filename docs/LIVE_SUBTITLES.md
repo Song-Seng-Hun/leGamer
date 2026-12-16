@@ -5,6 +5,7 @@ When microphone recording is enabled, the tray shows a CPU-only multilingual Whi
 - No second microphone. The recorder taps existing16kHz mono PCM after writing the original spool.
 - CPU INT8,2threads, greedy decode; built-in Silero ONNX VAD; no torch/GPU in preview.
 - Latest3seconds submitted at most once per second. One pending input and output; old pending work is discarded under load. Results older than5seconds are hidden. Preview rows never enter TextEvent history, snapshots, performance logs or episode files.
+- After two minutes of continuous quiet microphone audio, the preview reaps its idle model in the background. The next qualified utterance retains its first audio window while the child loads again, so the first returning caption has cold-start delay.
 - An OS parent-lifetime sentinel exits the isolated child even if the tray is killed during model loading or decoding.
 - Stop/save closes the isolated child and discards preview buffers. UI hides captions during saving/focus pause. STT failure shows a caption warning while recording continues.
 - Capture exclusion uses the existing protected HUD; protection failure hides overlays. Real desktop capture exclusion must be verified on the target capture backend.

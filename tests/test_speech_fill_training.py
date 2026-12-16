@@ -24,13 +24,13 @@ def test_mixed_sample_optional_pending_metadata(tmp_path,monkeypatch):
     from legamer.adapters.trainer import MixedGameTrainer
     import legamer.dataset.speech_fill as fill
     root=tmp_path/'data';eid=data(root,replies=False);doc=pending_doc();doc['candidates'][0]['pieces'][0]['episode_id']=eid
-    monkeypatch.setattr(fill,'read_speech_fill_plan',lambda root:doc)
+    monkeypatch.setattr(fill,'read_speech_fill_plan',lambda root, *, _training_cache:doc)
     t=MixedGameTrainer(policy(),{'g':root},keep_idle_ratio=1.,drop_prob=0.,stateful=False)
     _,sample=t._next_sample();assert sample['speech_fill_pending'] is True
-    monkeypatch.setattr(fill,'read_speech_fill_plan',lambda root:dict(candidates=[]))
+    monkeypatch.setattr(fill,'read_speech_fill_plan',lambda root, *, _training_cache:dict(candidates=[]))
     empty=MixedGameTrainer(policy(),{'g':root},keep_idle_ratio=1.,drop_prob=0.,stateful=False)
     assert empty._next_sample()[1]['speech_fill_pending'] is False
-    monkeypatch.setattr(fill,'read_speech_fill_plan',lambda root:None)
+    monkeypatch.setattr(fill,'read_speech_fill_plan',lambda root, *, _training_cache:None)
     old=MixedGameTrainer(policy(),{'g':root},keep_idle_ratio=1.,drop_prob=0.,stateful=False)
     assert 'speech_fill_pending' not in old._next_sample()[1]
 
@@ -40,7 +40,7 @@ def test_joint_pending_masks_empty_gate_but_real_reply_wins(tmp_path,monkeypatch
     from legamer.adapters.dialogue_trainer import JointDialogueTrainer
     import legamer.dataset.speech_fill as fill
     root=tmp_path/'data';eid=data(root,replies=reply);doc=pending_doc();doc['candidates'][0]['pieces'][0]['episode_id']=eid
-    monkeypatch.setattr(fill,'read_speech_fill_plan',lambda root:doc)
+    monkeypatch.setattr(fill,'read_speech_fill_plan',lambda root, *, _training_cache:doc)
     t=JointDialogueTrainer(policy(),{'g':root},dialogue_jsonl=chat_file(tmp_path/'chat.jsonl'),dialogue_ratio=.5,keep_idle_ratio=1.,drop_prob=0.,max_bytes=96)
     result=t.train_step(kind='game')
     assert result['action_loss']>0

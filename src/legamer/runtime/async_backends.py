@@ -2,6 +2,8 @@
 from dataclasses import replace
 import time
 from ..core.codec import ActionChunk,ActionStep
+from ..core.deployment import DeploymentContract
+from ..core.vision_geometry import CANVAS_HW
 
 
 class MonotonicClock:
@@ -9,21 +11,26 @@ class MonotonicClock:
 
 
 class WindowCaptureSource:
-    def __init__(self,hwnd,pid,*,deployment_contract=None):
+    def __init__(self,hwnd,pid,*,deployment_contract=None,frame_size=None):
         from ..capture.backend import Win32Backend
-        from ..core.deployment import DeploymentContract
         self.deployment_contract=DeploymentContract.from_dict(deployment_contract) if deployment_contract is not None else None
         if self.deployment_contract is not None:self.deployment_contract.require_native()
+        declared=self.deployment_contract.frame_size if self.deployment_contract is not None else None
+        size=tuple(frame_size) if frame_size is not None else (declared or CANVAS_HW)
+        if declared is not None and size!=declared:raise ValueError('capture/deployment frame size mismatch')
         self.backend=Win32Backend(max_long_side=None);self.hwnd=hwnd;self.pid=pid;self.geometry=None
-        if self.deployment_contract is not None and self.deployment_contract.spatial_recipe=='aspect-letterbox-448x768-v1':
+        self.content_generation = 0
+        if size==CANVAS_HW:
             from ..capture.modern import ModernCaptureBackend
-            self.backend=ModernCaptureBackend(Win32Backend(frame_size=(448,768)))
+            self.backend=ModernCaptureBackend(Win32Backend(frame_size=size))
     def capture(self):
         state=self.backend.status(self.hwnd);reason=state.rejection(self.pid)
         if reason:raise RuntimeError(reason)
         if self.geometry is None:self.geometry=state.geometry
         if state.geometry!=self.geometry:raise RuntimeError('geometry_changed')
         capture=time.monotonic_ns();image=self.backend.capture_client(state)
+        if getattr(self.backend, 'profile_frame_kind', None) != 'cached':
+            self.content_generation += 1
         if self.deployment_contract is not None and tuple(image.shape[1:])!=self.deployment_contract.frame_size:raise ValueError('live capture spatial recipe mismatch')
         return image,capture,time.monotonic_ns()
     def close(self):
@@ -128,36 +135,61 @@ def _same_wire_value(value, expected):
 
 
 class HNetPolicyBackend:
-    # Tensor conversion consumes pixels without mutating the NumPy input.
-    accepts_reused_clip = True
+    # The synchronous calls only read pixels and never retain the NumPy input.
+    accepts_borrowed_clip = True
 
-    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8,action_format='action-v1',action_profile='ui_client_px',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2,pen_enabled=False):
+    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8,action_format='action-v1',action_profile='ui_client_px',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2,pen_enabled=False,frame_size=None):
         if type(pen_enabled) is not bool or pen_enabled and architecture!='unified_platon':raise ValueError('pen_enabled requires unified_platon architecture')
         import os,warnings,logging
+        from zipfile import is_zipfile
         if str(device).startswith('cuda'):
             value=os.environ.get('CUDA_LAUNCH_BLOCKING')
             logging.getLogger(__name__).info('Realtime CUDA_LAUNCH_BLOCKING=%r before Torch startup',value)
             if value=='1':warnings.warn('CUDA_LAUNCH_BLOCKING=1 diagnostic mode can violate realtime latency; caller debug choice retained',RuntimeWarning,stacklevel=2)
         import torch
         from ..adapters.hnets import HNetBCPolicy
+        contract=DeploymentContract.from_dict(deployment_contract) if deployment_contract is not None else None
+        declared=contract.frame_size if contract is not None else None
+        size=tuple(frame_size) if frame_size is not None else declared
+        if declared is not None and size!=declared:raise ValueError('policy/deployment frame size mismatch')
         config=vision_config if architecture=='unified_platon' else dict(vision_config or {})
-        if architecture!='unified_platon':config.setdefault('t_patch',4)
+        if architecture!='unified_platon':
+            config.setdefault('t_patch',4)
+            config.setdefault('img_size',size or CANVAS_HW)
         if motion is not None:
             from hnets.action_v2 import MotionSpec
             from ..core.action_v2 import motion_config_kwargs
             motion = MotionSpec(**motion_config_kwargs(motion))
+        elif contract is not None:
+            motion=contract.motion
         self.action_format=action_format;self.action_profile=action_profile
         self.torch=torch;self.device=device;self.last_talk=None;self.generate_talk=generate_talk;self._talk_sample=None
-        self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=device,horizon=horizon,vision_cfg=config,vision_backend='hit',architecture=architecture,max_center_tokens=max_center_tokens,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,action_profile=action_profile,motion=motion,deployment_contract=deployment_contract,with_audio=with_audio,central_every_n_ticks=central_every_n_ticks,pen_enabled=pen_enabled).eval()
-        if self.policy.frame_stack!=4:raise ValueError('async backend requires temporal4 policy')
+        state = None
         if policy_checkpoint is not None:
-            state=torch.load(policy_checkpoint,map_location='cpu',weights_only=True)
+            mapped = isinstance(policy_checkpoint, (str, os.PathLike)) and is_zipfile(policy_checkpoint)
+            state = torch.load(policy_checkpoint, map_location='cpu', weights_only=True, mmap=mapped)
+        source_check={}
+        if architecture=='unified_platon' and isinstance(state,dict):
+            metadata=state.get('metadata')
+            if isinstance(metadata,dict) and 'frozen_lm_sha256' in metadata:
+                expected=metadata['frozen_lm_sha256']
+                if not isinstance(expected,str) or len(expected)!=64 or any(ch not in '0123456789abcdef' for ch in expected):
+                    raise ValueError('invalid Platon frozen LM SHA-256')
+                source_check['_expected_frozen_lm_sha256']=expected
+        cuda_platon=architecture=='unified_platon' and torch.device(device).type=='cuda'
+        load_device='cpu' if cuda_platon else device
+        self.policy=HNetBCPolicy.from_checkpoint(checkpoint,device=load_device,horizon=horizon,vision_cfg=config,vision_backend='hit',architecture=architecture,max_center_tokens=max_center_tokens,generate_talk=generate_talk,max_talk_bytes=max_talk_bytes,action_format=action_format,action_profile=action_profile,motion=motion,deployment_contract=deployment_contract,with_audio=with_audio,central_every_n_ticks=central_every_n_ticks,pen_enabled=pen_enabled,**source_check).eval()
+        if self.policy.frame_stack!=4:raise ValueError('async backend requires temporal4 policy')
+        if size is not None and self.policy.frame_size!=size:raise ValueError('policy/runtime frame size mismatch')
+        if policy_checkpoint is not None:
             self.policy.load_policy_checkpoint(state)
-        self._cuda_vision_clip = _CudaVisionClip(torch) if (
-            architecture == 'unified_platon' and torch.device(device).type == 'cuda'
-        ) else None
-        if self._cuda_vision_clip is not None:
+            del state
+        self._cuda_vision_clip = _CudaVisionClip(torch) if cuda_platon else None
+        if cuda_platon:
+            # Validate checkpoints at FP32 above and skip the transient CUDA FP32 copy
+            # of projections that the live runtime stores in FP16.
             _store_live_projections_fp16(self.policy, torch.nn.Linear)
+            self.policy.to(device)
         self.validated_artifact=bool(self.policy.artifact_verified)
         self.deployment_contract=self.policy.deployment_contract
         self._deployment_wire=self.deployment_contract.to_dict() if self.deployment_contract is not None else None
@@ -180,10 +212,14 @@ class HNetPolicyBackend:
                 weight = self.policy.vision.patch_embed.proj.weight
                 images = self._cuda_vision_clip.prepare(sample, weight.device, weight.dtype)
                 sample = dict(sample, images=images)
-            chunk=self.policy.predict_chunk(sample,commit_prefix=commit_prefix,generate_talk=False)
+            kwargs={'defer_talk':True} if self.policy.architecture=='unified_platon' else {}
+            chunk=self.policy.predict_chunk(sample,commit_prefix=commit_prefix,generate_talk=False,**kwargs)
+        self.forecast_start_index = getattr(self.policy, 'forecast_start_index', None) if kwargs else None
+        self.forecast_checked_ns = getattr(self.policy, 'forecast_checked_ns', None) if kwargs else None
+        self.boundary_releases = getattr(self.policy, 'boundary_releases', None) if kwargs else None
         self.last_talk=None
         self._talk_sample={k:sample[k] for k in ('goal_text','talk_prompt_ids') if k in sample} if self.generate_talk else None
-        if getattr(chunk,'schema',None)=='kbm-pen-v1':return chunk
+        if chunk is None or getattr(chunk,'schema',None)=='kbm-pen-v1':return chunk
         if self.policy.action_format=='action-v2':
             from ..core.action_v2 import ActionChunkV2
             if type(chunk) is ActionChunkV2:return chunk
@@ -195,7 +231,10 @@ class HNetPolicyBackend:
     def after_plan_publish(self):
         """Run optional AR only after the model worker has published ready action."""
         if self.policy.architecture=='unified_platon':
-            self.last_talk=self.policy.last_talk;return
+            with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):
+                self.policy.finish_live_talk()
+            self.last_talk=self.policy.last_talk
+            return
         sample=self._talk_sample;self._talk_sample=None
         if sample is None:return
         with self.torch.no_grad(),self.torch.autocast('cuda',enabled=str(self.device).startswith('cuda'),dtype=self.torch.float16):
@@ -220,12 +259,11 @@ class SafeActuatorBackend:
         from ..core.action_v2 import ActionStateV2
         from ..core.codec import ActionState
         self.deployment_contract=DeploymentContract.from_dict(deployment_contract) if deployment_contract is not None else None
-        self.binding=IntentBinding(**values)
         if self.deployment_contract is not None:
-            c=self.deployment_contract
-            if self.binding.action_format!=c.action_format or self.binding.profile!=c.action_profile or tuple(self.binding.axis_range)!=c.motion.axis_range or self.binding.coordinate_transform_id!=c.motion.coordinate_transform_id:raise ValueError('actuator/deployment binding mismatch')
-            if allow_os_input:c.require_native()
+            values=self.deployment_contract.match_actuator_motion(values)
+            if allow_os_input:self.deployment_contract.require_native()
         elif allow_os_input:raise ValueError('native actuator requires verified deployment contract')
+        self.binding=IntentBinding(**values)
         backend=Win32Backend();clock=MonotonicClock();observed=backend.status(self.binding.hwnd);meta=observed.cursor_metadata()
         if self.binding.profile=='ui_client_px' and not meta['cursor_valid']:raise ValueError('initial observed UI cursor unavailable')
         if observed.geometry!=self.binding.geometry:raise ValueError('initial observed geometry/binding mismatch')
@@ -248,7 +286,11 @@ class SafeActuatorBackend:
         # Refresh observations; held/pending/owned remain the executor ledger.
         completed=self.confirmed_step(time.monotonic_ns())
         return c.core.snapshot(last_executed=(completed.dx,completed.dy,completed.wheel_y) if c.is_v2 and completed is not None else (0.,0.,0.),cursor_uv=(meta['cursor_u'],meta['cursor_v']) if meta['cursor_valid'] else (0.,0.),width=w,height=h,cursor_position_valid=meta['cursor_valid'],cursor_visible=meta['cursor_visible'])
-    def submit_plan(self,plan,*,anchor_ms,start_index):
+    def state_and_motion_carry(self):
+        with self.controller.lock:
+            return self.state(), self.controller.carry if self.controller.is_v2 else None
+
+    def submit_plan(self,plan,*,anchor_ms,start_index,observed_buttons=None,observed_motion=None,boundary_releases=None):
         """Enqueue the whole future suffix once; controller owns50ms execution."""
         if type(start_index) is not int or not 0<=start_index<plan.commit_prefix or type(anchor_ms) is not int:raise ValueError('phase-bound suffix required')
         if getattr(plan,'schema',None)=='kbm-pen-v1':
@@ -260,7 +302,9 @@ class SafeActuatorBackend:
         chunk=replace(plan,chunk_id=f'{plan.chunk_id}:{start_ms}',steps=steps,commit_prefix=len(steps),source=binding.source,target=binding.target,
             obs_id=binding.obs_id,start_ms=start_ms,available_at_ms=min(start_ms,self.controller.clock.now_ns()//1_000_000),lease_until_ms=binding.lease_until_ms)
         skipped_edges=any(any(s.commands) or s.wheel_y or s.text for s in plan.steps[:start_index])
-        return self.controller.submit(chunk,skipped_prefix=skipped_edges)
+        return self.controller.submit(chunk, skipped_prefix=skipped_edges,
+                                      observed_buttons=observed_buttons, observed_motion=observed_motion,
+                                      boundary_releases=boundary_releases)
 
     @property
     def last_rejection(self):return self.controller.last_rejection

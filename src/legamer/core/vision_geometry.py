@@ -4,6 +4,8 @@ import numpy as np
 from PIL import Image
 from .recording_profile import stage,measure
 
+CANVAS_HW = (448, 768)
+LEGACY_SQUARE_HW = (256, 256)
 RECIPE='aspect-letterbox-448x768-v1'
 
 @dataclass(frozen=True)
@@ -13,11 +15,11 @@ class LetterboxTransform:
     canvas_hw:tuple
     pad_ltrb:tuple
     @classmethod
-    def from_source(cls,source_hw,canvas_hw=(448,768)):
+    def from_source(cls,source_hw,canvas_hw=CANVAS_HW):
         if len(source_hw)!=2 or len(canvas_hw)!=2 or any(type(x) is not int or x<=0 for x in (*source_hw,*canvas_hw)):raise ValueError('positive integer geometry required')
         h,w=source_hw;ch,cw=canvas_hw;scale=min(cw/w,ch/h)
         rh,rw=max(1,round(h*scale)),max(1,round(w*scale))
-        if tuple(canvas_hw)==(448,768) and w*9==h*16:rh,rw=432,768
+        if tuple(canvas_hw)==CANVAS_HW and w*9==h*16:rh,rw=cw*9//16,cw
         l,t=(cw-rw)//2,(ch-rh)//2
         return cls(tuple(source_hw),(rh,rw),tuple(canvas_hw),(l,t,cw-rw-l,ch-rh-t))
     def source_to_canvas(self,x,y):

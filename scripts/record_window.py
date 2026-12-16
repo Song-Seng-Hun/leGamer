@@ -36,6 +36,8 @@ def main():
     import math
     if not math.isfinite(args.duration) or args.duration<=0:ap.error('duration must be finite and positive')
     if args.control_source!='demo' and not args.capture_input:ap.error('control-source requires capture-input')
+    from legamer.core.vision_geometry import CANVAS_HW,LEGACY_SQUARE_HW,RECIPE
+    side=args.max_long_side if args.max_long_side is not None else max(CANVAS_HW)
     contract=None;motion=None
     if args.action_format=='action-v2':
         from legamer.core.deployment import DeploymentContract
@@ -43,14 +45,13 @@ def main():
         from legamer.core.action_v2 import MotionSpec
         limit=args.motion_range or (256. if args.max_long_side==0 else 8192.)
         motion=MotionSpec(args.motion_profile,'physical_px' if args.motion_profile=='UI_PIXEL' else 'raw_count',(limit,limit),'client-physical:identity-v1' if args.motion_profile=='UI_PIXEL' else 'raw-counts:identity-v1')
-        recipe=dict(frame_size=(448,768),spatial_recipe='aspect-letterbox-448x768-v1') if args.max_long_side in (None,768) else {}
+        recipe=dict(frame_size=CANVAS_HW,spatial_recipe=RECIPE) if side==max(CANVAS_HW) else dict(frame_size=LEGACY_SQUARE_HW,spatial_recipe='full-target-bilinear-square-v1')
         contract=DeploymentContract(motion=motion,action_profile=motion.profile,recording_encoding=args.video_profile or 'h264_yuv420p',recording_crf=0 if args.video_profile=='lossless_rgb' else 20,**recipe).to_dict()
     if args.action_format=='action-v1' and args.motion_profile!='UI_PIXEL':ap.error('raw counts require v2')
-    side=args.max_long_side if args.max_long_side is not None else 768
     backend=Win32Backend(max_long_side=None if side<=0 else side)
-    if side==768:
+    if side==max(CANVAS_HW):
         from legamer.capture.modern import ModernCaptureBackend
-        backend=ModernCaptureBackend(Win32Backend(frame_size=(448,768)))
+        backend=ModernCaptureBackend(Win32Backend(frame_size=CANVAS_HW))
     if args.list_windows:
         print(json.dumps(backend.list_windows(),ensure_ascii=False));return
     if args.output_dir is None or (args.hwnd is None and args.title_contains is None):ap.error('capture requires output-dir and an explicit HWND or unambiguous title')

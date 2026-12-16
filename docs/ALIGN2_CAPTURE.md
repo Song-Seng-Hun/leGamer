@@ -1,7 +1,7 @@
 # Recording and native input alignment
 
 Install the existing UI/capture dependencies plus `pip install .[native-capture]`.
-The optional native extra pins MIT windows-capture2.0.1 and process-audio-capture1.0.0.
+The optional native extra pins MIT windows-capture2.0.1. Build the Windows per-process audio helper with `python scripts/build_game_audio.py` when enabling game audio in a source checkout.
 No native resources start on import. No network access occurs in tests.
 
 The normal tray at long-side768 uses WGC for the exact selected HWND, cropped
@@ -83,21 +83,19 @@ Microphone and game audio are separate sources and files. Mic stores lossless
 quiet warning while enabled. No online STT/GPU runs. Game audio uses INCLUDE
 process-tree WASAPI only, Windows build20348+ and a selected window PID;
 otherwise it reports disabled and never substitutes mixed desktop sound.
-`game_audio/raw-session-*.wav` preserves native audio, finalized at stop and removed only after all requested exports succeed;
-per-segment FLAC/JSON use the native rate/channels/width and clock crop. The
+`game_audio/raw-session-*.parts/` holds numbered, 8 MiB maximum PCM files from one continuous capture stream. Closed parts in the verified video prefix can be reclaimed during recording; the active part and unverified audio remain on disk;
+per-segment WavPack (`.wv`, float32) or FLAC (integer PCM) and JSON preserve the native rate, channels, sample precision and clock crop. The
 marker exists before a sidecar can attach. A source-format/export failure
 leaves the raw session and reports an error. Mic audio is never mixed into it
 by leGamer. Preferences apply on next recording start. Action capture OFF
 hides the keyboard/mouse HUD; mic OFF hides its meter.
-Game-audio alignment uses a host activation estimate, not a device sample clock;
-JSON records activation begin/end and that limitation. The native raw session
-is preserved for later correction. No sample-exact A/V synchronization is claimed.
+Game-audio alignment anchors sample zero to the first valid WASAPI packet QPC timestamp when available and records the observed clock residual in the sidecar. File boundaries do not reset this sample timeline. Jobs with reported discontinuities retain their raw parts for diagnosis.
 Mic startup failure remains visible on the meter and in the tray warning.
 
 Static WGC/DXGI surfaces remain valid when the API reports no changed frame;
 their last-update age is recorded. No-frame startup produces an explicit gap,
 and a missing selected monitor fails closed instead of choosing the primary.
-Real native access/session errors use the visible GDI fallback.
+Real native access/session errors use the visible GDI fallback. For the same monitor, the capture owner retries DXGI after 1 second, doubling subsequent waits up to 16 seconds. GDI supplies frames while a reopened handle waits for its first native frame for up to 1 second. The recording timing trace records native failures, retries and recovery without changing target admission.
 
 Verification scope: fixtures cover the state/packet/geometry/atomic writer/UI
 contracts; installed wheel import/API checks do not prove game capture or

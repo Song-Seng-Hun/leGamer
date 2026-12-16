@@ -30,6 +30,40 @@ fn pixel(value: i32) -> u8 {
     (value >> 22).clamp(0, 255) as u8
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn horizontal_four_channel(
+    source: *const u8,
+    row_pitch: usize,
+    column_pitch: usize,
+    weights: &[(usize, Vec<i32>)],
+    destination: &mut [u8],
+    reverse: bool,
+) {
+    use std::arch::x86_64::*;
+
+    let bias = _mm_set1_epi32(Q / 2);
+    let row_bytes = weights.len() * 3;
+    for (y, out) in destination.chunks_exact_mut(row_bytes).enumerate() {
+        let row = source.add(y * row_pitch);
+        for ((start, coeffs), rgb) in weights.iter().zip(out.chunks_exact_mut(3)) {
+            let first = row.add(*start * column_pitch);
+            let mut sums = bias;
+            for (i, &coeff) in coeffs.iter().enumerate() {
+                // The caller validated the complete span with four bytes per pixel.
+                let packed = first.add(i * column_pitch).cast::<i32>().read_unaligned();
+                let pixels = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(packed));
+                sums = _mm_add_epi32(sums, _mm_mullo_epi32(pixels, _mm_set1_epi32(coeff)));
+            }
+            let shifted = _mm_srai_epi32::<22>(sums);
+            let clamped = _mm_packus_epi16(_mm_packs_epi32(shifted, shifted), shifted);
+            let [a, g, b, _] = _mm_cvtsi128_si32(clamped).to_le_bytes();
+            let pixel = if reverse { [b, g, a] } else { [a, g, b] };
+            rgb.copy_from_slice(&pixel);
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn legamer_vision_version() -> u32 {
     1
@@ -107,19 +141,28 @@ pub unsafe extern "C" fn legamer_letterbox_u8(
         return -3;
     }
     intermediate.resize(h * resized_w * 3, 0);
-    for y in 0..h {
-        for (x, (start, coeffs)) in horizontal.iter().enumerate() {
-            let mut sums = [Q / 2; 3];
-            for (i, k) in coeffs.iter().enumerate() {
-                let at = y * row + (start + i) * column;
-                for c in 0..3 {
-                    sums[c] += *src.add(at + if reverse { 2 - c } else { c }) as i32 * k;
+    #[cfg(target_arch = "x86_64")]
+    let fast = channels == 4 && std::arch::is_x86_feature_detected!("sse4.1");
+    #[cfg(not(target_arch = "x86_64"))]
+    let fast = false;
+    if fast {
+        #[cfg(target_arch = "x86_64")]
+        horizontal_four_channel(src, row, column, &horizontal, &mut intermediate, reverse);
+    } else {
+        for y in 0..h {
+            for (x, (start, coeffs)) in horizontal.iter().enumerate() {
+                let mut sums = [Q / 2; 3];
+                for (i, k) in coeffs.iter().enumerate() {
+                    let at = y * row + (start + i) * column;
+                    for c in 0..3 {
+                        sums[c] += *src.add(at + if reverse { 2 - c } else { c }) as i32 * k;
+                    }
                 }
+                let at = (y * resized_w + x) * 3;
+                intermediate[at] = pixel(sums[0]);
+                intermediate[at + 1] = pixel(sums[1]);
+                intermediate[at + 2] = pixel(sums[2]);
             }
-            let at = (y * resized_w + x) * 3;
-            intermediate[at] = pixel(sums[0]);
-            intermediate[at + 1] = pixel(sums[1]);
-            intermediate[at + 2] = pixel(sums[2]);
         }
     }
     std::ptr::write_bytes(dst, 0, canvas_h * canvas_w * 3);

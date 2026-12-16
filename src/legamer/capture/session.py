@@ -1,5 +1,5 @@
 """Focus-gated, bounded selected-window sessions using the Step1 commit pipeline."""
-from dataclasses import asdict,dataclass
+from dataclasses import asdict,dataclass,replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Protocol
@@ -7,11 +7,16 @@ from uuid import uuid4
 import hashlib,json,os,math
 import numpy as np
 import time
+from .recovery import FRAME_JOURNAL
+from .backend import CaptureTargetChanged,WindowState
+from ..core.writer_lease import close_writer_lease,open_writer_lease
 from ..core.recording_profile import RecordingProfile,stage,measure
 from ..core.schema import EpisodeMeta,FrameRecord,RawInputEvent,ns
+from ..core.frame_stack import iter_label_frames
 from ..core.codec import ActionStep,CHANNELS
 from ..core.action_registry import CHANNELS_V2
 from ..core.action_v2 import MotionSpec
+from ..core.window_labels import SHELL_FOCUS_VIDEO_ONLY
 from ..dataset.recorder import EpisodeRecorder
 from ..dataset.video import ffmpeg_path,video_settings,MIN_PSNR_DB,capture_vfr_pts,VFR_TIME_BASE_DEN
 
@@ -49,6 +54,29 @@ class NoInputObserver:
     def reset(self):pass
 
 
+@dataclass(frozen=True)
+class _QueuedInputEvents:
+    path: Path
+    count: int
+    sha256: bytes
+    unsupported: dict[int, RawInputEvent]
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        digest = hashlib.sha256()
+        count = 0
+        with self.path.open('rb') as stream:
+            for index, line in enumerate(stream):
+                digest.update(line)
+                count += 1
+                event = self.unsupported.get(index)
+                yield event if event is not None else RawInputEvent(**json.loads(line))
+        if count != self.count or digest.digest() != self.sha256:
+            raise ValueError('queued input spool checksum/count mismatch')
+
+
 class WindowSegment(EpisodeRecorder):
     """Shares encoding, quality verification, asset hashes and atomic commit with Step1."""
     def __init__(self,session,start_ns):
@@ -61,14 +89,33 @@ class WindowSegment(EpisodeRecorder):
             hashlib.sha256(session.goal_text.encode()).hexdigest()[:24],0,session.split,'window_capture',start_ns=start_ns,end_ns=start_ns)
         self.info=session.info
         self.input_capture_enabled=not isinstance(session.observer,NoInputObserver)
-        self._open_spools()
+        self._open_spools(raw_binary=True)
+        self._raw_hash = hashlib.sha256()
+        self._unsupported_events = {}
+        self._tracking_json_cache = (None, None)
+        self.recovery_journal=self.stage/FRAME_JOURNAL
+        try:
+            self._recovery_fp=self.recovery_journal.open('x',encoding='utf-8',newline='\n')
+        except BaseException:
+            self.close()
+            raise
 
-    def append(self,image,state,capture_ns,available_ns,events):
+    def append(self,image,state,capture_ns,available_ns,events,*,shell_video=False):
         begin=len(self.raw)
         for e in events:
             row=RawInputEvent(f'{self.episode_id}:e{len(self.raw)}',self.episode_id,len(self.raw),
                 e.occurred_ns,e.available_ns,e.kind,e.channel,e.value)
-            self.raw.append(row);self._raw_fp.write(json.dumps(asdict(row),allow_nan=False)+'\n')
+            self.raw.append(row)
+            try:
+                line = json.dumps(vars(row), allow_nan=False)
+            except TypeError:
+                # A custom observer may include a nested dataclass payload.
+                line = json.dumps(asdict(row), allow_nan=False)
+            payload = (line + '\n').encode('utf8')
+            self._raw_fp.write(payload)
+            self._raw_hash.update(payload)
+            if row.kind == 'unsupported':
+                self._unsupported_events[row.sequence] = row
         self._raw_fp.flush()
         with measure("spool_format"):payload=image.transpose(1,2,0).tobytes()
         with measure("spool_write"):self._rgb_fp.write(payload)
@@ -80,26 +127,52 @@ class WindowSegment(EpisodeRecorder):
             raw_image_sha256=raw_hash,frame_height=int(image.shape[1]),frame_width=int(image.shape[2]),
             goal_text=self.env.goal_text,env_frame_seq=index,
             **state.cursor_metadata())
-        if hasattr(self.owner,'tracking_metadata'):row['window_tracking_json']=json.dumps(self.owner.tracking_metadata,ensure_ascii=False)
+        if hasattr(self.owner,'tracking_metadata'):
+            tracking = self.owner.tracking_metadata
+            if type(tracking) is dict and all(
+                type(key) is str and type(value) in (str, int, type(None)) for key, value in tracking.items()
+            ):
+                items = tuple(tracking.items())
+                key, encoded = self._tracking_json_cache
+                if key != items:
+                    encoded = json.dumps(tracking, ensure_ascii=False)
+                    self._tracking_json_cache = items, encoded
+                row['window_tracking_json'] = encoded
+            else:
+                row['window_tracking_json'] = json.dumps(tracking, ensure_ascii=False)
         if self.owner.input_enabled:
-            row['input_observed_until_ns']=self.owner.observer.observed_until_ns
-        if getattr(self.owner.backend,'geometry_metadata',None):row['vision_geometry_json']=json.dumps(self.owner.backend.geometry_metadata)
+            row['input_observed_until_ns']=capture_ns if shell_video else self.owner.observer.observed_until_ns
+        geometry = getattr(self.owner.backend, 'geometry_metadata', None)
+        if geometry:
+            encoded = getattr(self.owner.backend, 'geometry_metadata_json', None)
+            row['vision_geometry_json'] = json.dumps(geometry) if encoded is None else encoded
+        # The frame index follows its bytes. Flush to the OS for process-crash
+        # recovery; the rolling segment commit handles durable publication.
+        with measure('spool_write'):
+            self._rgb_fp.flush()
+            self._recovery_fp.write(json.dumps((capture_ns,row['frame_width'],row['frame_height'],raw_hash))+'\n')
+            self._recovery_fp.flush()
         self.frames.append(row);self.outcomes.append(dict(frame_id=row['frame_id'],task_done=False,state_json=None))
 
+    def defer_raw_events(self):
+        if self.raw:
+            self.raw = _QueuedInputEvents(Path(self._raw_fp.name), len(self.raw),
+                                          self._raw_hash.digest(), self._unsupported_events)
+
     def _signals(self):
+        raw = tuple(self.raw) if isinstance(self.raw, _QueuedInputEvents) else self.raw
         if self.owner.input_enabled:
             from ..core.window_labels import compile_window_labels,label_coverage
-            rows=compile_window_labels(self.raw,self.frames,start_ns=self.meta.start_ns,input_enabled=True,action_format=self.owner.action_format,motion=self.owner.motion)
+            rows=compile_window_labels(raw,self.frames,start_ns=self.meta.start_ns,input_enabled=True,action_format=self.owner.action_format,motion=self.owner.motion)
             self.label_coverage=label_coverage(rows)
             return rows
         # Screen-only or optional raw observations are not executed expert labels.
         # Never silently turn absence/discontinuity into supervised KEEP targets.
-        count=(self.frames[-1]['available_ns']-self.meta.start_ns)//50_000_000+1
+        decisions = range(self.meta.start_ns, self.frames[-1]['available_ns'] + 1, 50_000_000)
         rows=[];offset=0
-        for i in range(count):
-            decision=self.meta.start_ns+i*50_000_000;begin=offset
-            while offset<len(self.raw) and self.raw[offset].occurred_ns<decision+50_000_000:offset+=1
-            frame=next((r for r in reversed(self.frames) if r['available_ns']<=decision),None)
+        for i, (decision, frame) in enumerate(iter_label_frames(self.frames, decisions)):
+            begin=offset
+            while offset<len(raw) and raw[offset].occurred_ns<decision+50_000_000:offset+=1
             rows.append(dict(episode_id=self.episode_id,tick_index=i,decision_ns=decision,
                 labeler_version='window-unlabeled-v1',frame_id=frame['frame_id'] if frame else None,
                 raw_begin=begin,raw_stop=offset,held_before=[False]*63,input_state_known=False,
@@ -129,7 +202,21 @@ class WindowSegment(EpisodeRecorder):
         if self._closed:return
         for f in (self._raw_fp,self._rgb_fp):
             if not f.closed:f.close()
+        recovery=getattr(self,'_recovery_fp',None)
+        if recovery is not None:recovery.close()
+        if self._committed:
+            try:self.recovery_journal.unlink()
+            except OSError:pass  # Keep diagnostics if post-commit cleanup cannot run.
         self._closed=True  # Session, not each segment, owns .writer.lock.
+
+
+@dataclass(frozen=True)
+class PendingShellFrame:
+    image: np.ndarray
+    state: WindowState
+    capture_ns: int
+    profile_stamp: float | None
+    events: tuple[ObservedInput, ...]
 
 
 class CaptureSession:
@@ -154,6 +241,9 @@ class CaptureSession:
         try:import av  # VFR is required for live capture, before opening writers/devices.
         except ImportError as error:raise RuntimeError('live capture VFR requires leGamer[video] (PyAV)') from error
         self.split=split;self.observer=observer or NoInputObserver();self.input_enabled=getattr(self.observer,'capture_input',False) is True
+        self.input_state_ready=False
+        self._shell_video_active=False
+        self._pending_shell_frame=None
         self._input_closed=False
         if action_format=='action-v2' and (not self.input_enabled or getattr(self.observer,'action_format',None)!='action-v2'):raise ValueError('v2 capture requires explicit v2 input observer')
         state=backend.status(hwnd)
@@ -188,20 +278,27 @@ class CaptureSession:
         self.geometry=None;self.discontinuity='session_start';self.drop_count=0;self.closed=False;self.epoch_ns=None;self.last_capture_ns=-1
         self.captured_frames=0;self.long_capture_intervals=0;self.max_capture_interval_ns=0
         if startup_stages is not None:startup_stages['session_preflight']=time.perf_counter()-started_at
-        lock_start=time.perf_counter()
-        self.lock=self.root/'.writer.lock';self.lock_fd=os.open(self.lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
-        os.write(self.lock_fd,self.session_id.encode());os.fsync(self.lock_fd)
-        journal_start=time.perf_counter()
-        if startup_stages is not None:startup_stages['session_lock']=journal_start-lock_start
-        self.journal_path=self.root/'sessions'/f'{self.session_id}.jsonl';self.journal_path.parent.mkdir(parents=True,exist_ok=True)
+        if type(max_pending_seals) is not int or max_pending_seals<1:raise ValueError('positive seal queue bound required')
         self._drop_reason=None
         self._drop_checkpoint_ns=0
         self._pending_drop=None
         self._drop_recovery=None
-        self.journal=self.journal_path.open('x',encoding='utf-8',newline='\n')
-        self._log_entries(('start',dict(clock=clock.metadata(),hwnd=hwnd,pid=self.pid)),*self._initial_target_entries(state))
+        lock_start=time.perf_counter()
+        self.lock=self.root/'.writer.lock';self.lock_fd=open_writer_lease(self.lock)
+        self.journal=None
+        try:
+            os.write(self.lock_fd,self.session_id.encode());os.fsync(self.lock_fd)
+            journal_start=time.perf_counter()
+            if startup_stages is not None:startup_stages['session_lock']=journal_start-lock_start
+            self.journal_path=self.root/'sessions'/f'{self.session_id}.jsonl';self.journal_path.parent.mkdir(parents=True,exist_ok=True)
+            self.journal=self.journal_path.open('x',encoding='utf-8',newline='\n')
+            self._log_entries(('start',dict(clock=clock.metadata(),hwnd=hwnd,pid=self.pid)),*self._initial_target_entries(state))
+        except BaseException:
+            try:
+                if self.journal is not None:self.journal.close()
+            finally:close_writer_lease(self.lock,self.lock_fd)
+            raise
         if startup_stages is not None:startup_stages['session_journal']=time.perf_counter()-journal_start
-        if type(max_pending_seals) is not int or max_pending_seals<1:raise ValueError('positive seal queue bound required')
         self._task_registration = SimpleNamespace(task=None)
         self.pending_seals=[];self.max_pending_seals=max_pending_seals;self.seal_error=None;self.seal_requested=False;self.resume_split=False;self.writer_error=None
         self.performance=RecordingProfile(self.root/"performance"/(self.session_id+".json")) if os.environ.get("LEGAMER_CAPTURE_PROFILE")=="1" else None
@@ -236,12 +333,20 @@ class CaptureSession:
             self._drop_checkpoint_ns=pending['last_ns']
             self._pending_drop=None
 
-    def _note_drop(self,reason,count=1):
+    def _note_drop(self,reason,count=1,*,error=None):
+        self._pending_shell_frame=None
         self.drop_count+=count
-        self.discontinuity=reason;self.observer.reset();self.epoch_ns=None
+        self.discontinuity=reason;self.observer.reset();self.epoch_ns=None;self.input_state_ready=False
         now=self.clock.now_ns()
         if reason!=self._drop_reason:
-            self._log('drop',reason=reason,count=count,total=self.drop_count,ns=now)
+            details={} if error is None else dict(capture_error_type=type(error).__name__,capture_error=str(error)[:240])
+            if reason in ('focus_lost','capture_focus_lost','post_capture_focus_lost'):
+                snapshot=getattr(self.backend,'foreground_snapshot',None)
+                if snapshot is not None:
+                    try:foreground=snapshot()
+                    except OSError:foreground=None
+                    details.update(target_hwnd=self.hwnd,target_pid=self.pid,foreground=foreground)
+            self._log('drop',reason=reason,count=count,total=self.drop_count,ns=now,**details)
             self._drop_reason=reason;self._drop_checkpoint_ns=now
             return
         if self._pending_drop is None:
@@ -258,7 +363,7 @@ class CaptureSession:
         if self.sealer is not None and len(self.pending_seals)>=self.max_pending_seals:self.seal_requested=True;return False
         self.seal_requested=False;self.resume_split=False
         self.segment=None
-        if self.input_enabled:self.observer.reset()
+        if self.input_enabled:self.observer.reset();self.input_state_ready=False
         # Bind the segment's metadata and audio route before the next capture starts.
         tracking = getattr(self, 'tracking_metadata', None)
         segment.owner = SimpleNamespace(
@@ -277,7 +382,9 @@ class CaptureSession:
         if self.performance is not None:self.performance.queue_max=max(self.performance.queue_max,len(self.pending_seals)+1)
         if self.sealer is None:
             self._finalize_segment(segment);self._on_committed(segment)
-        else:self.pending_seals.append((segment,self.sealer.submit(self._finalize_segment,segment)))
+        else:
+            segment.defer_raw_events()
+            self.pending_seals.append((segment,self.sealer.submit(self._finalize_segment,segment)))
         return True
 
     @stage("seal_worker_total")
@@ -316,56 +423,104 @@ class CaptureSession:
             except BaseException as error:self.seal_error=error;raise
             self.pending_seals.pop(0);self._on_committed(segment)
 
-    def _drop(self,reason,*,count=1):
+    def _drop(self,reason,*,count=1,error=None):
         if self.input_enabled and self.segment is not None and self.segment.frames:
             self.segment.frames[-1]['input_end_reason']=reason
-        self._note_drop(reason,count)
+        self._note_drop(reason,count,error=error)
         self._seal();self.geometry=None
         return False
 
     def set_control_source(self,source):
         if not self.input_enabled:raise ValueError('control-source tags require input capture')
         self.observer.set_control_source(source)
+        self.input_state_ready=False
 
     def record_drop(self,reason,count=1):
         if type(count) is not int or count<1:raise ValueError('positive drop count required')
         return self._drop(reason,count=count)
 
-    @stage("poll_total")
-    def poll(self):
-        return self._poll()
+    def stage_shell_gap(self,shell_focus):
+        """Read one bound-window frame into RAM pending the next focus decision."""
+        if self.geometry is None:
+            return self._drop('focus_lost')
+        with measure('capture_shell_gap_probe'):
+            return self._poll(shell_video=True,shell_focus=shell_focus,stage_shell=True)
 
-    def _poll(self):
+    def finish_shell_gap(self,shell_focus,*,max_wait_ns=0):
+        pending,self._pending_shell_frame=self._pending_shell_frame,None
+        if pending is None:return
+        available_ns=self.clock.now_ns()
+        if shell_focus is None or available_ns-pending.capture_ns>max_wait_ns or not shell_focus():
+            return self._drop('focus_lost')
+        state=self.backend.status(self.hwnd)
+        if state.rejection(self.pid,shell_focus=shell_focus) or state.geometry!=pending.state.geometry:
+            return self._drop('focus_lost')
+        # It takes the next poll to authorize this frame. Keep its original
+        # capture time and expose it to the loader only from confirmation onward.
+        available_ns=self.clock.now_ns()
+        events=tuple(replace(event,available_ns=available_ns) for event in pending.events)
+        if events:available_ns+=1  # Publish the confirmed input boundary before its frame.
+        with measure('capture_shell_gap_confirmed'):
+            return self._accept_frame(pending.image,pending.state,pending.capture_ns,available_ns,events,
+                                      pending.profile_stamp,False,True)
+
+    @stage("poll_total")
+    def poll(self,*,shell_video=False,shell_focus=None):
+        return self._poll(shell_video=shell_video,shell_focus=shell_focus)
+
+    def _poll(self,*,shell_video=False,shell_focus=None,stage_shell=False):
         if self.closed:raise RuntimeError('session closed')
         self.drain_seals()
         if not self.resume_split and self.segment is not None and (self.seal_requested or len(self.segment.frames)>=self.max_frames):
             if not self._seal():
                 self._note_drop('seal_backpressure')
                 return False
-        before=self.backend.status(self.hwnd);reason=before.rejection(self.pid)
+        video_focus=shell_focus if shell_video else None
+        before=self.backend.status(self.hwnd);reason=before.rejection(self.pid,shell_focus=video_focus)
         if reason:return self._drop(reason)
         if self.resume_split:
             if not self._seal(drain=False):
                 self._note_drop('seal_backpressure')
                 return False
             if self.sealer is None or self.input_enabled:
-                return self._poll()  # Re-admit after inline encoding or an input observer reset.
+                return self._poll(shell_video=shell_video,shell_focus=shell_focus,stage_shell=stage_shell)  # Re-admit after inline encoding or an input observer reset.
         if self.geometry is not None and before.geometry!=self.geometry:return self._drop('geometry_changed')
         capture_ns=self.clock.now_ns();ns(capture_ns)
         profile_stamp=time.perf_counter() if self.performance is not None else None
         if self.segment is not None and capture_ns-self.segment.meta.start_ns>=self.max_ns:
             if not self._seal():
                 self._note_drop('seal_backpressure');return False
-            return self._poll()  # Encoding can take time; re-admit before observing anything new.
+            return self._poll(shell_video=shell_video,shell_focus=shell_focus,stage_shell=stage_shell)  # Encoding can take time; re-admit before observing anything new.
         if capture_ns<=self.last_capture_ns:raise ValueError('capture clock must increase')
         if self.epoch_ns is None:self.epoch_ns=capture_ns
         # Observer is invoked only inside an admitted target epoch. It must return
         # physical observations bound to this HWND/PID; default collects none.
-        with measure("input_observe"):events=tuple(self.observer.poll(before,self.clock))
-        try:image=self.backend.capture_client(before)
-        except OSError as error:return self._drop(getattr(error,'drop_reason','capture_failed'))   # e.g. capture_failed_black
+        if shell_video:
+            events=()
+            if self.input_enabled and (not self._shell_video_active or self.segment is None):
+                self.observer.reset()
+                self.input_state_ready=False
+                observed=self.segment.frames[-1]['input_observed_until_ns'] if self.segment is not None else capture_ns
+                # The last observation marks the end of verified input. The
+                # boundary becomes available when we first see shell focus.
+                events=(ObservedInput(self.hwnd,self.pid,observed,capture_ns,'boundary',
+                    value=dict(control_source=self.observer.control_source,reason=SHELL_FOCUS_VIDEO_ONLY),
+                    action_format=self.action_format),)
+        else:
+            with measure("input_observe"):events=tuple(self.observer.poll(before,self.clock))
+        try:
+            image=self.backend.capture_client(before,shell_focus=video_focus) if video_focus is not None else self.backend.capture_client(before)
+        except OSError as error:
+            if (not shell_video and isinstance(error,CaptureTargetChanged) and error.drop_reason=='capture_focus_lost'
+                    and shell_focus is not None and shell_focus()):
+                # Discard the just-polled events. On retry, insert the same
+                # video-only boundary as a shell transition seen before poll.
+                self._shell_video_active=False
+                with measure('capture_retry_shell_focus'):
+                    return self._poll(shell_video=True,shell_focus=shell_focus)
+            return self._drop(getattr(error,'drop_reason','capture_failed'),error=error)
         if self.deployment_contract is not None and tuple(image.shape[1:])!=self.deployment_contract.frame_size:raise ValueError('capture spatial recipe frame-size mismatch')
-        after=self.backend.status(self.hwnd);reason=after.rejection(self.pid)
+        after=self.backend.status(self.hwnd);reason=after.rejection(self.pid,shell_focus=video_focus)
         if reason:return self._drop('post_capture_'+reason)
         if after.geometry!=before.geometry:return self._drop('geometry_changed_during_capture')
         available_ns=self.clock.now_ns();ns(available_ns)
@@ -375,16 +530,30 @@ class CaptureSession:
         if self.segment is not None and self.segment.frames:
             expected=(int(self.segment.frames[0]['frame_height']),int(self.segment.frames[0]['frame_width']))
             if image.shape[1:]!=expected:return self._drop('frame_shape_changed')
+        input_state_ready=self.input_state_ready
         for event in events:
             gate=self.backend.status(self.hwnd)
-            if gate.rejection(self.pid) or gate.geometry!=before.geometry:return self._drop('input_focus_changed')
+            if gate.rejection(self.pid,shell_focus=video_focus) or gate.geometry!=before.geometry:return self._drop('input_focus_changed')
             if not isinstance(event,ObservedInput) or (event.hwnd,event.pid)!=(self.hwnd,self.pid) or not self.epoch_ns<=event.occurred_ns<=event.available_ns<=available_ns:
                 return self._drop('input_epoch_mismatch')
+            if event.kind in ('input_state','boundary','unsupported'):
+                input_state_ready=event.kind=="input_state"
         gate=self.backend.status(self.hwnd)
-        if gate.rejection(self.pid) or gate.geometry!=before.geometry:return self._drop('pre_storage_focus_changed')
+        if gate.rejection(self.pid,shell_focus=video_focus) or gate.geometry!=before.geometry:return self._drop('pre_storage_focus_changed')
         available_ns=max(self.clock.now_ns(),available_ns,max((e.available_ns+1 for e in events),default=available_ns));ns(available_ns)
+        if stage_shell:
+            self._pending_shell_frame=PendingShellFrame(image,after,capture_ns,profile_stamp,events)
+            return True
+        return self._accept_frame(image,after,capture_ns,available_ns,events,profile_stamp,input_state_ready,shell_video)
+
+    def _accept_frame(self,image,state,capture_ns,available_ns,events,profile_stamp,input_state_ready,shell_video):
         if self.segment is None:self.segment=self.segment_class(self,capture_ns)
-        with measure("frame_record_total"):self.segment.append(image,after,capture_ns,available_ns,events)
+        if shell_video:state=replace(state,cursor_x=None,cursor_y=None,cursor_visible=False)
+        with measure("frame_record_total"):
+            if shell_video:self.segment.append(image,state,capture_ns,available_ns,events,shell_video=True)
+            else:self.segment.append(image,state,capture_ns,available_ns,events)
+        self._shell_video_active=shell_video
+        self.input_state_ready=input_state_ready
         if self._drop_reason is not None:
             # Capture the time now; the next existing journal sync persists
             # this boundary without delaying the first resumed frame or its successor.
@@ -399,7 +568,7 @@ class CaptureSession:
             self.max_capture_interval_ns=max(self.max_capture_interval_ns,interval)
             if interval>100_000_000:self.long_capture_intervals+=1
         self.captured_frames+=1
-        self.geometry=before.geometry;self.last_capture_ns=capture_ns
+        self.geometry=state.geometry;self.last_capture_ns=capture_ns
         if len(self.segment.frames)>=self.max_frames:self._seal()
         return True
 
@@ -411,17 +580,21 @@ class CaptureSession:
     def close(self):
         if self.closed:return
         try:
+            self.finish_shell_gap(None)
             self.close_input()
             self.drain_seals(wait=True);self._seal();self.drain_seals(wait=True);self._log('stop',drop_count=self.drop_count,captured_frames=self.captured_frames,long_intervals_over_100ms=self.long_capture_intervals,max_capture_interval_ns=self.max_capture_interval_ns)
         except BaseException:
             if self.segment is not None:self.segment.close()
             raise
         finally:
-            if self.sealer is not None:self.sealer.shutdown(wait=True)
-            if self.owns_audio_exports:self.audio_exports.close(wait=self.wait_audio_on_close)
-            self.journal.close();os.close(self.lock_fd)
-            if self.lock.read_text()==self.session_id:self.lock.unlink()
-            self.closed=True
+            try:
+                if self.sealer is not None:self.sealer.shutdown(wait=True)
+                if self.owns_audio_exports:self.audio_exports.close(wait=self.wait_audio_on_close)
+            finally:
+                try:self.journal.close()
+                finally:
+                    close_writer_lease(self.lock,self.lock_fd)
+                    self.closed=True
             if self.performance is not None:self.performance.save(drop_count=self.drop_count,complete=True)
 
     def __enter__(self):return self

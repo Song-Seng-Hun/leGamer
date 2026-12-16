@@ -35,6 +35,8 @@ def test_tray_menu_items_and_enable_rules(app):
         assert 'cancel' not in menu.items and all('저장하지 않고' not in a.text() for a in menu.actions())
         assert menu.items['toggle'].text()=='정지\tPause' and not menu.items['record'].isVisible()
         menu.aboutToShow.emit();assert 'pick' not in calls   # no window refresh while recording
+        menu.set_state(dict(active=True,status='paused_focus',waiting_for_window_focus=True))
+        assert menu.status.text().startswith('● 선택 창 포커스 대기')
         menu.set_state(dict(active=True,status='paused_focus',emergency=True))
         assert menu.items['record'].isVisible() and menu.items['toggle'].text()=='정지\tPause'   # 재개 shows only after an emergency stop
         menu.set_state(dict(active=False,status='executing'));assert menu.items['toggle'].text()=='긴급 정지\tPause'   # kill switch while the AI runs

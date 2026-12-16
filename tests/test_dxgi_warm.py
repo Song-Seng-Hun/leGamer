@@ -77,6 +77,53 @@ def test_expired_warm_session_reopens_once_before_fallback(closed):
         assert len(created)==2 and created[0].closed and b.backend_name=='dxgi'
     finally:b.close()
 
+def test_wgc_idle_source_starts_only_on_record_and_is_bound_to_same_window():
+    from dataclasses import replace
+    import threading
+
+    state=WindowState(12,42,width=768,height=448)
+    owners=[]
+    class Source:
+        def __init__(self,*,defer_start):
+            assert defer_start
+            self.started=threading.Event()
+            self.closed=False
+            self.reads=0
+        def start_window(self):
+            assert not self.closed
+            self.started.set()
+        def grab(self,state):
+            assert self.started.is_set() and not self.closed
+            self.reads+=1
+            return np.full((3,state.height,state.width),42,np.uint8)
+        def close(self):self.closed=True
+    def factory(_,*,target_kind,defer_start):
+        assert target_kind=='window'
+        owner=Source(defer_start=defer_start)
+        owners.append(owner)
+        return owner
+
+    backend=ModernCaptureBackend(SimpleNamespace(status=lambda _:state),source_factory=factory)
+    try:
+        assert backend.prepare_idle_window(state) and backend.prepare_idle_window(state)
+        assert len(owners)==1 and not owners[0].started.is_set() and owners[0].reads==0
+        with backend.activate_window_at_record(state) as adopt:
+            assert owners[0].started.wait(1)
+            adopt(replace(state,hwnd=13),None)
+        assert owners[0].closed and backend.source is None and owners[0].reads==0
+
+        assert backend.prepare_idle_window(state)
+        backend.invalidate_idle_window()
+        assert owners[1].closed and not owners[1].started.is_set()
+        with backend.activate_window_at_record(state) as adopt:
+            assert owners[2].started.wait(1) and owners[2].reads==0
+            adopt(state,None)
+        assert backend.source is owners[2] and backend.backend_name=='wgc'
+        assert backend.capture_client(state).shape==(3,448,768) and owners[2].reads==1
+    finally:backend.close()
+    assert all(owner.closed for owner in owners)
+
+
 def test_tray_only_prepares_when_ready_and_idle(tmp_path,monkeypatch):
     from PySide6.QtWidgets import QApplication
     from legamer.ui.app import IoWorker
@@ -104,3 +151,70 @@ def test_tray_only_prepares_when_ready_and_idle(tmp_path,monkeypatch):
     ctrl.poll=lambda:None
     worker.tick()
     assert calls==['prepare','invalidate']
+
+
+
+def test_active_dxgi_retries_on_same_monitor_with_bounded_fallback(tmp_path,monkeypatch):
+    import json
+    from legamer.capture import modern
+    from legamer.core.recording_profile import RecordingProfile, profile_scope
+
+    monitor=MonitorInfo(1,0,0,768,448)
+    state=WindowState(1,os.getpid(),width=768,height=448)
+    clock=SimpleNamespace(now=0.)
+    monkeypatch.setattr(modern,'time',SimpleNamespace(monotonic=lambda:clock.now))
+    sources=[]
+    attempts=[]
+    gdi=np.full((3,448,768),42,np.uint8)
+    native=np.full((3,448,768),123,np.uint8)
+    class Source:
+        closed=False
+        def __init__(self,result):self.result=result
+        def grab(self,_):
+            assert not self.closed
+            if self.result is not None:raise self.result
+            return native
+        def close(self):self.closed=True
+
+    def factory(selected,*,target_kind,monitor_index):
+        assert selected==state and target_kind=='monitor' and monitor_index==1
+        assert all(source.closed for source in sources)
+        attempts.append(clock.now)
+        if len(attempts)==2:raise OSError('output unavailable')
+        result={
+            1:OSError('DXGI access lost'),
+            3:modern.CapturePending('awaiting first frame'),
+        }.get(len(attempts))
+        sources.append(Source(result))
+        return sources[-1]
+
+    metadata=SimpleNamespace(monitors=lambda:[monitor],status=lambda _:state,capture_client=lambda _:gdi)
+    backend=ModernCaptureBackend(metadata,target_kind='monitor',source_factory=factory)
+    profile=RecordingProfile(tmp_path/'profile.json')
+    try:
+        with profile_scope(profile):
+            for now in (0.,.5,1.,2.,3.,3.5,4.,6.,7.99):
+                clock.now=now
+                assert np.all(backend.capture_client(state)==42)
+                assert backend.backend_name=='gdi'
+            assert attempts==[0.,1.,3.]
+            assert sources[-1].closed
+            clock.now=8.
+            assert np.all(backend.capture_client(state)==123)
+            assert backend.backend_name=='dxgi' and not backend.fallback_reason
+            sources[-1].result=OSError('another device reset')
+            clock.now=9.
+            assert np.all(backend.capture_client(state)==42)
+            clock.now=10.
+            assert np.all(backend.capture_client(state)==123)
+            assert attempts==[0.,1.,3.,8.,10.]
+    finally:backend.close()
+    assert all(source.closed for source in sources)
+    profile.save(drop_count=0,complete=True)
+    transitions=json.loads(profile.path.read_text())['timing_trace']['capture_transitions']
+    assert [event for _,event,_ in transitions]==[
+        'dxgi_read_failed','dxgi_retry','dxgi_open_failed','dxgi_retry',
+        'dxgi_first_frame_failed','dxgi_retry','dxgi_recovered',
+        'dxgi_read_failed','dxgi_retry','dxgi_recovered',
+    ]
+    assert 'DXGI access lost' in transitions[0][2]

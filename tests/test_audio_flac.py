@@ -9,7 +9,7 @@ from legamer.runtime.game_audio import ProcessGameAudio
 
 
 def decode(path,width=2):
-    fmt={1:'u8',2:'s16le',3:'s24le',4:'s32le'}[width]
+    fmt={1:'u8',2:'s16le',3:'s24le',4:'s32le','float32':'f32le'}[width]
     result=subprocess.run([ffmpeg_path(),'-hide_banner','-loglevel','error','-i',str(path),'-f',fmt,'-acodec','pcm_'+fmt,'pipe:1'],capture_output=True,check=True,
                           **({'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {}))
     return result.stdout
@@ -44,15 +44,16 @@ def test_mic_block_recovery_detects_last_sample_and_truncated_spool(tmp_path,mon
     monkeypatch.setattr(voice_capture, 'PCM_BLOCK_BYTES', 8)
     samples = np.arange(16, dtype='<i2')
     marker(tmp_path,'e')
+    origin = 50_000_000
     audio = RecordingAudioSidecar(Mic(samples.tobytes()),spool_dir=tmp_path/'spool',
-                                  clock=lambda:0,background=False)
+                                  clock=lambda:origin,background=False)
     try:
         audio.pump()
-        crop = dict(start_ns=125_000,end_ns=1_125_000)
+        crop = dict(start_ns=origin + 125_001, end_ns=origin + 1_125_001)
         dest = audio.commit(tmp_path,'e',**crop)
         assert decode(dest) == samples[2:].tobytes()
         meta = json.loads(dest.with_suffix('.json').read_text())
-        assert (meta['frames'],meta['short_tail_samples'],meta['audio_start_ns']) == (14,2,125_000)
+        assert (meta['frames'],meta['short_tail_samples'],meta['audio_start_ns']) == (14,2,origin + 125_000)
         assert audio.commit(tmp_path,'e',replay=True,**crop) == dest
         tampered = samples[2:].copy()
         tampered[-1] += 1
@@ -94,33 +95,34 @@ def test_game_wasapi_float32_waveex_preserves_exact_frames(tmp_path,truncated,mo
     from legamer.runtime import game_audio
     monkeypatch.setattr(game_audio,'PCM_BLOCK_BYTES',8)
     import soundfile as sf
-    samples=np.array([[0.1,-0.0],[1.25,-1.5],[0.0,0.2],[-0.9,0.3]],dtype='<f4')
+    samples=np.array([[0.1,0.0],[1.25,-1.5],[-0.0,0.2],[-0.9,0.3]],dtype='<f4')
 
     class Capture:
         def __init__(self,**kw):self.path=Path(kw['output_path'])
         def start(self):pass
         def stop(self):
-            sf.write(self.path,samples,8000,format='WAVEX',subtype='FLOAT')
+            sf.write(self.path,samples,44100,format='WAVEX',subtype='FLOAT')
             if truncated:
                 data=self.path.read_bytes()
                 self.path.write_bytes(data[:-4])
 
-    game=ProcessGameAudio(42,tmp_path,lambda:0,capture_factory=Capture)
+    origin = 9_100_000_000_000_000
+    game=ProcessGameAudio(42,tmp_path,lambda:origin,capture_factory=Capture)
     marker(tmp_path,'e')
-    segments=(('e',125_000,375_000),)
+    segments=(('e',origin + 22_676,origin + 68_028),)
     game.stop_capture();game.prepare_finalization(segments)
     original=game.path.read_bytes()
-    dest=tmp_path/'game_audio/e.wav'
+    dest=tmp_path/'game_audio/e.wv'
     if truncated:
         with pytest.raises(ValueError,match='truncated float WAV'):game.finalize(segments)
         assert game.path.read_bytes()==original and game.job_path.is_file() and not dest.exists()
     else:
         game.finalize(segments)
-        decoded,rate=sf.read(dest,dtype='float32')
-        assert decoded.tobytes()==samples[1:3].tobytes() and rate==8000
+        assert decode(dest,'float32')==samples[1:3].tobytes()
         assert not game.path.exists() and not game.job_path.exists()
         info=json.loads(dest.with_suffix('.json').read_text())
-        assert (info['codec'],info['sample_format'],info['audio_start_ns'],info['video_end_ns'])==('wav','float32',125_000,375_000)
+        assert (info['codec'],info['sample_format'],info['audio_start_ns'],info['video_end_ns'])==('wavpack','float32',origin + 22_675,origin + 68_028)
+        assert info['sample_rate']==44100 and info['channels']==2 and info['file']=='e.wv'
 
 
 def test_game_compression_smaller_than_wav(tmp_path):
@@ -166,7 +168,8 @@ def test_stt_mixed_flac_and_wav_rejects_ambiguous_episode(tmp_path):
     assert backup.is_file()
 
 
-def test_partial_game_commit_error_preserves_raw_and_first_clip(tmp_path,monkeypatch):
+@pytest.mark.parametrize('failure',['encode','metadata'])
+def test_partial_game_commit_error_preserves_raw_and_first_clip(tmp_path,monkeypatch,failure):
     raw=b'\1\0'*32000
     class Capture:
         def __init__(self,**kw):self.path=kw['output_path']
@@ -181,10 +184,39 @@ def test_partial_game_commit_error_preserves_raw_and_first_clip(tmp_path,monkeyp
         encodes.append(args)
         if len(encodes)==2:raise sf.LibsndfileError(0,'fixture second failure')
         return original(*args,**kwargs)
-    monkeypatch.setattr(sf,'SoundFile',run)
-    with pytest.raises(RuntimeError,match='FLAC'):game.finish([('one',0,1_000_000_000),('two',1_000_000_000,2_000_000_000)])
-    assert game.path.is_file() and (game.folder/'one.json').is_file() and (game.folder/'one.flac').is_file()
-    assert not (game.folder/'two.flac').exists() and not (game.folder/'two.json').exists()
+    segments = [('one',0,1_000_000_000),('two',1_000_000_000,2_000_000_000)]
+    game.stop_capture()
+    game.prepare_finalization(segments)
+    if failure == 'encode':
+        monkeypatch.setattr(sf,'SoundFile',run)
+        expected, message = RuntimeError, 'FLAC'
+    else:
+        replace_file = os.replace
+
+        def fail_marker(src, dest):
+            if dest == game.folder/'two.json':
+                assert (game.folder/'two.flac').is_file()
+                assert json.loads(src.read_text(encoding='utf8'))['file'] == 'two.flac'
+                raise OSError('fixture clip JSON replace failed')
+            return replace_file(src, dest)
+
+        monkeypatch.setattr(os, 'replace', fail_marker)
+        expected, message = OSError, 'clip JSON replace failed'
+    with pytest.raises(expected,match=message):
+        game.finalize(segments)
+    with wave.open(str(game.path),'rb') as retained:
+        assert retained.readframes(retained.getnframes()) == raw
+    assert game.job_path.is_file()
+    assert (game.folder/'one.json').is_file() and decode(game.folder/'one.flac') == raw[:32000]
+    second=game.folder/'two.flac'
+    assert second.exists()==(failure=='metadata') and not (game.folder/'two.json').exists()
+    first=game.folder/'one.flac';mtime=first.stat().st_mtime_ns
+    orphan_mtime=second.stat().st_mtime_ns if second.exists() else None
+    monkeypatch.undo()
+    assert game.finalize(segments)==2 and first.stat().st_mtime_ns==mtime
+    if orphan_mtime is not None:assert second.stat().st_mtime_ns==orphan_mtime
+    assert decode(second)==raw[32000:] and not game.job_path.exists() and not game.path.exists()
+    assert not list(game.folder.glob('.*.tmp'))
 
 
 def test_mic_encode_and_flac_decode_are_headless_and_failure_retains_pcm(tmp_path,monkeypatch):
@@ -245,8 +277,30 @@ def test_offline_alignment_prefers_flac_and_uses_audio_clock(tmp_path,monkeypatc
     (audio/f'{eid}.json').write_text(json.dumps(dict(audio_start_ns=900_000_000)))
     transcript=tmp_path/'transcript.json';transcript.write_text(json.dumps(dict(segments=[dict(start=.5,end=1.,text='go')])) )
     monkeypatch.setattr(sys,'argv',['align','--dataset-root',str(root),'--episode-id',eid,'--transcript-json',str(transcript)])
-    runpy.run_path(str(Path(__file__).resolve().parents[1]/'scripts/align_voice_goals.py'),run_name='__main__')
+    with pytest.raises(SystemExit) as result:
+        runpy.run_path(str(Path(__file__).resolve().parents[1]/'scripts/align_voice_goals.py'),run_name='__main__')
+    assert result.value.code in (None, 0)
     rows=read_episode_goals(root,eid);assert rows[0]['start_ns']==1_400_000_000 and rows[0]['audio_relpath']==f'audio/{eid}.flac'
+
+
+def test_offline_alignment_preserves_manual_timeline(tmp_path, monkeypatch, capsys):
+    import runpy
+    import sys
+    from legamer.dataset.voice_goals import GoalSegment, write_episode_goals
+    from test_step9f_quality_feedback import record
+
+    root = tmp_path/'data'
+    eid = record(root)
+    path = write_episode_goals(root, eid, [GoalSegment(eid, 0, 1000, 'Keep', 'manual_timeline')])
+    original = path.read_bytes()
+    monkeypatch.setattr(sys, 'argv', ['align', '--dataset-root', str(root), '--episode-id', eid,
+                                      '--transcript-json', str(tmp_path/'unused.json')])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(Path(__file__).resolve().parents[1]/'scripts/align_voice_goals.py'),
+                       run_name='__main__')
+    assert exc.value.code == 2
+    assert 'protected goals' in capsys.readouterr().err
+    assert path.read_bytes() == original
 
 
 def test_missing_encoder_is_unavailable_before_mic_source_start(tmp_path,monkeypatch):
@@ -269,16 +323,38 @@ def test_no_game_segment_coverage_retains_unexported_raw(tmp_path):
     assert game.path.is_file() and not (game.folder/'e.flac').exists()
 
 
-@pytest.mark.parametrize('failure',['source','empty','marker'])
-def test_any_commit_failure_keeps_pcm_and_clock_after_close(tmp_path,failure):
+@pytest.mark.parametrize('failure',['source','empty','marker','clip_metadata'])
+def test_any_commit_failure_keeps_pcm_and_clock_after_close(tmp_path,failure,monkeypatch):
     data=b'\1\0'*1600 if failure!='empty' else b''
     audio=RecordingAudioSidecar(Mic(data),spool_dir=tmp_path/'spool',clock=lambda:123,background=False)
     audio.pump()
     if failure!='marker':marker(tmp_path,'e')
     if failure=='source':audio.error=OSError('fixture WinMM overrun')
-    with pytest.raises((RuntimeError,ValueError)):audio.commit(tmp_path,'e',start_ns=123,end_ns=100_000_123)
-    audio.close()
-    info=json.loads(audio.meta_path.read_text());assert info==dict(format='legamer-mic-spool-v1',origin_ns=123,sample_rate=16000,channels=1,sample_width=2)
+    if failure == 'clip_metadata':
+        replace_file = os.replace
+        clip_dir = tmp_path/'audio'
+
+        def fail_marker(src, dest):
+            if dest == clip_dir/'e.json':
+                assert (clip_dir/'e.flac').is_file()
+                assert json.loads(src.read_text(encoding='utf8'))['frames'] == 1600
+                raise OSError('fixture clip JSON replace failed')
+            return replace_file(src, dest)
+
+        monkeypatch.setattr(os, 'replace', fail_marker)
+        with pytest.raises(OSError, match='clip JSON replace failed'):
+            audio.commit(tmp_path,'e',start_ns=123,end_ns=100_000_123)
+        assert audio.deferred_path.is_file()
+        audio.close()
+        assert audio.deferred_path.is_file()
+        assert json.loads(audio.meta_path.read_text())['finalization']=='episode_exports_pending'
+        assert not list(clip_dir.iterdir())
+    else:
+        with pytest.raises((RuntimeError,ValueError)):
+            audio.commit(tmp_path,'e',start_ns=123,end_ns=100_000_123)
+        audio.close()
+        info=json.loads(audio.meta_path.read_text())
+        assert info==dict(format='legamer-mic-spool-v1',origin_ns=123,sample_rate=16000,channels=1,sample_width=2)
     assert audio.path.read_bytes()==data and audio.closed
 
 

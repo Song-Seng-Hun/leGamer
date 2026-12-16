@@ -95,11 +95,29 @@ def test_trace_records_exact_gap_boundary_and_bounds_retained_spans(tmp_path):
     p.save(drop_count=0,complete=True)
     trace=json.loads(p.path.read_text())['timing_trace']
     assert trace['frame_gaps_over_100ms']==[[150_000_000,255_000_000,1_100_000,1_205_000]]
+    assert trace['gap_callback_timing']==[None]
     assert trace['dropped_spans']==1 and len(trace['spans'])==24000
     assert trace['spans'][0][0] == 'capture_backend.copy'
     assert trace['spans'][0][2:] == [1_130_001,40_000]
     assert trace['spans'][-1][0] == 'video_encode'
     assert trace['spans'][-1][2:] == [1_154_000,40_000]
+
+def test_gap_callback_timing_counts_only_top_level_callbacks(tmp_path):
+    p=RecordingProfile(tmp_path/'report.json')
+    origin=p.started
+    p.frame(0,origin+.010)
+    p.frame(150_000_000,origin+.160)
+    p.add('io_tick_total',.025,started=origin)
+    p.add('controller_poll',.020,started=origin)
+    p.add('video_encode',.2,started=origin)
+    p.add('io_tick_total',.020,started=origin+.050)
+    p.add('recording_storage_check',.010,started=origin+.050)
+    p.add('io_tick_total',.020,started=origin+.150)
+    p.save(drop_count=0,complete=True)
+    trace=json.loads(p.path.read_text())['timing_trace']
+    assert trace['gap_callback_timing']==[[45000,105000,80000]]
+    assert 'recording_storage_check' in {span[0] for span in trace['spans']}
+
 
 def test_late_audio_report_does_not_revert_capture_completion_or_drop_count(tmp_path,monkeypatch):
     from types import SimpleNamespace

@@ -38,10 +38,15 @@ def extract_roi_patch(frame_chw_uint8,roi,size=(32,32)):
     return _extract(image,_indices(*image.shape[1:],roi,size))
 
 
-def _similarity(a,b,centered_b,norm_b):
+def _center_stats(patch):
+    centered = (patch - patch.mean()).reshape(-1)
+    return centered, float(np.sqrt(np.dot(centered, centered)))
+
+
+def _similarity(a,b,centered_a,norm_a,centered_b,norm_b):
     l1=max(0.,min(1.,1.-float(np.abs(a-b).mean())))
     if norm_b<1e-8:return l1
-    centered_a=(a-a.mean()).reshape(-1);norm=float(np.sqrt(np.dot(centered_a,centered_a)))*norm_b
+    norm = norm_a * norm_b
     if norm<1e-8:return l1
     ncc=max(-1.,min(1.,float(np.dot(centered_a,centered_b)/norm)))
     return max(0.,min(1.,.7*l1+.3*(ncc+1)/2))
@@ -50,8 +55,9 @@ def _similarity(a,b,centered_b,norm_b):
 def roi_similarity(patch_a,patch_b):
     a=np.asarray(patch_a,dtype=np.float32);b=np.asarray(patch_b,dtype=np.float32)
     if a.ndim!=2 or a.shape!=b.shape or not a.size or not np.isfinite(a).all() or not np.isfinite(b).all():raise ValueError('matching finite gray patches required')
-    centered=(b-b.mean()).reshape(-1)
-    return _similarity(a,b,centered,float(np.sqrt(np.dot(centered,centered))))
+    centered_b, norm_b = _center_stats(b)
+    stats_a = (None, 0.) if norm_b < 1e-8 else _center_stats(a)
+    return _similarity(a, b, *stats_a, centered_b, norm_b)
 
 
 @dataclass(frozen=True)
@@ -86,18 +92,37 @@ class RoiStateDetector:
         self.templates=tuple(templates)
         if not self.templates or len({t.name for t in self.templates})!=len(self.templates) or type(min_consecutive) is not int or min_consecutive<1:raise ValueError('unique templates and positive debounce required')
         self.min_consecutive=min_consecutive;self.geometry=None;self.indices={};self.stats={}
+        self._regions = {t.name: (t.roi, t.patch_gray.shape) for t in self.templates}
+        self._needs_center = dict.fromkeys(self._regions.values(), False)
         for t in self.templates:
-            centered=(t.patch_gray-t.patch_gray.mean()).reshape(-1);self.stats[t.name]=(centered,float(np.sqrt(np.dot(centered,centered))))
+            self.stats[t.name] = _center_stats(t.patch_gray)
+            if self.stats[t.name][1] >= 1e-8:
+                self._needs_center[self._regions[t.name]] = True
         self.reset()
     def reset(self):self.counts={t.name:0 for t in self.templates};self.misses=self.counts.copy();self.latched=set();self.last_ns=-1
     def update(self,frame_chw_uint8,timestamp_ns):
-        if type(timestamp_ns) is not int or timestamp_ns<0 or timestamp_ns<self.last_ns:raise ValueError('nondecreasing frame clock required')
+        return self.update_scores(self.scores(frame_chw_uint8), timestamp_ns)
+
+    def scores(self, frame_chw_uint8):
         image=_frame(frame_chw_uint8);geometry=image.shape[1:]
         if geometry!=self.geometry:
-            self.indices={t.name:_indices(*geometry,t.roi,t.patch_gray.shape) for t in self.templates};self.geometry=geometry
-        self.last_ns=timestamp_ns;candidates=[]
+            self.indices = {key: _indices(*geometry, *key) for key in self._needs_center}
+            self.geometry = geometry
+        frame_patches = {}
+        for key, indices in self.indices.items():
+            patch = _extract(image, indices)
+            stats = _center_stats(patch) if self._needs_center[key] else (None, 0.)
+            frame_patches[key] = (patch, *stats)
         for template in self.templates:
-            name=template.name;score=_similarity(_extract(image,self.indices[name]),template.patch_gray,*self.stats[name])
+            name = template.name
+            patch, centered, norm = frame_patches[self._regions[name]]
+            yield _similarity(patch, template.patch_gray, centered, norm, *self.stats[name])
+
+    def update_scores(self, scores, timestamp_ns):
+        if type(timestamp_ns) is not int or timestamp_ns<0 or timestamp_ns<self.last_ns:raise ValueError('nondecreasing frame clock required')
+        candidates = []
+        for template, score in zip(self.templates, scores, strict=True):
+            name = template.name
             if score>=template.threshold:
                 self.counts[name]+=1;self.misses[name]=0
                 if self.counts[name]>=self.min_consecutive and name not in self.latched:candidates.append((score,template))
@@ -105,6 +130,7 @@ class RoiStateDetector:
                 self.counts[name]=0
                 if score<max(0,template.threshold-.03):self.misses[name]+=1
                 if self.misses[name]>=self.min_consecutive:self.latched.discard(name)
+        self.last_ns = timestamp_ns
         if not candidates:return None
         score,template=max(candidates,key=lambda pair:pair[0]);self.latched.add(template.name)
         return RoiMatch(template.name,timestamp_ns,score,template.reward,template.outcome,template.window_ms)

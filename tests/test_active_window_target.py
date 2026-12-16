@@ -23,6 +23,129 @@ class Windows(FakeBackend):
     def process_name(self,pid):return {42:'game-a.exe',84:'game-b.exe'}.get(pid,'shell.exe')
 
 
+@pytest.mark.parametrize('entry',['capture_race','null_before_shell'])
+def test_shell_keeps_video_masks_input_and_preserves_app_switch_delay(tmp_path,entry):
+    from legamer.capture.input_observer import BufferedInputObserver
+    from legamer.capture.backend import CaptureTargetChanged
+    from legamer.core.window_labels import SHELL_FOCUS_VIDEO_ONLY
+    from legamer.dataset import ReplayEnv,list_episodes
+    import pyarrow.parquet as pq
+
+    observers=[]
+    def observer_factory(hwnd,backend,clock,**kwargs):
+        observer=BufferedInputObserver(hwnd,backend,clock,state_reader=lambda:([False]*112,[True]*112),
+                                       action_format=kwargs['action_format'])
+        observers.append(observer)
+        return observer
+
+    ctrl,clock,backend,_,_=setup(tmp_path,capture_input=True,observer_factory=observer_factory,action_format='action-v2')
+    backend.shell_has_focus=lambda:backend.current==801
+    backend.foreground_handle=lambda:backend.current or 0
+    capture=backend.capture_client
+    def capture_after_input(state,**kwargs):
+        if entry=='capture_race' and clock.t-origin==200_000_000 and not kwargs:
+            backend.current=801
+            raise CaptureTargetChanged('focus_lost')
+        return capture(state)
+    backend.capture_client=capture_after_input
+    backend.current=123
+    ctrl.select_active_window()
+    ctrl.start()
+    try:
+        session=ctrl.session
+        origin=clock.t
+        for ms in (0,50,100,150):
+            clock.t=origin+ms*1_000_000;ctrl.poll()
+        # A pending input is discarded when the shell takes focus.
+        observers[0].emit('down','W')
+        for ms in (200,250,300,350):
+            if (ms==200 and entry=='null_before_shell') or ms==300:backend.current=None
+            if ms in (250,350):backend.current=801
+            clock.t=origin+ms*1_000_000;ctrl.poll()
+            assert ctrl.session is session and ctrl.status.value=='recording'
+            assert not observers[0].accepting
+            if ms==200 and entry=='null_before_shell':
+                assert session.captured_frames==4 and session.drop_count==0
+            else:
+                assert not session.segment.frames[-1]['cursor_valid']
+        backend.current=123
+        for ms in (400,450,500,550):
+            clock.t=origin+ms*1_000_000;ctrl.poll()
+        assert ctrl.session is session and session.captured_frames==12 and session.drop_count==0
+        backend.current=456
+        clock.t=origin+600_000_000;ctrl.poll()
+        clock.t=origin+949_000_000;ctrl.poll()
+        assert ctrl.session is session and ctrl.status.value=='paused_focus'
+        clock.t=origin+950_000_000;ctrl.poll()
+        assert ctrl.target==456 and ctrl.session is not session
+    finally:
+        finish(ctrl)
+    root=tmp_path/'game-a'
+    episode,=list_episodes(root)
+    replay=ReplayEnv(root,episode)
+    assert len(replay.frames)==12
+    if entry=='null_before_shell':
+        buffered=replay.frames[4]
+        assert buffered['capture_ns']==origin+200_000_000
+        assert buffered['available_ns']>=origin+250_000_000
+        assert not buffered['cursor_valid']
+    assert [e.value['reason'] for e in replay.raw if e.kind=='boundary']==[SHELL_FOCUS_VIDEO_ONLY]
+    assert all(e.channel!='W' for e in replay.raw)
+    rows=pq.read_table(root/'signals'/f'{episode}.parquet').to_pylist()
+    assert all(not row['loss_mask'] for row in rows[4:8])
+    assert any(row['loss_mask'] for row in rows[:4])
+    assert any(row['loss_mask'] for row in rows[8:])
+
+
+@pytest.mark.parametrize('next_window',[None,123,456])
+def test_unconfirmed_shell_frame_is_never_written(tmp_path,next_window):
+    from legamer.dataset import ReplayEnv,list_episodes
+
+    ctrl,clock,backend,_,_=setup(tmp_path)
+    backend.shell_has_focus=lambda:backend.current==801
+    backend.foreground_handle=lambda:backend.current or 0
+    backend.capture_client=lambda state,**kwargs:FakeBackend.capture_client(backend,state)
+    backend.current=123
+    ctrl.select_active_window()
+    ctrl.start()
+    session=ctrl.session
+    try:
+        origin=clock.t
+        ctrl.poll()
+        backend.current=None
+        clock.t=origin+50_000_000;ctrl.poll()
+        assert session.captured_frames==1 and session.drop_count==0
+        backend.current=next_window
+        clock.t=origin+100_000_000;ctrl.poll()
+        assert session.drop_count>=1
+    finally:
+        finish(ctrl)
+    root=tmp_path/'game-a'
+    times=[row['capture_ns'] for episode in list_episodes(root) for row in ReplayEnv(root,episode).frames]
+    assert times and origin+50_000_000 not in times
+
+
+def test_null_foreground_grace_requires_recent_shell_and_expires(tmp_path):
+    ctrl,clock,backend,_,_=setup(tmp_path)
+    ctrl._follow_clock=clock
+    backend.shell_has_focus=lambda:backend.current==801
+    backend.foreground_handle=lambda:backend.current or 0
+    assert not ctrl._shell_video_allowed()
+    backend.current=801
+    assert ctrl._shell_video_allowed()
+    backend.current=None
+    clock.t+=50_000_000
+    assert ctrl._shell_video_allowed()
+    clock.t+=26_000_000
+    assert not ctrl._shell_video_allowed()
+    backend.current=801
+    assert ctrl._shell_video_allowed()
+    backend.current=456
+    assert not ctrl._shell_video_allowed()
+    backend.current=None
+    assert not ctrl._shell_video_allowed()
+
+
 def setup(root,**kw):
     clock=FakeClock();backend=Windows(clock);clocks=[]
     def factory():clocks.append(clock);return clock
@@ -52,6 +175,7 @@ def test_waiting_intent_then_valid_window_without_monitor_fallback(tmp_path):
     try:
         ctrl.select_active_window();ctrl.start();state=ctrl.snapshot()
         assert state['active'] and state['status']=='paused_focus' and state['capture'] is None
+        assert state['waiting_for_window_focus']
         assert state['tracked_target_label']=='활성 창 대기 중' and state['target_kind']=='active_window'
         class ForbiddenMonitor:
             def monitors(self):pytest.fail('active-window waiting must not fall back to monitor')
@@ -118,7 +242,7 @@ def test_switch_keeps_mic_clock_and_rebinds_observer_and_game_audio(tmp_path,mon
     from legamer.dataset import list_episodes
     for folder in ('game-a','game-b'):
         ids=list_episodes(tmp_path/folder);assert ids
-        for eid in ids:assert (tmp_path/folder/'audio'/f'{eid}.flac').is_file() and (tmp_path/folder/'game_audio'/f'{eid}.flac').is_file()
+        for eid in ids:assert (tmp_path/folder/'audio'/f'{eid}.micref').is_file() and (tmp_path/folder/'game_audio'/f'{eid}.flac').is_file()
 
 
 def test_emergency_does_not_auto_resume_waiting_and_pref_is_opt_in(tmp_path):

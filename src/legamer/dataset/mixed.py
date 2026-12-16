@@ -13,7 +13,7 @@ import numpy as np
 import pyarrow.parquet as pq
 from ..core.codec import ActionStep, MOTION
 from .action_labels import decode_training_label
-from .replay import _ArrowRows,_episode_markers,_read_verified_signals
+from .replay import _ArrowRows,_VerifiedSignalAsset,_episode_markers
 
 NEUTRAL_MOTION_BIN = MOTION.quantize(0.0)
 
@@ -78,13 +78,27 @@ class IdleFilterResult:
     idle_kept: int
 
 
+def _classify_idle_ticks(signal_rows, action_format):
+    for idx, row in enumerate(signal_rows):
+        if not row.get('loss_mask', False):
+            continue
+        if row.get('action_format','action-v1')!=action_format:raise ValueError('idle filter action format mismatch')
+        step, _ = decode_training_label(row.get('action_json'), action_format)
+        yield idx, row, step, is_active_action(step)
+
+
 def filter_idle_ticks(signal_rows, *, keep_idle_ratio=0.05, rng=None, action_format='action-v1', _on_keep=None):
     """Keep 100% of active supervised ticks and sample keep_idle_ratio of pure-idle ticks.
 
     Follows the Lumine-1 ~95% idle filtering rule while retaining intentional waiting
     samples so the policy can still abstain/wait when appropriate.
-    The internal callback consumes each retained row and its decoded action.
+    The internal callback consumes each retained row's position, row, and decoded action state.
     """
+    return _filter_classified_ticks(_classify_idle_ticks(signal_rows, action_format),
+                                    keep_idle_ratio=keep_idle_ratio, rng=rng, on_keep=_on_keep)
+
+
+def _filter_classified_ticks(classified, *, keep_idle_ratio, rng, on_keep):
     if not (0.0 <= keep_idle_ratio <= 1.0) or not math.isfinite(keep_idle_ratio):
         raise ValueError('keep_idle_ratio must be in [0, 1]')
     generator = rng if rng is not None else np.random.default_rng(0)
@@ -93,13 +107,8 @@ def filter_idle_ticks(signal_rows, *, keep_idle_ratio=0.05, rng=None, action_for
     active_count = 0
     idle_total = 0
     idle_kept = 0
-    for idx, row in enumerate(signal_rows):
-        if not row.get('loss_mask', False):
-            continue
-        if row.get('action_format','action-v1')!=action_format:raise ValueError('idle filter action format mismatch')
-        step, _ = decode_training_label(row.get('action_json'), action_format)
+    for idx, row, step, active in classified:
         total_valid += 1
-        active = is_active_action(step)
         if active:
             active_count += 1
         else:
@@ -108,8 +117,8 @@ def filter_idle_ticks(signal_rows, *, keep_idle_ratio=0.05, rng=None, action_for
                 continue
             idle_kept += 1
         kept.append(idx)
-        if _on_keep is not None:
-            _on_keep(row, step, active)
+        if on_keep is not None:
+            on_keep(idx, row, step, active)
     return IdleFilterResult(tuple(kept), total_valid, active_count, idle_total, idle_kept)
 
 
@@ -164,7 +173,7 @@ class MixedGameDataset:
       - 'proportional': probability proportional to raw tick count.
       - dict[str, float]: explicit per-game weights.
     """
-    def __init__(self, game_roots, *, keep_idle_ratio=0.05, weighting='equal', seed=0, allowed_profiles=None, action_format='action-v1', _training_index=False, _window_split=None):
+    def __init__(self, game_roots, *, keep_idle_ratio=0.05, weighting='equal', seed=0, allowed_profiles=None, action_format='action-v1', _training_index=False, _window_split=None, _window_factory=None):
         if action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
         self.action_format=action_format
         if isinstance(game_roots, (str, Path)):
@@ -180,6 +189,7 @@ class MixedGameDataset:
         self.games = {}
         self.stats = {}
         self._window_inputs = {}
+        self._windows = {}
         filter_rng = np.random.default_rng(seed)
 
         for game,root,markers in games:
@@ -194,17 +204,29 @@ class MixedGameDataset:
             refs = []
             window_inputs=[]
             totals = dict(episodes=0, total_valid=0, active=0, idle_total=0, idle_kept=0)
-            for eid,marker in markers if markers is not None else _episode_markers(root):
-                sig_path = root / 'signals' / f'{eid}.parquet'
-                exists=sig_path.is_file()
-                shared=None
-                meta = json.loads(marker['meta_json']) if _window_split is not None else None
-                if _window_split is not None and meta['split'] == _window_split:
-                    if exists:shared=_read_verified_signals(root,eid,marker)
-                    window_inputs.append((eid, marker, meta, shared))
-                if not exists:continue
-                rows=_ArrowRows(shared[0] if shared is not None else pq.read_table(sig_path))
-                def add_reference(row, step, active):
+            sources = markers if markers is not None else list(_episode_markers(root))
+            dataset_info = info if has_info else None
+            if _window_split is not None:
+                for eid, marker in sources:
+                    meta = json.loads(marker['meta_json'])
+                    if meta['split'] == _window_split:
+                        # The window factory verifies and consumes each source in turn.
+                        shared = (_VerifiedSignalAsset(root, eid, marker)
+                                  if _window_factory is None and (root / 'signals' / f'{eid}.parquet').is_file()
+                                  else None)
+                        window_inputs.append((eid, marker, meta, shared))
+            window = _window_factory(root, dataset_info, window_inputs) if _window_factory and window_inputs else None
+            if _window_factory and window is None:
+                continue
+            if window is not None:
+                episode_rows = ((eid, window.training_signal_rows(eid)) for eid in window.episodes)
+            else:
+                verified = {eid: shared for eid, _, _, shared in window_inputs if shared is not None}
+                episode_rows = ((eid, _ArrowRows(verified[eid].read() if eid in verified else pq.read_table(path)))
+                                for eid, _ in sources
+                                if (path := root / 'signals' / f'{eid}.parquet').is_file())
+            for eid, rows in episode_rows:
+                def add_reference(_position, row, step, active):
                     tick_index = int(row['tick_index'])
                     decision_ns = int(row['decision_ns'])
                     if _training_index:
@@ -216,8 +238,20 @@ class MixedGameDataset:
                             frame_id=row.get('frame_id'), action=step, is_active=active,
                         ))
 
-                res = filter_idle_ticks(rows, keep_idle_ratio=keep_idle_ratio, rng=filter_rng,
-                                        action_format=action_format, _on_keep=add_reference)
+                candidates = window._cached_training_candidates(eid) if _training_index and window is not None else None
+                if candidates is None:
+                    res = filter_idle_ticks(rows, keep_idle_ratio=keep_idle_ratio, rng=filter_rng,
+                                            action_format=action_format, _on_keep=add_reference)
+                else:
+                    def add_candidate(_position, row, _step, _active):
+                        tick, at = row
+                        refs.append(_TrainingTickReference(game, root, eid, int(tick), int(at)))
+
+                    columns = [candidates[name].to_numpy() for name in ('tick', 'anchor', 'active')]
+                    classified = ((i, (tick, at), None, active)
+                                  for i, (tick, at, active) in enumerate(zip(*columns, strict=True)))
+                    res = _filter_classified_ticks(classified, keep_idle_ratio=keep_idle_ratio,
+                                                   rng=filter_rng, on_keep=add_candidate)
                 totals['episodes'] += 1
                 totals['total_valid'] += res.total_valid
                 totals['active'] += res.active_count
@@ -226,8 +260,10 @@ class MixedGameDataset:
             if refs:
                 self.games[game] = refs
                 self.stats[game] = dict(profile=profile, kept=len(refs), **totals)
-                if _window_split is not None:
-                    self._window_inputs[game] = (info if has_info else None, window_inputs)
+                if window is not None:
+                    self._windows[game] = window
+                elif _window_split is not None:
+                    self._window_inputs[game] = (dataset_info, window_inputs)
 
         if not self.games:
             raise ValueError('no supervised ticks available across game_roots')

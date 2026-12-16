@@ -10,6 +10,7 @@ import json
 import math
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from typing import Any, Optional, Tuple, ClassVar
 
 SCHEMA = 'action-v1'
@@ -252,6 +253,8 @@ class VirtualExecutor:
         self.history=[]
         self._queue=[]
         self._pending={}
+        self._boundary_releases={}
+        self._queued_boundary_ms=None
         self._generation=[0]*len(self.channels)
         self._deferred_ups=set()
         self._seen=OrderedDict()
@@ -266,12 +269,39 @@ class VirtualExecutor:
         if self._closed or chunk.lease_until_ms>self.lease_until_ms or self.now_ms>=chunk.lease_until_ms:
             raise ActionConflict('lease unavailable')
 
-    def submit(self, chunk: ActionChunk):
+    def submit(self, chunk: ActionChunk, *, boundary_releases=None):
         self._binding(chunk)
         if chunk.start_ms<self.now_ms:
             raise ActionConflict('late chunk; do not replay stale suffix')
         self.lease_until_ms=min(self.lease_until_ms,chunk.lease_until_ms)
         self._queue=[(chunk.start_ms+s.offset_ms,chunk,s) for s in chunk.steps[:chunk.commit_prefix]]
+        self._queued_boundary_ms = None
+        if boundary_releases is not None:
+            self._queued_boundary_ms = self._queue[-1][0] + chunk.dt_ms
+            for i in boundary_releases:
+                if self.owned[i]:
+                    self._schedule_boundary_release(i)
+
+    def _schedule_boundary_release(self, i):
+        deadline = self._queued_boundary_ms
+        self._boundary_releases[i] = min(deadline, self._boundary_releases.get(i, deadline))
+
+    def next_policy_ms(self, tap_lateness_ms=0):
+        if not self._queue:
+            return math.inf
+        scheduled, _, step = self._queue[0]
+        if not tap_lateness_ms or not self._pending or step.kind != 'STATE':
+            return scheduled
+        release = max((due for i, (due, _, _) in self._pending.items()
+                       if step.commands[i] == 3 and self.held[i] and self.owned[i]),
+                      default=scheduled)
+        if release > scheduled + tap_lateness_ms:
+            return scheduled  # Keep the normal safety conflict outside the budget.
+        return max(scheduled, release)
+
+    def next_cleanup_ms(self):
+        tap_due = min((entry[0] for entry in self._pending.values()), default=math.inf)
+        return min(tap_due, min(self._boundary_releases.values(), default=math.inf))
 
     def _event(self, kind, index=None, value=None, sid=''):
         self.history.append(Event(self.now_ms,kind,'' if index is None else self.channels[index],value,sid))
@@ -292,6 +322,7 @@ class VirtualExecutor:
             self._event('up',i)
             self.held[i]=False; self.owned[i]=False
         self._pending.pop(i,None)
+        self._boundary_releases.pop(i, None)
         self._generation[i]+=1
 
     def _release_all_owned(self):
@@ -310,6 +341,15 @@ class VirtualExecutor:
         for i in due:
             t,g,mods=self._pending.get(i,(0,-1,()))
             if g==self._generation[i]: self._release(i)
+        due_releases = [i for i, deadline in self._boundary_releases.items() if deadline <= self.now_ms]
+        for i in sorted(due_releases, key=lambda i: (i in self.modifiers, i)):
+            self._boundary_releases.pop(i, None)
+            if i in self._pending:
+                continue  # A dispatched tap keeps its own pulse deadline.
+            if i in self.modifiers and any(i in p[2] for p in self._pending.values()):
+                self._deferred_ups.add(i)
+            else:
+                self._release(i)
         for i in tuple(sorted(self._deferred_ups)):
             if not any(i in p[2] for p in self._pending.values()):
                 self._release(i); self._deferred_ups.remove(i)
@@ -338,6 +378,8 @@ class VirtualExecutor:
                 down=[i for i,c in enumerate(step.commands) if c==1 and not self.held[i]]
                 for i in sorted(down,key=lambda i:(i not in self.modifiers,i)):
                     self.held[i]=True; self.owned[i]=True; self._event('down',i,sid=step.step_id)
+                    if self._queued_boundary_ms is not None:
+                        self._schedule_boundary_release(i)
                 dx,dy=self.motion_decode(step.dx),self.motion_decode(step.dy)
                 if dx or dy: self._event('move',value=(dx,dy),sid=step.step_id)
                 if step.wheel_y: self._event('wheel',value=step.wheel_y,sid=step.step_id)
@@ -354,12 +396,12 @@ class VirtualExecutor:
         self._seen[identity]=True
         if len(self._seen)>1024: self._seen.popitem(last=False)
 
-    def advance(self, until_ms: int):
+    def advance(self, until_ms: int, *, tap_lateness_ms=0):
         if type(until_ms) is not int or until_ms<self.now_ms:
             raise ValueError('virtual clock cannot go backwards')
         while True:
-            next_policy=self._queue[0][0] if self._queue else math.inf
-            next_cleanup=min((p[0] for p in self._pending.values()),default=math.inf)
+            next_policy=self.next_policy_ms(tap_lateness_ms)
+            next_cleanup=self.next_cleanup_ms()
             expiry=self.lease_until_ms if not self._closed else math.inf
             when=min(next_policy,next_cleanup,expiry)
             if when>until_ms: break
@@ -367,7 +409,7 @@ class VirtualExecutor:
             if when==expiry:
                 self.hard_cancel('lease_expired'); continue
             self._cleanup()  # Cleanup wins a tie with the next policy step.
-            if self._queue and self._queue[0][0]==when:
+            if self._queue and next_policy==when:
                 _,chunk,step=self._queue.pop(0)
                 taps=[i for i,c in enumerate(step.commands) if c==3]
                 if len(taps)>1 and any(i in self.modifiers for i in taps):
@@ -401,6 +443,14 @@ class RawCompilation:
     unsupported: Tuple[Tuple[int,str],...]
 
 
+@lru_cache(maxsize=2)
+def _raw_channel_indices(channels):
+    indices = {}
+    for index, channel in enumerate(channels):
+        indices.setdefault(channel, index)
+    return indices
+
+
 def compile_raw_events(events, *, step_ms=50, initial_held=FALSES, _contract=None) -> RawCompilation:
     """Loss-aware label compiler: preserve raw order; report unrepresentable bins."""
     channels=CHANNELS if _contract is None else _contract.channels
@@ -413,6 +463,7 @@ def compile_raw_events(events, *, step_ms=50, initial_held=FALSES, _contract=Non
         raise ValueError('invalid raw clock/state')
     if [e.time_ms for e in raw]!=sorted(e.time_ms for e in raw):
         raise ValueError('raw events must already be time ordered')
+    channel_indices = _raw_channel_indices(tuple(channels))
     groups={}
     for e in raw: groups.setdefault(e.time_ms//step_ms,[]).append(e)
     steps=[]; unsupported=[]; held=list(initial_held)
@@ -421,10 +472,18 @@ def compile_raw_events(events, *, step_ms=50, initial_held=FALSES, _contract=Non
         kinds={e.kind for e in group}
         if not kinds<= {'down','up','move','wheel','text'}:
             reason='unsupported raw kind'
-        for name in {e.channel for e in group if e.kind in ('down','up')}:
-            if name not in channels:
+        transitions = {}
+        transition_channels = set()
+        for event in group:
+            if event.kind in ('down','up'):
+                transition_channels.add(event.channel)
+                transitions.setdefault(event.channel, []).append(event.kind)
+        # Retain the existing set order for competing unsupported reasons.
+        for name in transition_channels:
+            i = channel_indices.get(name)
+            if i is None:
                 reason='unsupported raw channel'; continue
-            i=channels.index(name); seq=[e.kind for e in group if e.channel==name and e.kind in ('down','up')]
+            seq=transitions[name]
             if seq==['down','up'] and not held[i]: cmds[i]=3
             elif seq==['down'] and not held[i]: cmds[i]=1
             elif seq==['down']: reason='auto-repeat/redundant down is not a state transition'
@@ -444,11 +503,11 @@ def compile_raw_events(events, *, step_ms=50, initial_held=FALSES, _contract=Non
         ranks=[]
         for e in group:
             if e.kind=='down':
-                i=channels.index(e.channel) if e.channel in channels else -1
+                i = channel_indices.get(e.channel, -1)
                 ranks.append(4 if i>=0 and cmds[i]==3 else (0 if i in modifiers else 1))
             elif e.kind=='move': ranks.append(2)
             elif e.kind in ('wheel','text'): ranks.append(3)
-            elif e.kind=='up': ranks.append(6 if e.channel in [channels[i] for i in modifiers] else 5)
+            elif e.kind=='up': ranks.append(6 if channel_indices.get(e.channel) in modifiers else 5)
         if ranks!=sorted(ranks): reason='raw order differs from canonical micro-step order'
         if sum(c==3 for c in cmds)>1 and any(cmds[i]==3 for i in modifiers):
             reason='ambiguous modifier tap chord'
@@ -459,8 +518,10 @@ def compile_raw_events(events, *, step_ms=50, initial_held=FALSES, _contract=Non
             steps.append(step_type(str(slot),slot*step_ms,dx,dy,tuple(cmds),wheel,text))
         # Raw state persists even across an unsupported label interval.
         for e in group:
-            if e.channel in channels and e.kind in ('down','up'):
-                held[channels.index(e.channel)]=e.kind=='down'
+            if e.kind in ('down','up'):
+                i = channel_indices.get(e.channel)
+                if i is not None:
+                    held[i] = e.kind == 'down'
     return RawCompilation(raw,tuple(steps),tuple(unsupported))
 
 

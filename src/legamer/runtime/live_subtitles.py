@@ -21,6 +21,7 @@ FIRST_PREVIEW_FRAMES=25  # 500 ms of voiced frames
 UPDATE_PREVIEW_FRAMES=50
 SPEECH_RMS=96  # about -51 dBFS; Whisper still runs its own VAD
 TRACE_INPUT_LIMIT=16
+IDLE_PREVIEW_FRAMES=120 * 50
 
 
 def _request_age_limit(request):
@@ -101,7 +102,7 @@ def _recognize(model_path,inbox,outbox,stop,input_times=None):
 
 
 class LiveSubtitlePreview:
-    """One bounded CPU child per recording, loaded only from a provisioned local cache.
+    """At most one CPU child, loaded on speech from a provisioned local cache.
 
     Recorder thread calls feed/close. GUI calls poll; results never enter the
     controller snapshot or TextEvent history. Disable via --no-live-subtitles
@@ -118,6 +119,7 @@ class LiveSubtitlePreview:
         self._lifecycle=threading.Lock();self._starter=None;self._starting=False;self._pending=None
         self._deferred=deferred;self._preserve_first=deferred;self._first_enqueued=False
         self._speech_armed=False;self._queued_latest=None
+        self._retiring=None;self._retired_inputs=()
         self._profile=current();self._input_times=None;self._source_bytes=0;self._contiguous=True
     def start(self):
         self._begin_start(background=False)
@@ -141,7 +143,8 @@ class LiveSubtitlePreview:
 
     def _begin_start(self,*,background):
         with self._lifecycle:
-            if self.closed or self._starting or self.process is not None or self.status=='missing':
+            if (self.closed or self._starting or self._retiring is not None
+                    or self.process is not None or self.status in ('missing','error')):
                 return
             self._starting=True
             self.status='loading'
@@ -198,6 +201,38 @@ class LiveSubtitlePreview:
                 self._pending=None
                 self._starting=False
             if not adopted:self._close_worker(process,inbox,outbox,stop)
+
+    def _retire_idle_worker(self):
+        with self._lifecycle:
+            if self.closed or self._starting or self.process is None or self.status not in ('ready','text'):
+                return
+            worker=(self.process,self.inbox,self.outbox,self.stop)
+            input_times=self._input_times
+            thread=threading.Thread(target=self._finish_idle_retirement,args=(worker,input_times),
+                                    name='legamer-subtitle-idle-close',daemon=True)
+            try:thread.start()
+            except RuntimeError:return  # Keep the existing child if cleanup could not start.
+            self._retiring=thread
+            self.process=self.inbox=self.outbox=self.stop=self._input_times=None
+            self._first_enqueued=False;self._preserve_first=True
+            self._queued_latest=None;self.text='';self.status='waiting'
+
+    def _finish_idle_retirement(self,worker,input_times):
+        try:stopped=self._close_worker(*worker)
+        except (OSError,ValueError):stopped=False
+        with self._lifecycle:
+            self._retiring=None
+            if not stopped:
+                # Keep the surviving handle for close and refuse to spawn another child.
+                self.process=worker[0]
+                self.status='error'
+                return
+            if input_times is not None:
+                used=tuple(value for i in range(0,len(input_times),4)
+                           if input_times[i+2] for value in input_times[i:i+4])
+                self._retired_inputs=(self._retired_inputs+used)[:TRACE_INPUT_LIMIT*4]
+            restart=not self.closed and (self.speech_active or self._pending is not None)
+        if restart:self.start_background()
 
     def feed(self,pcm):
         if self._profile is not None:
@@ -270,14 +305,17 @@ class LiveSubtitlePreview:
                             self._first_enqueued=True
                         else:_replace(self.inbox,request)
                     except (OSError,ValueError):self.status='error'
-        if heard_speech and self._speech_armed and self.process is None and not self._starting:
-            self.start_background()
+        if self._speech_armed:
+            if heard_speech and self.process is None and not self._starting:
+                self.start_background()
+            elif self.process is not None and not self.speech_active and self.quiet_frames>=IDLE_PREVIEW_FRAMES:
+                self._retire_idle_worker()
 
     def poll(self):
-        if self.closed:return '실시간 자막 사용 불가 · 녹음은 계속됩니다' if self.status=='error' else ''
-        if self._queued_latest is not None and self.inbox is not None:
-            # Keep at most one fallback behind the protected first request.
-            with self._lifecycle:
+        with self._lifecycle:
+            if self.closed:return '실시간 자막 사용 불가 · 녹음은 계속됩니다' if self.status=='error' else ''
+            if self._queued_latest is not None and self.inbox is not None:
+                # Keep at most one fallback behind the protected first request.
                 pending=self._queued_latest
                 if not self.closed and pending is not None:
                     if time.monotonic()-pending[0]>MAX_AGE_S:
@@ -289,27 +327,35 @@ class LiveSubtitlePreview:
                             self.status='error';self._queued_latest=None
                         else:
                             self._preserve_first=False;self._queued_latest=None
-        if self.outbox is not None:
-            try:
-                while True:
-                    status,stamp,text=self.outbox.get_nowait()
-                    self.status=status;self.stamp=stamp;self.text=text
-            except (Empty,OSError,ValueError):pass
-        if self.process is not None and self.process.exitcode is not None and self.status not in ('error','missing'):
-            self.status='error';self.text=''
-        if self.status=='missing':return '실시간 자막 모델 없음 · 녹음은 계속됩니다'
-        if self.status=='error':return '실시간 자막 사용 불가 · 녹음은 계속됩니다'
-        if self.status=='loading':return '음성 확인 준비 중…'
-        return self.text if time.monotonic()-self.stamp<=MAX_AGE_S else ''
+            if self.outbox is not None:
+                try:
+                    while True:
+                        status,stamp,text=self.outbox.get_nowait()
+                        self.status=status;self.stamp=stamp;self.text=text
+                except (Empty,OSError,ValueError):pass
+            if self.process is not None and self.process.exitcode is not None and self.status not in ('error','missing'):
+                self.status='error';self.text=''
+            if self.status=='missing':return '실시간 자막 모델 없음 · 녹음은 계속됩니다'
+            if self.status=='error':return '실시간 자막 사용 불가 · 녹음은 계속됩니다'
+            if self.status=='loading':return '음성 확인 준비 중…'
+            return self.text if time.monotonic()-self.stamp<=MAX_AGE_S else ''
     def close(self):
         with self._lifecycle:
             if self.closed:return
             self.closed=True;self.buffer.clear();self.frame_tail=b'';self.text='';self._pending=None;self._queued_latest=None
             process,inbox,outbox,stop=self.process,self.inbox,self.outbox,self.stop
+            retiring=self._retiring
         # If spawn is still running, the launcher owns any unpublished handles.
         self._close_worker(process,inbox,outbox,stop)
-        if self._input_times is not None:
-            self._profile.record_subtitle_inputs(tuple(self._input_times))
+        if retiring is not None:
+            # Cleanup stays off the PCM feed. Stop may wait for bounded child/IPC cleanup.
+            retiring.join(1)
+            with self._lifecycle:
+                remaining=self.process
+            if remaining is not None:self._close_worker(remaining,None,None,None)
+        if self._profile is not None:
+            inputs=self._retired_inputs+tuple(self._input_times or ())
+            if inputs:self._profile.record_subtitle_inputs(inputs[:TRACE_INPUT_LIMIT*4])
 
     @staticmethod
     def _close_worker(process,inbox,outbox,stop):
@@ -318,9 +364,13 @@ class LiveSubtitlePreview:
             process.join(.05)
             if process.is_alive():process.terminate();process.join(.25)
             if process.is_alive():process.kill();process.join(.25)
-        if inbox is not None and (process is None or process.pid is None or not process.is_alive()):
+        stopped=process is None or process.pid is None or not process.is_alive()
+        if inbox is not None and stopped:
             # Close the parent's read end to unblock a feeder with unread PCM.
             inbox._reader.close()
         for queue in (inbox,outbox):
             if queue is not None:queue.cancel_join_thread();queue.close()
-        if inbox is not None and inbox._thread is not None:inbox._thread.join(.25)
+        if inbox is not None and inbox._thread is not None:
+            inbox._thread.join(.25)
+            stopped=stopped and not inbox._thread.is_alive()
+        return stopped

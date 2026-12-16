@@ -68,13 +68,15 @@ def _feasible(d, observed, n, p):
 
 
 def _partition(total, bounds, seed, key):
-    if not bounds or sum(lo for lo, _ in bounds) > total or sum(hi for _, hi in bounds) < total:
+    tail_lo = sum(lo for lo, _ in bounds)
+    tail_hi = sum(hi for _, hi in bounds)
+    if not bounds or not tail_lo <= total <= tail_hi:
         raise ValueError("partition does not fit")
     result = []
     remaining = total
     for i, (lo, hi) in enumerate(bounds):
-        tail_lo = sum(x for x, _ in bounds[i + 1:])
-        tail_hi = sum(y for _, y in bounds[i + 1:])
+        tail_lo -= lo
+        tail_hi -= hi
         a, b = max(lo, remaining - tail_hi), min(hi, remaining - tail_lo)
         value = _pick(seed, (key, i), a, b)
         result.append(value); remaining -= value
@@ -156,11 +158,20 @@ def plan_windows(coverage, blocked, session_epoch, seed, policy=None):
         margins = _partition(d-target, [(p.edge_min_ms*ns,p.edge_max_ms*ns)]*2 + [(p.rest_min_ms*ns,p.rest_max_ms*ns)]*(n-1), seed, (session_epoch,start,"margins"))
         edges = margins[:2]; rests = margins[2:]
         pos = start + edges[0]
+        first_piece = 0
         for k, dur in enumerate(slots):
             a, b = pos, pos + dur
+            # Ordered, nonoverlapping coverage lets expired pieces stay skipped.
+            while first_piece < len(cluster) and cluster[first_piece][1] <= a:
+                first_piece += 1
+            slot_pieces = []
+            index = first_piece
+            while index < len(cluster) and cluster[index][0] < b:
+                x, y, eid = cluster[index]
+                slot_pieces.append({"episode_id": eid, "start_ns": max(a, x), "end_ns": min(b, y)})
+                index += 1
             cid = hashlib.sha256(repr((seed, session_epoch, start, end, k, a, b)).encode()).hexdigest()[:16]
             out.append({"candidate_id": cid, "session_epoch": session_epoch, "gap_start_ns": start, "gap_end_ns": end,
-                        "start_ns": a, "end_ns": b,
-                        "pieces": [{"episode_id": eid, "start_ns": max(a, x), "end_ns": min(b, y)} for x,y,eid in cluster if max(a,x) < min(b,y)]})
+                        "start_ns": a, "end_ns": b, "pieces": slot_pieces})
             pos = b + (rests[k] if k < len(rests) else 0)
     return out

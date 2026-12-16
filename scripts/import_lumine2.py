@@ -20,11 +20,13 @@ def main():
     parser.add_argument('--max-seconds', type=float)
     parser.add_argument('--delete-source-tar', action='store_true')
     parser.add_argument('--no-skip-existing', action='store_true')
+    parser.add_argument('--reuse-video-from', type=Path, help='Previous Lumine2 game directory with reusable MP4s')
     args = parser.parse_args()
     print(json.dumps(import_lumine2(args.source, args.output_dir, game_name=args.game_name,
         max_long_side=args.max_long_side, fps=args.fps, segment_seconds=args.segment_seconds,
         max_clips=args.max_clips, max_seconds_per_clip=args.max_seconds,
-        delete_source_tar=args.delete_source_tar, skip_existing=not args.no_skip_existing), ensure_ascii=False))
+        delete_source_tar=args.delete_source_tar, skip_existing=not args.no_skip_existing,
+        reuse_video_from=args.reuse_video_from), ensure_ascii=False))
 
 
 if __name__ == '__main__':

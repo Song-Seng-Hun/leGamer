@@ -72,6 +72,69 @@ def test_dead_child_reports_failure_without_restart():
     assert p.status=='error'
 
 
+@pytest.mark.parametrize('stop_while_retiring',[False,True])
+def test_idle_retirement_holds_first_phrase_and_prevents_overlapping_child(monkeypatch,stop_while_retiring):
+    from threading import Event,Thread
+    from legamer.runtime import live_subtitles as mod
+
+    p=LiveSubtitlePreview()
+    p.arm_on_speech()
+    p.status='ready'
+    p.process=old=object()
+    entered,released,restarted=Event(),Event(),Event()
+    requests=[]
+
+    def close_worker(process,*_):
+        if process is old:
+            entered.set()
+            assert released.wait(2)
+        return True
+
+    def launch():
+        requests.append(p._pending)
+        restarted.set()
+        with p._lifecycle:
+            p._starting=False
+
+    monkeypatch.setattr(p,'_close_worker',close_worker)
+    monkeypatch.setattr(p,'_launch',launch)
+    monkeypatch.setattr(mod,'IDLE_PREVIEW_FRAMES',50)
+    silence=bytes(FRAME_BYTES)
+    p.feed(silence*49)
+    assert p.process is old
+    p.feed(silence)
+    retiring=p._retiring
+    assert entered.wait(1) and p.process is None and p.poll()==''
+    first=(b'\x00\x08'*(FRAME_BYTES//2))*12
+    second=(b'\x00\x10'*(FRAME_BYTES//2))*12
+    try:
+        p.feed(first+silence*13)
+        p.feed(second+silence*13)
+        assert not restarted.is_set()
+        if stop_while_retiring:
+            closer=Thread(target=p.close)
+            closer.start()
+            deadline=time.monotonic()+1
+            while not p.closed and time.monotonic()<deadline:
+                time.sleep(.001)
+            assert p.closed
+        released.set()
+        retiring.join(2)
+        assert not retiring.is_alive()
+        if stop_while_retiring:
+            closer.join(2)
+            assert not closer.is_alive() and not restarted.is_set() and p._pending is None
+        else:
+            assert restarted.wait(2)
+            p._starter.join(2)
+            assert len(requests)==1 and requests[0][3] is True
+            assert first in requests[0][1] and second not in requests[0][1]
+    finally:
+        released.set()
+        retiring.join(2)
+        p.close()
+
+
 def test_transcript_never_accumulates_in_text_events():
     s=SubtitleState()
     for i in range(10000):s.show_preview(str(i))

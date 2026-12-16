@@ -5,6 +5,39 @@ The video pretrainer, offline inverse-dynamics model (IDM), and policy share the
 vision backbone is downloaded. Pretraining and IDM do not instantiate the central
 H-nets LM. The existing policy trainer keeps its central LM frozen.
 
+## Preview scene cuts
+
+Compare candidate thresholds for a local video before importing:
+
+```powershell
+python scripts/import_video.py --video E:\videos\game.mp4 --fps 20 --preview-cuts --cut-threshold 24 --cut-threshold 44 --scene-cache E:\datasets\scene-scores.sqlite
+```
+
+Pass the same `--scene-cache` to the import command with the same sampling settings.
+Import reuses the preview's frame differences and still decodes and verifies the output video.
+On an absent or invalid cache entry, a successful import saves its calculated scores
+if the complete sequence fits. A later preview with matching sampling settings can use
+those scores without decoding the video again.
+
+The JSON reports hard-cut indices, kept half-open frame ranges, and dropped
+frame counts for each threshold. Set `--min-segment-frames` and
+`--max-segment-frames` as you would for import. Preview scans a new video
+once for all requested thresholds and saves only float32 difference scores
+when a cache path is supplied. Matching source bytes and sampling recipe can
+reuse those scores across runs. Run the normal import with the selected
+threshold and sampling options to publish episodes.
+
+When changing cuts, pass `--reuse-video-from E:\datasets\prior_import\mygame`
+with the prior import's game directory and select a separate output directory.
+The importer decodes the source to find the current cuts. Unchanged ranges
+with identical ordered RGB and encoding settings reuse checksum-verified MP4
+files and get new episode records. If the current verifier matches, the importer
+checks the prior frame table and every frame in the current RGB spool before
+reusing the recorded decoded hashes and quality metrics. Stale or missing
+verification evidence triggers a fresh output decode. `video_reuse_hits` counts
+reused MP4s and `video_verification_hits` counts reused output checks.
+Prior imports without an encoding key are encoded on the next import.
+
 ## Commands
 
 Set `LEGAMER_HNETS_SOURCE` and `LEGAMER_FFMPEG` as in the repository setup. Use
@@ -33,10 +66,37 @@ The save functions refuse to overwrite a different checkpoint format, including
 the protected original LM checkpoint. Input checkpoints and original datasets
 are never updated by pseudo labeling.
 
+For episodes with at least 32 frames, the IDM trainer saves the triplet
+eligibility mask in the dataset's disposable `.idm-triplet-cache`. The source
+frame and signal checksums still apply. Idle sampling runs with the supplied
+seed on every training launch.
+
 `--unfreeze-vision` is available for IDM finetuning when enough labeled footage
 supports it; frozen is the default for small datasets. Frozen eye parameters get
 no gradients and stay in eval mode. `--dim`, LR, seed and training steps are
 explicit CLI arguments, not automatic performance choices.
+
+For repeated pseudo-label runs with new action heads and a frozen eye, pass
+`--feature-cache E:\models\idm-features.sqlite`. The IDM trainer accepts the same
+cache path. Matching frame triplets, vision weights, and runtime settings reuse
+pooled features while the current head computes new predictions. The importer
+still verifies the committed video and frame index. If every eligible triplet
+hits, the stock IDM can skip video decoding. A miss opens the verified source
+decoder once and caches the missing features. A cold cache writes one feature
+row per new triplet, so omit the option for one-off runs. Use a local
+disk and remove the disposable cache file when it is no longer needed.
+
+For repeated vision pretraining on CFR video imports or VFR recordings, use
+`--frame-disk-cache E:\models\frames.sqlite` and optionally
+`--frame-disk-cache-mib` (default 512). The existing local RGB block cache
+is shared with BC and `train_idm.py`, which accepts the same flags. IDM can use
+this RGB cache after a frozen feature miss or when training the vision weights.
+Use separate paths for `--frame-disk-cache` and `--feature-cache`.
+Pretraining first verifies an entire sequential decode
+before using cached blocks on later passes. Source checks and per-frame pixel
+hashes still apply. A missing block resumes with one sequential FFmpeg decoder.
+Use this when reusing the same small corpus enough to recover the first-pass
+write cost.
 
 ## Timing, provenance and unknown labels
 
@@ -90,3 +150,12 @@ checkpoint equality into IDM/policy, frozen/unfrozen training, confidence maskin
 causal held-state availability, mixed BC and CUDA FP16 execution. Internet URL
 downloads, real human input recovery accuracy, and downstream policy gains need
 separate data/evaluation; they are not implied by these smoke checks.
+
+
+### Repeating a completed local video import
+
+An identical source at the same path, conversion recipe, and destination returns
+the prior episode IDs after hashing the committed marker and assets. It skips
+decoding, scene splitting, and encoding. A completed import with missing or
+modified output files reports an error. Choose a new output directory for a
+separate import. Completion records are written only after a successful run.

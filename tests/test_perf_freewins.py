@@ -150,3 +150,41 @@ def test_dxgi_bgr_snapshot_keeps_colors_when_native_buffer_is_reused():
     first=obj.grab_hwc(state);assert np.all(first==[201,49,7])
     bgr[:]=0;assert np.array_equal(obj.grab_hwc(state),first) and np.array_equal(obj.grab(state),first.transpose(2,0,1))
     obj.close()
+
+def test_dxgi_reuses_owned_snapshot_only_by_synchronous_capture_owner():
+    state=WindowState(123,42,width=32,height=24)
+    pixels=np.zeros((24,37,4),np.uint8)
+    raw=pixels[:,:32]
+    raw[:]=[4,30,175,255]
+    packed=SimpleNamespace(to_numpy=lambda:raw,color_format='bgra8')
+    flipped=SimpleNamespace(to_numpy=lambda:raw,color_format='rgba8')
+    bigger=SimpleNamespace(to_numpy=lambda:pixels,color_format='rgba8')
+    frames=iter((packed,packed,None,flipped,bigger,bigger))
+    obj=NativeFrames.__new__(NativeFrames)
+    obj.target_kind='monitor';obj.latest=None;obj.at=0.;obj.closed=False;obj.control=None
+    obj.lock=threading.Lock();obj.ready=threading.Event()
+    obj.capture=SimpleNamespace(acquire_frame=lambda **kw:next(frames))
+
+    obj.poll(_reuse_snapshot=True)
+    snapshot=obj.latest
+    previous=obj.grab_hwc(state,refresh=False)
+    assert np.all(previous==[175,30,4])
+    assert snapshot.flags.c_contiguous and not np.shares_memory(snapshot,raw)
+    raw[:]=[30,40,190,255]
+    obj.poll(_reuse_snapshot=True)
+    assert obj.latest is snapshot and obj.seq==2
+    assert np.all(previous==[175,30,4])
+    assert np.all(obj.grab_hwc(state,refresh=False)==[190,40,30])
+    obj.poll(_reuse_snapshot=True)
+    assert obj.latest is snapshot and obj.seq==2
+
+    obj.poll(_reuse_snapshot=True)
+    assert obj.latest is not snapshot and obj.pixel_format=='rgba8'
+    previous_format=obj.latest
+    obj.poll(_reuse_snapshot=True)
+    assert obj.latest is not previous_format and obj.latest.shape==pixels.shape
+    resized=obj.latest
+    obj.poll()
+    assert obj.latest is not resized
+    obj.close()
+    assert obj.latest is None and obj.capture is None

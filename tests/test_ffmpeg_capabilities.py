@@ -115,6 +115,49 @@ def test_shell_wrappers_never_execute_or_shadow_native_binary(tmp_path,monkeypat
     assert len(calls)==2
 
 
+@pytest.mark.skipif(os.name!='nt',reason='persistent cache requires fixed Windows NTFS')
+def test_static_capabilities_reused_and_invalidated_with_restored_mtime(tmp_path,monkeypatch):
+    from legamer.tools.stt_model_hash import _on_local_ntfs
+
+    if not _on_local_ntfs(tmp_path):
+        pytest.skip('requires fixed NTFS')
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path/'profile'))
+    config=b'--enable-static --enable-libx264'
+    binary=tmp_path/'ffmpeg.exe'
+    binary.write_bytes(config+b'\0'+bytes(1024**2))
+    calls=[]
+
+    def run(args, **kwargs):
+        calls.append(args[-1])
+        rows={'-version': b'ffmpeg version fixture\nconfiguration: '+config+b'\n',
+              '-encoders': b' V....D libx264 encoder\n',
+              'full': b'  -fps_mode mode\n'}
+        return subprocess.CompletedProcess(args,0,rows[args[-1]],b'')
+
+    def probe():
+        video._CAPABILITY_CACHE.clear()
+        video._DECODE_SYNC_CACHE.clear()
+        assert video.ffmpeg_path(binary)==str(binary.resolve())
+        assert video._decode_sync_args(binary)==('-fps_mode','passthrough')
+
+    monkeypatch.setattr(video.subprocess,'run',run)
+    probe()
+    assert calls==['-version','-encoders','full']
+    calls.clear()
+    probe()
+    assert calls==[]
+
+    before=binary.stat()
+    with binary.open('r+b') as stream:
+        stream.write(b'x')  # Same size, but the launcher no longer embeds its reported config.
+    os.utime(binary,ns=(before.st_atime_ns,before.st_mtime_ns))
+    after=binary.stat()
+    assert (after.st_size,after.st_mtime_ns)==(before.st_size,before.st_mtime_ns)
+    probe()
+    probe()
+    assert calls==['-version','-encoders','full']*2
+
+
 def test_empty_path_entries_do_not_implicitly_search_cwd(tmp_path,monkeypatch):
     monkeypatch.delenv('LEGAMER_FFMPEG',raising=False);monkeypatch.setenv('PATH',os.pathsep)
     def forbidden(*args,**kw):raise AssertionError('empty PATH entries must not search cwd')

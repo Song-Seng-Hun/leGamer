@@ -11,6 +11,7 @@ from PIL import Image
 from .backend import WindowState
 from .session import WindowSegment
 from ..dataset.mixed import aspect_fit_even
+from ..core.vision_geometry import CANVAS_HW,LetterboxTransform
 
 SRCCOPY=0x00CC0020
 MONITORINFOF_PRIMARY=1
@@ -123,8 +124,7 @@ class MonitorBackend:
         if current.rejection(state.pid) or current.geometry!=state.geometry:raise OSError('monitor changed before capture')
         target_size=(256,256) if self.max_long_side is None else aspect_fit_even(current.width,current.height,self.max_long_side)
         original=self.grab(current)
-        if self.frame_size==(448,768):
-            from ..core.vision_geometry import LetterboxTransform
+        if self.frame_size==CANVAS_HW:
             return reject_black(LetterboxTransform.from_source((current.height,current.width)).apply(np.asarray(original,dtype=np.uint8).transpose(2,0,1)))
         resized=original.resize(target_size,Image.Resampling.BILINEAR)
         return reject_black(np.asarray(resized,dtype=np.uint8).transpose(2,0,1).copy())

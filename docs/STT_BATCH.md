@@ -120,16 +120,62 @@ confidence is null. Silent output has status=silent with both lists empty.
 
 ## Existing files and goals
 
-Default `--skip-existing` reuses a valid matching manifest without loading models.
-It uses the manifest's original recipe even if requested flags changed. Changed
-audio hashes/corrupt manifests fail: use explicit `--overwrite` to transcribe
-again. Dry-run lists selected paths without validating audio contents or writing.
+Default `--skip-existing` verifies the requested model, backend, language and VAD
+settings against the existing manifest without loading the inference model.
+For built-in backends, voiced results also require matching local model files.
+Use `--overwrite` to regenerate an older voiced manifest without a model
+digest or to use a different model or recipe. Audio hash or manifest errors
+also require explicit regeneration. Standalone WAV/FLAC reruns can reuse the initial SHA-256 from the
+local audio hash database. Before publishing a new manifest, STT still hashes the
+source directly. Dry-run lists selected paths without validating audio contents or writing.
+
+When using `--overwrite` with another Silero threshold, silence duration,
+or speech padding, offline STT can reuse the verified microphone's 512-sample
+frame scores. This also works for indexed PCM16 FLAC microphone clips. The
+current VAD settings still produce the spans and review intervals. Reuse
+requires a Silero installation with a probability-to-timestamp reducer.
+The local model cache keeps the scores in `vad-frame-scores-v1.sqlite3`
+at about 0.9 MB per audio hour, independent of the transcript. Verified speech
+and review spans at unchanged VAD settings share that database. Older span
+JSON entries are reused on demand and left in place.
+
+For repeated local faster-whisper postprocessing, add `--raw-whisper-cache PATH`
+to `--overwrite`. PATH holds private raw speech text and word timestamps. Keep
+it outside the repository and shared folders. Matching PCM, model content, decoder
+options and runtime reuse the raw rows. Japanese patching, timestamp checks and
+screening still run. Use `--overwrite` without this option to force fresh model
+inference. With explicit `--device cpu`, a matching cache can also skip Whisper
+model loading. The first run records the effective CPU runtime after loading
+the actual weights. A missing runtime record or transcript triggers loading
+only the model needed for that part. The cache can be deleted independently
+of transcripts and goals.
+
+For SenseVoice, use `--stt-backend sensevoice --device cpu --overwrite
+--raw-sensevoice-cache PATH`. Repeated runs reuse rows when the PCM, local
+model files, language, decoder options, and CPU runtime match. A full hit
+skips the FunASR model import and load. VAD and transcript screening still run.
+Keep the cache outside the repository and shared folders because it contains
+private speech text. Omit the cache option to force fresh inference.
+
+With explicit CPU mode, cached Silero spans and a prior verified source-range
+receipt can also avoid decoding native PCM16 microphone recordings when
+reprocessing a single file. Original source hashes and transcript screening
+still run. A missing receipt or raw transcript falls back to PCM lookup with
+the current decoder. The private `raw-decoding-v1.sqlite3` cache reads the
+source range and its transcript in one lookup and checks both checksums.
+Existing JSON entries are reused on demand and left in place.
+For ordinary Whisper session-context windows, the same cache can also skip
+assembling PCM when every input source is native WAV, FLAC or an indexed
+microphone range and its decoded span and placement match a verified window.
+The current word timings are routed into each episode again. Mixed Japanese
+patching and sources that require FFmpeg still use the assembled PCM path.
+
 Repeated `--episode` selects episodes; omission selects committed episodes with
 mic FLAC/WAV files. Each episode is processed once, preferring FLAC when both exist. Legacy WAV keeps its strict16kHz mono PCM16 validation; FLAC decodes through headless FFmpeg to16kHz mono float32. Invalid commit markers and decoder errors fail closed.
 
-`--write-goals --hold-ms 15000 --merge-gap-ms 1500` calls the existing
-`voice_goals.align_transcript_to_goals` and `write_episode_goals`; the existing
-Parquet schema/writer is reused. A pre-existing goal file is skipped unless
+`--write-goals --hold-ms 15000 --merge-gap-ms 1500` writes a goal sidecar
+with `available_ns` based on complete speech. `--recognition-delay-ms` adds an
+estimated live STT delay. A pre-existing goal file is skipped unless
 `--overwrite` requests replacing generated voice_whisper timelines. Any existing
 manual_timeline,voice_live,lumine2_teacher or mixed-source timeline is preserved
 even with --overwrite (reported as skipped_protected). This flag retranscribes
@@ -157,14 +203,16 @@ API references: [faster-whisper](https://github.com/SYSTRAN/faster-whisper/blob/
 
 ## Recording storage (FLAC)
 
+New tray recordings use `audio/<episode>.micref` to reference an exact sample range in one session FLAC in `audio_sessions/`. This is the usual input to batch and contextual STT. Older per-episode FLAC/WAV remains readable. Copy the indexed archive with the corresponding data when transporting audio.
+
 Mic commits write `audio/<episode>.flac`; process-only game capture writes
-`game_audio/<episode>.flac` with native sample rate/channels/PCM precision.
+`game_audio/<episode>.wv` (float32) or `.flac` (integer PCM) with native sample rate, channels and precision.
 Clock JSON formats stay `legamer-mic-v1` / `legamer-process-audio-v1`, adding
 `codec: flac` and `file`. Existing WAV data is not migrated or deleted.
 The capability-checked FFmpeg executable uses compression_level5 and hidden
 Windows subprocesses. Clips publish through temp+fsync+atomic replace; errors
 raise, clean temp files and never silently fall back to WAV. Missing FFmpeg
-prevents audio source startup with an unavailable-device notice; video capture can continue. Any failed microphone commit retains the PCM spool plus its origin/rate/channels/width JSON even after close. Game raw-session WAV is deleted only after every
+prevents audio source startup with an unavailable-device notice; video capture can continue. Any failed microphone commit retains the PCM spool plus its origin/rate/channels/width JSON even after close. Game raw PCM parts are deleted only after every
 requested segment and its metadata commit; any error or segment with no sample coverage preserves that raw source.
 `raw_session` in JSON names the original spool for provenance, not a promised
 retained file after successful finalization.
@@ -192,14 +240,14 @@ keeps the latest8 errors and clears on the next successful recording start.
 
 At most4 jobs are submitted to one encoder. Further stopped-session descriptors
 park in a FIFO deque and are dispatched as slots free, without dropping audio.
-The parked descriptor count is not capped; PCM remains on disk, not in the deque.
+The total queue is bounded. Further stopped sources retain their raw parts and pending receipt for explicit resume.
 Each async job atomically stores `raw-session-<uuid>.pending.json` with origin_ns,
-activation_end_ns and episode spans before parking/dispatch, for manual recovery.
+activation_end_ns and episode spans before parking/dispatch, for recovery with `python -m legamer.runtime.game_audio PENDING_JSON`.
 Successful exports remove raw+pending metadata; errors retain both. There is no
 blocking or synchronous encoding fallback. Normal application shutdown waits for all queued exports.
 `wait_audio_finalizers(timeout=...)` reports False on timeout and leaves saves
 running; it does not cancel tasks/delete raw data. Hard process termination can
-interrupt a worker; raw WAV is removed only after all exports succeed.
+interrupt a worker; raw PCM parts are removed only after all exports succeed.
 
 Each job holds its own ProcessGameAudio and immutable episode-clock tuple;
 new sessions use distinct UUID raw paths and committed episode IDs. Standalone

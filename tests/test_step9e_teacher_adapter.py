@@ -21,6 +21,26 @@ def test_imports_and_action_semantics():
     assert json.loads(json.dumps({'game':'g','actions':[{'id':0,'name':'a','description':''}],'metadata':{}}))['game']=='g'
 
 
+def test_specialist_decision_cache_reuses_pending_and_drains_tail(tmp_path, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+    from legamer.adapters import rl_score_cache
+
+    monkeypatch.setattr(rl_score_cache, '_POINT_WRITE_BATCH', 2)
+    path = tmp_path / 'specialist.sqlite'
+    with rl_score_cache.frozen_score_cache(path, batch_points=True) as cache:
+        cache.store_point(b'a', 1)
+        assert cache.read(b'a') == 1
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute('SELECT COUNT(*) FROM rl_frozen_scores_v1').fetchone() == (0,)
+        cache.store_point(b'b', 2)
+        cache.store_point(b'c', 4)
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute('SELECT COUNT(*) FROM rl_frozen_scores_v1').fetchone() == (2,)
+    with rl_score_cache.frozen_score_cache(path) as cache:
+        assert [cache.read(key) for key in (b'a', b'b', b'c')] == [1, 2, 4]
+
+
 def test_smooth_exact_endpoint_bounds_and_clock():
     for bound in (1.,8.,32.):
         events=smooth_move_events((12,9),(240,180),start_ms=10,max_step_px=bound,jitter_px=.5,rng=np.random.default_rng(5))
@@ -87,7 +107,7 @@ def test_teacher_cleanup_is_scoped_to_uncommitted_episode(tmp_path, monkeypatch,
         rollout_teacher_to_dataset(SyntheticUIEnv, visible_teacher, adapter, tmp_path, seed=11, **options)
     attempted_id, = attempts
     assert attempted_id != existing_id
-    assert not (tmp_path/'.writer.lock').exists()
+    assert (tmp_path/'.writer.lock').exists() == (os.name != 'nt')
     assert {path: digest(path) for path in baseline} == baseline
     expected_ids = {existing_id, attempted_id} if marker_written else {existing_id}
     assert set(list_episodes(tmp_path)) == expected_ids
@@ -97,7 +117,7 @@ def test_teacher_cleanup_is_scoped_to_uncommitted_episode(tmp_path, monkeypatch,
         assert not list(tmp_path.rglob(f'{attempted_id}.*'))
 
 
-def test_specialist_rl_checkpoint_distill_and_universal_bc(tmp_path):
+def test_specialist_rl_checkpoint_distill_and_universal_bc(tmp_path, monkeypatch):
     import torch
     from legamer.adapters.hnets import LearnedHiTPrecisionBridge,HNetBCPolicy
     from legamer.adapters.vpt import save_vision_checkpoint
@@ -109,7 +129,17 @@ def test_specialist_rl_checkpoint_distill_and_universal_bc(tmp_path):
     assert not hasattr(policy,'lm') and all(torch.equal(v,policy.vision.state_dict()[k]) for k,v in eye.state_dict().items())
     before={k:v.clone() for k,v in policy.vision.state_dict().items()}
     trainer=SpecialistRLTrainer(policy,lambda:SyntheticUIDiscreteEnv(max_actions=2),max_steps=2,ppo_epochs=1,minibatch_size=2,seed=4)
-    rows=trainer.train(2);assert all(np.isfinite(r['loss']) and not r['skipped'] for r in rows)
+    encode = policy.vision.encode_with_skips
+    encoded_frames = []
+    def count_encoded_frames(frames, query):
+        encoded_frames.append(len(frames))
+        return encode(frames, query)
+    with monkeypatch.context() as patch:
+        patch.setattr(policy.vision, 'encode_with_skips', count_encoded_frames)
+        rows = trainer.train(2)
+    assert all(np.isfinite(r['loss']) and not r['skipped'] for r in rows)
+    # Each observation is encoded once, with one extra encode for each bootstrap.
+    assert sum(encoded_frames) == sum(r['steps'] + int(not r['terminated']) for r in rows)
     assert all(p.grad is None for p in policy.vision.parameters()) and all(torch.equal(v,policy.vision.state_dict()[k]) for k,v in before.items())
     # Terminal return ignores bootstrap; a time limit keeps it. A single-decision
     # episode must keep its nonzero advantage for actor learning.
@@ -130,14 +160,23 @@ def test_specialist_rl_checkpoint_distill_and_universal_bc(tmp_path):
 
 
 @pytest.mark.skipif(os.environ.get('LEGAMER_GPU_TEST')!='1',reason='explicit CUDA FP16 test')
-def test_cuda_specialist_rl(tmp_path):
+def test_cuda_specialist_rl(tmp_path, monkeypatch):
     import torch
     from legamer.adapters.specialist import GameSpecialistPolicy,SpecialistRLTrainer
     if not torch.cuda.is_available():pytest.skip('CUDA unavailable')
     torch.set_num_threads(2);torch.manual_seed(51);torch.cuda.reset_peak_memory_stats()
     policy=GameSpecialistPolicy(SyntheticUITeacherAdapter.action_space,dim=1024,freeze_vision=True).cuda()
-    trainer=SpecialistRLTrainer(policy,lambda:SyntheticUIDiscreteEnv(max_actions=2),max_steps=2,ppo_epochs=1,minibatch_size=2)
+    trainer=SpecialistRLTrainer(policy,lambda:SyntheticUIDiscreteEnv(max_actions=2),max_steps=2,ppo_epochs=3,minibatch_size=2)
+    encode = policy._encode
+    encoded = []
+
+    def count_encode(images):
+        encoded.append(len(images))
+        return encode(images)
+
+    monkeypatch.setattr(policy, '_encode', count_encode)
     result=trainer.train_episode();assert np.isfinite(result['loss']) and result['skipped']==0
+    assert result['steps'] == 2 and encoded.count(2) == 1
     assert all(p.grad is None for p in policy.vision.parameters())
     peak=torch.cuda.max_memory_allocated()/2**20;assert peak<6*1024
     print(json.dumps(dict(device=torch.cuda.get_device_name(),peak_allocated_mib=peak,**result)))

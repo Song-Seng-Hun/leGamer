@@ -120,12 +120,60 @@ and uncovered original reply spans. Pending candidates without accepted dialogue
 keep their existing speech-loss masks. This consumer is the existing legacy joint
 dialogue trainer; it does not create unified-Haru/Platon text training or audio/TTS.
 
-Each attempt is journaled **before** sending. Timeout/crash/network uncertainty
-does not auto-retry, including after restart. Inspect the private evidence and
-provider history before manual recovery; never delete an unresolved entry merely
-to force another paid call. Successful requests are cached; raising the explicit
-request cap can resume a budget-limited run without recharging completed requests.
+Every request is recorded and synced to private `run.events.jsonl` **before**
+sending. Responses and proposal rows are appended individually. On completion,
+budget exhaustion, or a reported uncertain request, the journal is folded into
+`run.json`. After an interruption, inspect both files together. An incomplete
+journal or an unresolved request blocks automatic retry. Keep the journal and
+check provider history before manual recovery. Raising the explicit request
+cap can resume a budget-limited run without recharging completed requests.
+
+For repeated runs with a separate vision endpoint, pass
+`--scene-cache E:\private\dialogue-scenes.sqlite --vision-revision YOUR_FIXED_REVISION`.
+Use a private directory. The SQLite file stores a validated summary and an
+integrity checksum per matching scene request. Its key includes the image and
+full prompt, endpoint, vision revision, terms reference and generation settings.
+A cache hit is journaled in the new run and consumes no request budget. Text
+generation and explicit approval before export still apply. Use a new revision
+after changing the model weights or server inference configuration.
+
+To reuse rendered scene images across runs, also choose
+`--scene-image-cache E:\private\dialogue-images.sqlite`. This opt-in cache
+contains actual recording pixels. Keep it in private local storage and delete
+it when no longer needed. It can be used with a vision-capable main model or a
+separate vision model. The verified source video and frame index bind each PNG
+to its selected frames. Each request still selects its own recent input events.
+
+When a training RGB cache already exists for the same recordings, pass
+`--frame-disk-cache E:\private\training-rgb.sqlite` to read its verified blocks
+on a scene PNG miss. The training cache is read-only and must be distinct
+from writable dialogue caches. Missing or damaged blocks use the normal
+video decoder. CFR reuse requires the existing full-episode verification
+record.
+
+For reusing validated persona and fill proposals across runs, pass
+`--text-response-cache E:\private\dialogue-text.sqlite --model-revision YOUR_FIXED_REVISION`.
+The key includes the complete request (including an image for a multimodal
+fill), main-model endpoint and revision, terms and token budget. Only successful
+validated text is stored in the private database. Hits are revalidated and do
+not consume the request budget. Keep the DB private and change the revision
+when the main model or its server inference configuration changes. Review and
+explicit approval still govern export.
 This does not claim exactly-once execution at a remote service.
+
+
+The CLI includes response DB `bytes`, `growth_bytes`, `limit_bytes` and write
+status in its JSON output. The size counts the SQLite file, excluding journals.
+For servers that expose a deployment ID, set `--model-revision-path` or
+`--vision-revision-path` alongside the corresponding cache and manual revision.
+The same-origin endpoint must return `{"revision": "deployment-id"}`. An
+unavailable endpoint stops the configured run before response cache reuse.
+The default ceiling is 512 MiB per response database. Use `--response-cache-max-mib` to set a different limit. Existing hits
+remain readable at the ceiling. The run pauses before sending an uncached
+request if the cache cannot reserve space for its reply. Existing responses
+are not evicted. Increase the budget and resume with the same run/output and
+cache paths to reuse prior replies. The preflight checks current SQLite usage;
+concurrent writes or disk errors can still prevent a later cache write.
 
 ## Model terms and evidence limits
 

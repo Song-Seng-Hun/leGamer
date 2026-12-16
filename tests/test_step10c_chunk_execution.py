@@ -33,6 +33,37 @@ def test_four_steps_per_brain_and_virtual_20hz():
     assert [t['at_ms'] for t in result['trace']]==list(range(0,600,50)) and len(result['latencies_ms'])==3
 
 
+def test_rollout_observation_keeps_the_causal_predecessor_across_a_gap():
+    from types import SimpleNamespace
+    from legamer.core.schema import FrameRecord
+    from legamer.dataset.window import ObservationAssembler
+    from legamer.runtime.synthetic_rollout import _RolloutObservationWindow
+
+    window = _RolloutObservationWindow('gap')
+    full = ObservationAssembler()
+    rows = []
+    pictures = {}
+    for turn, ms in enumerate((0, 50, 100, 150, 400, 417, 450, 500, 550)):
+        now = ms*1_000_000
+        image = np.full((3, 4, 5), turn, dtype=np.uint8)
+        observation = SimpleNamespace(image=image, target_version='a' if turn < 5 else 'b',
+                                      goal_text='observe')
+        fid = f'gap-{turn}'
+        rows.append(FrameRecord(fid, 'gap', 'screen', turn, now, now,
+                                observation.target_version))
+        pictures[fid] = image
+        previous = full.assemble('gap', now, rows, pictures.__getitem__, goal_text='observe')
+        current = window.assemble(now, turn, observation, None)
+        for key in previous:
+            if isinstance(previous[key], np.ndarray):
+                np.testing.assert_array_equal(current[key], previous[key])
+            else:
+                assert current[key] == previous[key]
+        if ms == 400:
+            assert tuple(window.pictures) == ('gap-3', 'gap-4')
+    assert set(window.pictures) < set(pictures)
+
+
 def test_goal_interrupt_overrides_prediction_input_and_can_disable():
     seen=[]
     def predict(sample,**kw):seen.append(sample['goal_text']);return proposal(sample,**kw)

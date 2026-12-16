@@ -53,6 +53,35 @@ def test_instruction_slot_autonomous_override_priority_and_expiry():
     assert subprocess.run([sys.executable, '-I', '-c', code], check=False).returncode == 0
 
 
+def test_shared_training_frame_upload_preserves_views_and_respects_bound(monkeypatch):
+    import torch
+    from legamer.adapters import trainer
+
+    slab = np.arange(10*3*8*12, dtype=np.uint8).reshape(10, 3, 8, 12).copy()
+    rows = [('game', {'images': slab[i:i+4], 'decision_ns': i}) for i in (1, 2, 4)]
+    native = torch.as_tensor
+    uploads = []
+
+    def counted(source, **kwargs):
+        uploads.append(source.nbytes)
+        return native(source, **kwargs)
+
+    monkeypatch.setattr(torch, 'as_tensor', counted)
+    staged = trainer._stage_shared_training_frames(rows, torch.device('cpu'))
+    assert uploads == [7*3*8*12]
+    assert len({item['images'].untyped_storage().data_ptr() for _, item in staged}) == 1
+    for (_, old), (_, new) in zip(rows, staged, strict=True):
+        assert new['decision_ns'] == old['decision_ns']
+        np.testing.assert_array_equal(new['images'].numpy(), old['images'])
+    independent = [('game', {'images': item['images'].copy()}) for _, item in rows]
+    assert trainer._stage_shared_training_frames(independent, 'cpu') is independent
+    disjoint = [('game', {'images': slab[i:i+4]}) for i in (0, 6)]
+    assert trainer._stage_shared_training_frames(disjoint, 'cpu') is disjoint
+    monkeypatch.setattr(trainer, '_TRAINING_FRAME_UPLOAD_LIMIT', 7*3*8*12-1)
+    assert trainer._stage_shared_training_frames(rows, 'cpu') is rows
+    assert uploads == [7*3*8*12]
+
+
 def test_curriculum_condition_dropout_stages():
     from legamer.adapters.trainer import apply_condition_dropout
 
@@ -65,6 +94,100 @@ def test_curriculum_condition_dropout_stages():
     samples = [apply_condition_dropout('Go north', stage='instruct', drop_prob=0.5, rng=rng) for _ in range(100)]
     empties = sum(1 for s in samples if s == '')
     assert 25 <= empties <= 75
+
+
+def test_raw_candidate_cache_preserves_mixed_sampling_and_rechecks_signals(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from legamer.dataset import mixed, window
+
+    root = _record_dummy_game(tmp_path/'game', seed_offset=101)
+    eid = 'ep-101'
+
+    def load():
+        def make_window(path, info, inputs):
+            return window.LeGamerWindowDataset(path, split='train', _dataset_info=info, _episode_inputs=inputs)
+
+        return mixed.MixedGameDataset({'game': root}, seed=77, keep_idle_ratio=.6,
+                                      _training_index=True, _window_split='train', _window_factory=make_window)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(window, '_RAW_CANDIDATE_MIN_ROWS', 10**9)
+        baseline = load()
+    monkeypatch.setattr(window, '_RAW_CANDIDATE_MIN_ROWS', 0)
+    assert load().games == baseline.games
+
+    def unexpected_decode(*args):
+        pytest.fail('warm mixed dataset reparsed an action for idle filtering')
+
+    with monkeypatch.context() as guard:
+        guard.setattr(mixed, 'decode_training_label', unexpected_decode)
+        warm = load()
+    assert (warm.games, warm.stats) == (baseline.games, baseline.stats)
+    cold_sample, warm_sample = baseline._windows['game'][0], warm._windows['game'][0]
+    np.testing.assert_array_equal(cold_sample['images'], warm_sample['images'])
+    np.testing.assert_array_equal(cold_sample['action_loss_mask'], warm_sample['action_loss_mask'])
+    assert cold_sample['target_steps'] == warm_sample['target_steps']
+
+    entry = root/'.raw-training-tick-cache'/f'{eid}.training-ticks.arrow'
+    entry.write_bytes(b'bad')
+    assert load().games == baseline.games
+
+    signals = root/'signals'/f'{eid}.parquet'
+    original = signals.read_bytes()
+    signals.write_bytes(original + b'invalid')
+    with pytest.raises(ValueError, match='asset checksum/path mismatch'):
+        load()
+    signals.write_bytes(original)
+    table = pq.read_table(signals)
+    masks = table['loss_mask'].to_pylist()
+    masks[baseline.games['game'][0].tick_index] = False
+    idx = table.schema.get_field_index('loss_mask')
+    pq.write_table(table.set_column(idx, 'loss_mask', pa.array(masks, type=pa.bool_())), signals)
+    marker = root/'meta'/'episodes'/f'{eid}.parquet'
+    rows = pq.read_table(marker).to_pylist()
+    assets = json.loads(rows[0]['assets_json'])
+    assets[f'signals/{eid}.parquet'] = hashlib.sha256(signals.read_bytes()).hexdigest()
+    rows[0]['assets_json'] = json.dumps(assets)
+    pq.write_table(pa.Table.from_pylist(rows), marker)
+    changed = load()
+    with monkeypatch.context() as guard:
+        guard.setattr(window, '_RAW_CANDIDATE_MIN_ROWS', 10**9)
+        assert changed.games == load().games
+    assert changed.stats['game']['total_valid'] == baseline.stats['game']['total_valid'] - 1
+
+
+def test_training_chunks_reuse_decoded_actions_with_a_bounded_cache(tmp_path, monkeypatch):
+    from legamer.dataset import window
+
+    root = _record_dummy_game(tmp_path/'game', seed_offset=103)
+    dataset = window.LeGamerWindowDataset(root, split='train', frame_stack=4)
+    indexes = list(range(min(3, len(dataset))))
+    assert indexes
+    original = window.decode_training_label
+    calls = []
+
+    def counted(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(window, 'decode_training_label', counted)
+    first = dataset.load_chunk(indexes)
+    assert calls
+    calls.clear()
+    second = dataset.load_chunk(indexes)
+    assert not calls
+    for sample, repeated in zip(first, second, strict=True):
+        assert sample['state'] == repeated['state']
+        assert sample['target_steps'] == repeated['target_steps']
+        np.testing.assert_array_equal(sample['action_loss_mask'], repeated['action_loss_mask'])
+
+    dataset._training_actions.clear()
+    monkeypatch.setattr(window, '_TRAINING_ACTION_CACHE_ENTRIES', 2)
+    dataset.load_chunk(indexes)
+    assert 0 < len(dataset._training_actions) <= 2
 
 
 def test_mixed_game_trainer_cpu_e2e_with_real_recorded_games(tmp_path, monkeypatch):
@@ -125,7 +248,12 @@ def test_mixed_game_trainer_cpu_e2e_with_real_recorded_games(tmp_path, monkeypat
     with pytest.raises(ValueError, match='action format mismatch'):
         LeGamerWindowDataset(paths[0], split='train', action_format='action-v2')
 
-    history = trainer.train_steps(4)
+    def check_training_gradients(*_):
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy.vision.parameters())
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy.action.parameters())
+
+    with trainer.optimizer.register_step_pre_hook(check_training_gradients):
+        history = trainer.train_steps(4)
     assert len(history) == 4
     for row in history:
         assert np.isfinite(row['loss']) and np.isfinite(row['action_loss']) and np.isfinite(row['recon_loss'])
@@ -133,9 +261,7 @@ def test_mixed_game_trainer_cpu_e2e_with_real_recorded_games(tmp_path, monkeypat
     # Frozen LM must remain bit-exact and without gradients.
     for k, v in policy.lm.state_dict().items():
         assert torch.equal(v, lm_before[k])
-    assert not any(p.grad is not None for p in policy.lm.parameters())
-    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy.vision.parameters())
-    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy.action.parameters())
+    assert all(p.grad is None for p in policy.parameters())
 
     ckpt = trainer.save_checkpoint(tmp_path / 'out' / 'policy.pt')
     loaded = torch.load(ckpt, map_location='cpu', weights_only=True)

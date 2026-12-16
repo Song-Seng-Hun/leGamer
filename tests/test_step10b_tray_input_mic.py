@@ -1,4 +1,5 @@
 """Actual tray-controller-recorded labels and mic sidecars; no native hooks/devices."""
+import os
 from pathlib import Path
 from dataclasses import replace
 import json,subprocess,sys,wave
@@ -101,7 +102,7 @@ def test_failed_cancel_preserves_pending_without_commit_and_closes_observer(tmp_
     monkeypatch.setattr(ctrl.session,'cancel_current_segment',lambda:(_ for _ in ()).throw(ValueError('refuse unexpected files')))
     with pytest.raises(ValueError,match='refuse'):ctrl.cancel()
     assert seen[0].closed and ctrl.session is None and segment.stage.is_dir() and not list_episodes(tmp_path/'bad-cancel')
-    assert not (tmp_path/'bad-cancel/.writer.lock').exists()
+    assert (tmp_path/'bad-cancel/.writer.lock').exists() == (os.name != 'nt')
     assert ctrl.status.value=='error'
 
 
@@ -118,7 +119,7 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
-def test_tray_mic_preference_command_writes_wav_and_applies_next_start(tmp_path,app):
+def test_tray_mic_preference_command_publishes_index_and_applies_next_start(tmp_path,app):
     from legamer.ui.app import TrayApp,IoWorker
     from legamer.ui.prefs import MicMode
     from test_step9g_voice_goals import FakeAudioSource
@@ -133,9 +134,9 @@ def test_tray_mic_preference_command_writes_wav_and_applies_next_start(tmp_path,
         shell.set_mode('mic','off');assert not ctrl.record_audio and ctrl.audio_sidecar is sidecar
         state=ctrl.snapshot();assert not state['record_audio_next'] and state['audio_recording']
         shell.demo=False;shell.apply_state(state);assert '입력 캡처 켜짐' in shell.tray.toolTip() and '다음 녹화부터' in shell.tray.toolTip();shell.demo=True
-        ctrl.stop();eid=list_episodes(root)[0]
+        ctrl.stop();assert ctrl.wait_audio_finalizers(15);eid=list_episodes(root)[0]
         from legamer.tools.stt_batch import read_mic_audio
-        assert len(read_mic_audio(root/'audio'/f'{eid}.flac'))>0
+        assert len(read_mic_audio(root/'audio'/f'{eid}.micref'))>0
         assert sources[0].stopped
         c.t+=1_000_000_000;ctrl.start();assert ctrl.audio_sidecar is None and len(sources)==1;ctrl.poll();ctrl.cancel()
         shell.cli_record_audio=True;shell.set_mode('mic','off');assert ctrl.record_audio

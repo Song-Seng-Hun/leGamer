@@ -12,7 +12,7 @@ Qt: https://code.qt.io/qt/
 H-nets adapters load the separately installed H-nets project. External FFmpeg,
 model weights and datasets retain their own licenses; they are not bundled here.
 
-Optional native-capture extra: windows-capture2.0.1 (NiiightmareXD, MIT) provides WGC/DXGI; process-audio-capture1.0.0 (tsubome, MIT) provides process-only WASAPI. Their notices are preserved in LICENSES/windows-capture-MIT.txt and LICENSES/process-audio-capture-MIT.txt. These dependencies retain their original licenses.
+Optional native-capture extra: windows-capture2.0.1 (NiiightmareXD, MIT) provides WGC/DXGI. Its notice is preserved in LICENSES/windows-capture-MIT.txt. The notice for earlier distributions using process-audio-capture is preserved in LICENSES/process-audio-capture-MIT.txt.
 
 Native image preprocessing follows Pillow11.3's uint8 resampling convention.
 Pillow-derived portions retain their MIT-CMU terms and copyright notices;
@@ -25,3 +25,8 @@ License texts from the installed packages are preserved in
 LICENSES/SoundFile-BSD-3-Clause.txt and LICENSES/libsndfile-LGPL-2.1.txt.
 These components retain their own terms; the project's noncommercial condition
 does not replace their licenses. See docs/LICENSING.md for distribution notes.
+
+Optional local raw-event indexing uses a Rust DLL built offline with
+scripts/build_rust_events.py. Source dependencies and versions are listed
+in rust/legamer_events/Cargo.lock and retain their upstream licenses.
+The locally built DLL is not included in source distributions.

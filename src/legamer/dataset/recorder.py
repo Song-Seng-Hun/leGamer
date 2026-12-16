@@ -8,8 +8,10 @@ from uuid import uuid4
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+from ..core.writer_lease import close_writer_lease, open_writer_lease
 from ..core.codec import RawEvent, ActionStep, compile_raw_events
 from ..core.episode_id import validate_episode_id
+from ..core.frame_stack import iter_label_frames
 from ..core.schema import EpisodeMeta, FrameRecord, RawInputEvent
 from .video import ffmpeg_path, encode_video, decode_frames, video_settings, verify_quality, MIN_PSNR_DB, _write_vfr, _verified_vfr_pixels
 
@@ -60,7 +62,7 @@ class EpisodeRecorder:
     in the frame index. Synthetic MP4 uses its declared CFR; live capture
     stores actual capture PTS without duplicating observations.
     A process crash can leave orphan assets/.pending, never a completed episode.
-    Stale writer locks require explicit operator reconciliation, not auto-steal.
+    A kernel lease releases when the writer exits, including on a crash.
     """
     def __init__(self,root,env,*,dataset_id='local',episode_id=None,ffmpeg=None,max_frames=2400,video_profile='h264_yuv420p',crf=20):
         self.episode_id = validate_episode_id(episode_id or uuid4().hex)
@@ -72,7 +74,7 @@ class EpisodeRecorder:
         self.max_frames=max_frames; self.env=env; self.frames=[]; self.outcomes=[]; self.raw=[]
         self._closed=False; self._committed=False; self._raw_fp=None; self._rgb_fp=None
         self._lock=self.root/'.writer.lock'
-        self._lock_fd=os.open(self._lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
+        self._lock_fd=open_writer_lease(self._lock)
         self.stage=self.root/'.pending'/self.episode_id
         try:
             self.stage.mkdir(parents=True,exist_ok=False)
@@ -91,11 +93,11 @@ class EpisodeRecorder:
             self.close()
             raise
 
-    def _open_spools(self, *, newline='\n'):
+    def _open_spools(self, *, newline='\n', raw_binary=False):
         raw = self.stage/'raw/events'/f'{self.episode_id}.jsonl'
         raw.parent.mkdir(parents=True)
         self.rgb = self.stage/'frames.rgb'
-        self._raw_fp = raw.open('x', encoding='utf8', newline=newline)
+        self._raw_fp = raw.open('xb') if raw_binary else raw.open('x', encoding='utf8', newline=newline)
         try:
             self._rgb_fp = self.rgb.open('xb')
         except BaseException:
@@ -143,15 +145,15 @@ class EpisodeRecorder:
         valid={s.offset_ms//50:s for s in compiled.steps}; bad=dict(compiled.unsupported)
         held=[False]*63; rows=[]; offset=0
         from ..core.codec import CHANNELS
-        for tick in range((self.frames[-1]['available_ns']//50_000_000)+1):
-            lo=tick*50_000_000; hi=lo+50_000_000; begin=offset; before=held.copy()
+        decisions = range(0, self.frames[-1]['available_ns'] + 1, 50_000_000)
+        for tick, (lo, frame) in enumerate(iter_label_frames(self.frames, decisions)):
+            hi=lo+50_000_000; begin=offset; before=held.copy()
             while offset<len(self.raw) and self.raw[offset].occurred_ns<hi:
                 event=self.raw[offset]
                 if event.kind in ('down','up') and event.channel in CHANNELS:
                     held[CHANNELS.index(event.channel)]=event.kind=='down'
                 offset+=1
             step=valid.get(tick) if tick in bad else valid.get(tick,ActionStep(str(tick),tick*50))
-            frame=next((r for r in reversed(self.frames) if r['available_ns']<=lo),None)
             rows.append(dict(episode_id=self.episode_id,tick_index=tick,decision_ns=lo,labeler_version='raw-v1',
                 frame_id=None if frame is None else frame['frame_id'],raw_begin=begin,raw_stop=offset,held_before=before,
                 loss_mask=tick not in bad,unsupported_reason=bad.get(tick),
@@ -178,34 +180,16 @@ class EpisodeRecorder:
             self.close()
             raise
 
-    def _finalize(self):
-        if self._committed: return self.episode_id
-        if self._closed: raise RuntimeError('recorder closed')
-        pending = (self.root / '.pending').resolve()
-        intended = (pending / self.episode_id).resolve()
-        if self.stage.resolve() != intended or not intended.is_relative_to(pending):
-            raise ValueError('staging cleanup target mismatch')
-        # Close files before hashing/encoding; no episode marker exists yet.
-        with measure('seal_spool_sync'):
-            for f in (self._raw_fp,self._rgb_fp):
-                f.flush(); os.fsync(f.fileno()); f.close()
-        frame_h=int(self.frames[0].get('frame_height',256)); frame_w=int(self.frames[0].get('frame_width',256))
+    def _encode_cfr_video(self, video, frame_w, frame_h):
+        encode_video(self.rgb,video,ffmpeg=self.ffmpeg,width=frame_w,height=frame_h,fps=self.info['fps'],
+                     video_profile=self.video['video_profile'],crf=self.video['crf'])
+
+    def _verify_video(self, video, frame_w, frame_h, pts=None):
         frame_bytes=frame_h*frame_w*3
-        video=self.stage/'videos'/'screen'/f'{self.episode_id}.mp4'; video.parent.mkdir(parents=True)
-        if self.video.get('timing')=='capture-vfr-us-v1':
-            with measure('video_encode'):
-                pts=_write_vfr(self.rgb,video,width=frame_w,height=frame_h,fps=self.info['fps'],
-                               settings=self.video,timestamps_ns=[r['capture_ns'] for r in self.frames])
-            decoded=_verified_vfr_pixels(video,pts,frame_w,frame_h)
-        else:
-            encode_video(self.rgb,video,ffmpeg=self.ffmpeg,width=frame_w,height=frame_h,fps=self.info['fps'],
-                         video_profile=self.video['video_profile'],crf=self.video['crf'])
+        if pts is None:
             decoded=decode_frames(video,ffmpeg=self.ffmpeg,width=frame_w,height=frame_h,copy=False)
-        frame_path=self.stage/'frames'/'screen'/f'{self.episode_id}.parquet'
-        signal_path=self.stage/'signals'/f'{self.episode_id}.parquet'
-        outcome_path=self.stage/'annotations'/'outcomes'/f'{self.episode_id}.parquet'
-        raw_path=self.stage/'raw'/'events'/f'{self.episode_id}.jsonl'
-        assets=[video,frame_path,signal_path,outcome_path,raw_path]
+        else:
+            decoded=_verified_vfr_pixels(video,pts,frame_w,frame_h)
         count=0
         with closing(decoded), self.rgb.open('rb') as original:
             for frame in decoded:
@@ -223,6 +207,33 @@ class EpisodeRecorder:
                 row['mae']=metrics['mae']
                 count+=1
             if count!=len(self.frames) or original.read(1): raise ValueError('decoded video frame count mismatch')
+
+    def _finalize(self):
+        if self._committed: return self.episode_id
+        if self._closed: raise RuntimeError('recorder closed')
+        pending = (self.root / '.pending').resolve()
+        intended = (pending / self.episode_id).resolve()
+        if self.stage.resolve() != intended or not intended.is_relative_to(pending):
+            raise ValueError('staging cleanup target mismatch')
+        # Close files before hashing/encoding; no episode marker exists yet.
+        with measure('seal_spool_sync'):
+            for f in (self._raw_fp,self._rgb_fp):
+                f.flush(); os.fsync(f.fileno()); f.close()
+        frame_h=int(self.frames[0].get('frame_height',256)); frame_w=int(self.frames[0].get('frame_width',256))
+        pts=None
+        video=self.stage/'videos'/'screen'/f'{self.episode_id}.mp4'; video.parent.mkdir(parents=True)
+        if self.video.get('timing')=='capture-vfr-us-v1':
+            with measure('video_encode'):
+                pts=_write_vfr(self.rgb,video,width=frame_w,height=frame_h,fps=self.info['fps'],
+                               settings=self.video,timestamps_ns=[r['capture_ns'] for r in self.frames])
+        else:
+            self._encode_cfr_video(video, frame_w, frame_h)
+        self._verify_video(video, frame_w, frame_h, pts)
+        frame_path=self.stage/'frames'/'screen'/f'{self.episode_id}.parquet'
+        signal_path=self.stage/'signals'/f'{self.episode_id}.parquet'
+        outcome_path=self.stage/'annotations'/'outcomes'/f'{self.episode_id}.parquet'
+        raw_path=self.stage/'raw'/'events'/f'{self.episode_id}.jsonl'
+        assets=[video,frame_path,signal_path,outcome_path,raw_path]
         write_table(frame_path,self.frames); write_table(signal_path,self._signals()); write_table(outcome_path,self.outcomes)
         manifest={str(p.relative_to(self.stage)).replace('\\','/'):digest(p) for p in assets}
         for src in assets:
@@ -239,9 +250,10 @@ class EpisodeRecorder:
                     frame_count=len(self.frames),event_count=len(self.raw),video_json=json.dumps(self.video),**self._marker_fields())
         tmp=self.stage/'episode.parquet'; write_table(tmp,[marker])
         target=self.root/'meta'/'episodes'/f'{self.episode_id}.parquet'; target.parent.mkdir(parents=True,exist_ok=True)
-        self.rgb.unlink()  # Temporary raw media is not part of the committed dataset.
         os.replace(tmp,target)  # Commit point: all referenced assets already closed and verified.
         self._committed=True
+        try:self.rgb.unlink()
+        except OSError:pass  # A cleanup failure must not discard a published episode.
         self.close()
         # Only remove known empty staging directories, never recursively delete
         # diagnostic files or traverse an unverified computed target.
@@ -259,7 +271,7 @@ class EpisodeRecorder:
         if self._closed: return
         for f in (self._raw_fp,self._rgb_fp):
             if f is not None and not f.closed: f.close()
-        os.close(self._lock_fd); self._lock.unlink()
+        close_writer_lease(self._lock,self._lock_fd)
         self._closed=True
 
     def __enter__(self): return self

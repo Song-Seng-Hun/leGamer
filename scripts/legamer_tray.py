@@ -30,7 +30,8 @@ def main():
         os.environ["LEGAMER_CAPTURE_PROFILE"]="1"
     if args.action_format=='action-v2' and args.no_input_capture:parser.error('v2 requires input capture')
     if args.action_format=='action-v1' and args.motion_profile!='UI_PIXEL':parser.error('raw counts require v2')
-    if args.max_long_side is None:args.max_long_side=768
+    from legamer.core.vision_geometry import CANVAS_HW
+    if args.max_long_side is None:args.max_long_side=max(CANVAS_HW)
     from legamer.core.action_v2 import MotionSpec
     motion=MotionSpec(args.motion_profile,'physical_px' if args.motion_profile=='UI_PIXEL' else 'raw_count',(args.motion_range,args.motion_range),'client-physical:identity-v1' if args.motion_profile=='UI_PIXEL' else 'raw-counts:identity-v1') if args.action_format=='action-v2' else None
     if (args.export_preview or args.quit_after is not None) and not args.demo_hud:parser.error('preview export/timed exit require --demo-hud')
@@ -39,17 +40,26 @@ def main():
         from legamer.ui.native import single_instance
         instance=single_instance()
         if instance is None:print('leGamer 트레이가 이미 실행 중입니다. (already running)',file=sys.stderr);raise SystemExit(3)
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication,QMessageBox
     from PySide6.QtCore import QTimer
-    from legamer.ui.app import TrayApp
-    bridge=None
     if args.feedback_bridge_port is not None:
         if args.demo_hud:parser.error('mod bridge requires a recording session, not demo mode')
-        from legamer.runtime.feedback_bridge import LoopbackFeedbackBridge
-        print(ANTI_CHEAT_NOTICE,file=sys.stderr)
-        bridge=LoopbackFeedbackBridge(port=args.feedback_bridge_port)
-    application=QApplication(sys.argv[:1]);shell=TrayApp(args.output_dir,demo=args.demo_hud,
-        max_long_side=None if args.max_long_side<=0 else args.max_long_side,auto_game_dir=not args.no_auto_game_dir,good_hotkey=args.good_hotkey,mistake_hotkey=args.mistake_hotkey,feedback_bridge=bridge,record_audio=args.record_audio,capture_input=not args.no_input_capture,game_name=args.game_name,action_format=args.action_format,motion=motion,live_subtitles=not args.no_live_subtitles,live_subtitle_model=args.live_subtitle_model)
+        if not 1024 <= args.feedback_bridge_port <= 65535:
+            parser.error('feedback bridge port must be 1024..65535')
+    application=QApplication(sys.argv[:1])
+    from legamer.core.runtime_tuning import RuntimeTuningError,runtime_tuning
+    from legamer.ui.native import native_allowed
+    try:
+        runtime_tuning()
+    except RuntimeTuningError as error:
+        if sys.stderr is not None:
+            print(str(error),file=sys.stderr)
+        if not args.demo_hud and native_allowed() and application.platformName() not in ('offscreen','minimal'):
+            QMessageBox.critical(None,'leGamer 실행 설정 오류',str(error))
+        raise SystemExit(2) from None
+    from legamer.ui.app import TrayApp
+    shell=TrayApp(args.output_dir,demo=args.demo_hud,
+        max_long_side=None if args.max_long_side<=0 else args.max_long_side,auto_game_dir=not args.no_auto_game_dir,good_hotkey=args.good_hotkey,mistake_hotkey=args.mistake_hotkey,feedback_bridge_port=args.feedback_bridge_port,record_audio=args.record_audio,capture_input=not args.no_input_capture,game_name=args.game_name,action_format=args.action_format,motion=motion,live_subtitles=not args.no_live_subtitles,live_subtitle_model=args.live_subtitle_model)
     if args.export_preview:
         args.export_preview.parent.mkdir(parents=True,exist_ok=True)
         extra={'subtitle_text':''} if args.preview_empty_subtitle else {}

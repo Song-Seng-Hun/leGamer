@@ -13,9 +13,10 @@ def main():
     parser.add_argument('--clip-eps',type=float,default=.2);parser.add_argument('--max-kl',type=float,default=.1);parser.add_argument('--gamma',type=float,default=.95);parser.add_argument('--recon-weight',type=float,default=.05)
     parser.add_argument('--lr',type=float,default=1e-4);parser.add_argument('--device',default='cpu');parser.add_argument('--num-mem-tokens',type=int,default=0)
     parser.add_argument('--use-voice-goals',action='store_true');parser.add_argument('--demo-synthetic',action='store_true')
+    parser.add_argument('--score-cache', type=Path, help='Local SQLite file for repeated stock CPU policy scores.')
     args=parser.parse_args()
     from legamer.adapters.rl_finetune import finetune_bc_policy_rl,run_synthetic_rl_demo
-    kwargs=dict(mode=args.mode,steps=args.steps,kl_coef=args.kl_coef,beta=args.beta,clip_eps=args.clip_eps,max_kl=args.max_kl,gamma=args.gamma,recon_weight=args.recon_weight,lr=args.lr,use_voice_goals=args.use_voice_goals)
+    kwargs=dict(mode=args.mode,steps=args.steps,kl_coef=args.kl_coef,beta=args.beta,clip_eps=args.clip_eps,max_kl=args.max_kl,gamma=args.gamma,recon_weight=args.recon_weight,lr=args.lr,use_voice_goals=args.use_voice_goals,score_cache=args.score_cache)
     if args.demo_synthetic:result=run_synthetic_rl_demo(args.out_dir,**kwargs)
     else:
         if any(v is None for v in (args.data_root,args.bc_checkpoint,args.lm_checkpoint)):parser.error('offline run requires --data-root --bc-checkpoint --lm-checkpoint')

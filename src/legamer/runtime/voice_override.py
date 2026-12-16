@@ -2,6 +2,7 @@
 No microphone, network request or ML model starts on import. HTTP uploads audio only
 when explicitly called with a supplied URL. No GPU STT runs in this module.
 """
+from os import fstat
 from pathlib import Path
 from typing import Protocol
 import json,math,time,base64
@@ -24,6 +25,22 @@ class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):return None
 
 
+def read_stt_audio(wav_path):
+    path = Path(wav_path)
+    kind = path.suffix.lower().lstrip('.')
+    if kind not in ('wav', 'flac'):
+        raise ValueError('explicit WAV or FLAC audio required')
+    limit = 64 * 1024**2
+    with path.open('rb') as stream:
+        size = fstat(stream.fileno()).st_size
+        if size > limit:
+            raise ValueError('utterance audio exceeds64MiB')
+        audio = stream.read(size + 1)
+    if len(audio) != size:
+        raise ValueError('utterance audio changed during read')
+    return audio, kind
+
+
 class HttpTranscriptProvider:
     """Explicit endpoint; multipart file or JSON audio_base64. No redirects/retries.
 
@@ -36,10 +53,9 @@ class HttpTranscriptProvider:
         if not math.isfinite(timeout) or not 0<timeout<=120 or mode not in ('multipart','json'):raise ValueError('invalid HTTP timeout/mode')
         self.url=url;self.timeout=timeout;self.mode=mode
     def transcribe_wav(self,wav_path):
-        path=Path(wav_path);kind=path.suffix.lower().lstrip('.')
-        if kind not in ('wav','flac'):raise ValueError('explicit WAV or FLAC audio required')
-        if path.stat().st_size>64*1024*1024:raise ValueError('utterance audio exceeds64MiB')
-        audio=path.read_bytes()
+        return self._transcribe_audio(*read_stt_audio(wav_path))
+
+    def _transcribe_audio(self, audio, kind):
         if self.mode=='json':body=json.dumps({'audio_base64':base64.b64encode(audio).decode('ascii'),'format':kind}).encode();content='application/json'
         else:
             boundary=uuid4().hex;body=(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="utterance.{kind}"\r\nContent-Type: audio/{kind}\r\n\r\n'.encode()+audio+f'\r\n--{boundary}--\r\n'.encode());content='multipart/form-data; boundary='+boundary

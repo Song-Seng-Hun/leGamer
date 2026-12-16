@@ -5,8 +5,9 @@ from typing import Protocol
 from itertools import groupby
 from uuid import uuid4
 from types import SimpleNamespace
-import hashlib,json,math,os
+import hashlib,json,math
 import numpy as np
+from ..core.writer_lease import open_writer_lease
 from ..core.codec import RawEvent,Event,CHANNELS
 from ..core.schema import EpisodeMeta,FrameRecord,RawInputEvent
 from ..dataset.recorder import EpisodeRecorder
@@ -182,7 +183,7 @@ class _TeacherRecorder(EpisodeRecorder):
         self.provenance=dict(teacher=teacher_name,action_space=asdict(adapter.action_space),requested_seed=seed)
         self.meta=EpisodeMeta(dataset_id,self.episode_id,uuid4().hex,hashlib.sha256(env.goal_text.encode()).hexdigest()[:24],getattr(env,'seed',seed),getattr(env,'split','train'),'teacher_adapter',profile=profile)
         self.info=dict(format='legamer-teacher-v1',schema_version='0.5',dataset_id=dataset_id,profile=profile,fps=20,video_codec='h264',labeler_version='teacher-adapter-v1',quality_psnr_min=MIN_PSNR_DB,**self.video)
-        self._lock_fd=os.open(self._lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
+        self._lock_fd=open_writer_lease(self._lock)
         try:
             self.stage.mkdir(parents=True,exist_ok=False);self._owns_stage=True
             info=self.root/'meta/info.json'

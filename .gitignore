@@ -58,3 +58,4 @@ desktop.ini
 .cargo-target/
 src/legamer/exec/_native/*.dll
 src/legamer/exec/_native/*.pdb
+src/legamer/runtime/_native/*.exe

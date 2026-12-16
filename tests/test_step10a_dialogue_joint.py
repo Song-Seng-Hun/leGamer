@@ -4,7 +4,7 @@ import json,sys,subprocess
 import numpy as np
 import pytest
 from legamer.dataset.dialogue import ChatMessage,ChatConversation,DialogueDataset,format_chat_bytes,load_dialogue_jsonl,END_TURN
-from legamer.dataset.voice_goals import GoalSegment,write_episode_goals,read_episode_goals,resolve_dialogue_for_tick,resolve_goal_for_tick
+from legamer.dataset.voice_goals import DialogueTimeline,GoalSegment,write_episode_goals,read_episode_goals,resolve_dialogue_for_tick,resolve_goal_for_tick
 
 
 def policy():
@@ -28,6 +28,97 @@ def test_imports_are_lazy_and_core_data_has_no_torch():
     repo=Path(__file__).resolve().parents[1]
     code="import sys;sys.path.insert(0,sys.argv[1]);import legamer.dataset.dialogue,legamer.dataset.voice_goals,legamer.adapters.dialogue_lora,legamer.adapters.dialogue_trainer;assert 'torch' not in sys.modules and 'PyQt5' not in sys.modules and 'PySide6' not in sys.modules"
     p=subprocess.run([sys.executable,'-I','-B','-c',code,str(repo/'src')],capture_output=True,text=True);assert p.returncode==0,p.stderr
+
+
+def test_audio_opt_in_preserves_silent_policy_and_backpropagates(tmp_path):
+    import torch
+    from legamer.adapters.hnets import HNetBCPolicy
+    from legamer.dataset.window import LeGamerWindowDataset
+    from hnets.model import HierarchicalHNetLM
+
+    torch.set_num_threads(1)
+    plain = policy()
+    enabled = HNetBCPolicy(HierarchicalHNetLM(plain.lm.cfg), with_audio=True,
+                           audio_cfg={'d_lv1': 32, 'd_lv2': 48, 'head_dim': 16,
+                                      'enc_layers_lv1': 1, 'enc_layers_lv2': 1})
+    missing, unexpected = enabled.load_state_dict(plain.state_dict(), strict=False)
+    assert not unexpected and missing and all(name.startswith('audio_') for name in missing)
+    data(tmp_path)
+    sample = LeGamerWindowDataset(tmp_path, split='train')[0]
+    plain.eval()
+    enabled.eval()
+    with torch.no_grad():
+        ref = plain.features(sample)[0]
+        actual = enabled.features(dict(sample, audio=None))[0]
+        torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    enabled.reset_memory()
+    mel = torch.randn(1, 32, 80, requires_grad=True)
+    actual = enabled.features(dict(sample, audio=mel))[0]
+    assert not torch.equal(actual, ref)
+    actual.square().mean().backward()
+    assert mel.grad is not None and mel.grad.abs().sum() > 0
+    assert enabled.audio_adapter.proj.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize('outcome,reward,expected', [(None,0.,1.), ('win',1.,3.), ('loss',-1.,0.)])
+def test_game_dialogue_feedback_weights(tmp_path, outcome, reward, expected):
+    from legamer.adapters.dialogue_trainer import JointDialogueTrainer
+    from legamer.dataset.feedback import FeedbackEvent, write_episode_feedback
+    eid = data(tmp_path)
+    if outcome is not None:
+        write_episode_feedback(tmp_path, eid, [FeedbackEvent(eid,0,'posthoc',reward,event_tag='episode_summary',outcome=outcome)])
+    trainer = JointDialogueTrainer(policy(), tmp_path, dialogue_feedback=True)
+    result = trainer.train_step(kind='game')
+    assert result['dialogue_weight'] == expected
+
+
+def test_dialogue_feedback_cache_preserves_full_grid_and_reuses_beta(tmp_path, monkeypatch):
+    from legamer.adapters import dialogue_trainer, rl_finetune
+    from legamer.dataset.feedback import FeedbackEvent, compute_tick_weights, write_episode_feedback
+
+    eid = data(tmp_path)
+    dataset = dialogue_trainer.JointDialogueTrainer(policy(), tmp_path).game.datasets
+    dataset = next(iter(dataset.values()))
+    signals = dataset.episodes[eid]['signals']
+    events = [
+        FeedbackEvent(eid, 3_000_000_000, 'hotkey', 1., window_ms=250),
+        FeedbackEvent(eid, 6_000_000_000, 'posthoc', 0., outcome='win', event_tag='episode_summary'),
+    ]
+    write_episode_feedback(tmp_path, eid, events)
+    monkeypatch.setattr(dialogue_trainer, '_MIN_DIALOGUE_FEEDBACK_TICKS', 1)
+    load = dialogue_trainer._dialogue_episode_weights
+    reference = compute_tick_weights(signals, events)
+    advantages = rl_finetune.compute_episode_advantages(signals, events)
+    np.testing.assert_array_equal(load(dataset, eid, use_feedback=True, advantage_beta=.3),
+                                  reference*np.exp(np.clip(.3*advantages, -3., 3.)))
+
+    compute = rl_finetune._advantages_for_times
+    calls = []
+
+    def track(*args, **kwargs):
+        calls.append(True)
+        return compute(*args, **kwargs)
+
+    monkeypatch.setattr(rl_finetune, '_advantages_for_times', track)
+    np.testing.assert_array_equal(load(dataset, eid, use_feedback=True, advantage_beta=.6),
+                                  reference*np.exp(np.clip(.6*advantages, -3., 3.)))
+    assert not calls
+
+    entry = tmp_path/'.dialogue-feedback-cache'/f'{eid}.arrow'
+    entry.write_bytes(b'corrupt')
+    load(dataset, eid, use_feedback=True, advantage_beta=.6)
+    assert len(calls) == 1
+
+    write_episode_feedback(tmp_path, eid, events[:1])
+    load(dataset, eid, use_feedback=True, advantage_beta=.6)
+    assert len(calls) == 2
+    dataset.episodes[eid]['stack_signal_sha'] = 'another-signal-snapshot'
+    load(dataset, eid, use_feedback=True, advantage_beta=.6)
+    assert len(calls) == 3
+    write_episode_feedback(tmp_path, eid, [])
+    assert load(dataset, eid, use_feedback=True, advantage_beta=.6) is None
+    assert load(dataset, eid, use_feedback=True, advantage_beta=.6) is None
+    assert len(calls) == 3
 
 
 def test_legacy_parquet_and_cross_speaker_overlap(tmp_path):
@@ -55,6 +146,7 @@ def test_dialogue_selection_keeps_input_order_on_ties_and_half_open_spans():
         dict(start_ns=2, end_ns=10, goal_text='second reply', speaker='assistant'),
         dict(start_ns=8, end_ns=20, goal_text='ignored', speaker='other'),
     ]
+    timeline = DialogueTimeline(iter(rows))
     for tick, user, reply, speaker in [
         (-1, 'fallback', '', None),
         (0, 'legacy user', '', None),
@@ -66,9 +158,11 @@ def test_dialogue_selection_keeps_input_order_on_ties_and_half_open_spans():
         (16, 'legacy user', 'thinking', 'self'),
         (20, 'fallback', '', None),
     ]:
-        assert resolve_dialogue_for_tick(tick, iter(rows), fallback_goal='fallback') == dict(
-            user_goal=user, reply_text=reply, reply_speaker=speaker)
+        expected = dict(user_goal=user, reply_text=reply, reply_speaker=speaker)
+        assert resolve_dialogue_for_tick(tick, iter(rows), fallback_goal='fallback') == expected
+        assert resolve_dialogue_for_tick(tick, timeline, fallback_goal='fallback') == expected
         assert resolve_goal_for_tick(tick, iter(rows), 'fallback') == user
+        assert resolve_goal_for_tick(tick, timeline, 'fallback') == user
 
 
 def test_chat_validation_masks_and_utf8_truncation(tmp_path):
@@ -88,6 +182,35 @@ def test_chat_validation_masks_and_utf8_truncation(tmp_path):
         path.write_text(bad,encoding='utf8')
         with pytest.raises(ValueError):load_dialogue_jsonl(path)
     with pytest.raises(ValueError,match='no assistant'):format_chat_bytes((ChatMessage('user','a very long prompt'),ChatMessage('assistant','yes')),max_bytes=5)
+
+
+def test_compact_chat_samples_preserve_targets_and_mutation_isolation(tmp_path):
+    path = tmp_path/'multilingual.jsonl'
+    rows = [
+        [{'role': 'user', 'content': '3시 가지 마'}, {'role': 'assistant', 'content': '了解🙂'}],
+        [{'role': 'assistant', 'content': '좋아'}, {'role': 'user', 'content': 'Finally?'}],
+    ]
+    path.write_text(''.join(json.dumps({'messages': row}, ensure_ascii=False)+'\n' for row in rows),
+                    encoding='utf8')
+    data = DialogueDataset(path, max_bytes=43)
+    assert len(data) == len(rows)
+    for i, conversation in enumerate(load_dialogue_jsonl(path)):
+        expected = format_chat_bytes(conversation.messages, max_bytes=43)
+        sample = data[i-len(rows)]
+        for key, values in expected.items():
+            assert sample[key].dtype == values.dtype
+            np.testing.assert_array_equal(sample[key], values)
+            sample[key][:] = 0
+            np.testing.assert_array_equal(data[i][key], values)
+
+
+def test_format_chat_rejects_invalid_utf8_beyond_budget():
+    for messages in (
+        (ChatMessage('assistant', '응🙂' * 100 + '\ud800'),),
+        (ChatMessage('assistant', '응🙂' * 100), ChatMessage('user', '\ud800')),
+    ):
+        with pytest.raises(UnicodeEncodeError):
+            format_chat_bytes(messages, max_bytes=32)
 
 
 def test_zero_lora_equivalence_and_keep_grad_after_trainer_freeze():
@@ -126,15 +249,17 @@ def test_joint_updates_native_context_base_frozen_and_reload(tmp_path,monkeypatc
     def consume(*a,**kw):contexts.append(bool((actor.session.center_state or {}).get('has_vision',False)));return original(*a,**kw)
     monkeypatch.setattr(actor.session,'consume_text',consume)
     lookups=[]
-    class CountedTimeline(list):
-        def __iter__(self):
-            lookups.append(None)
-            return super().__iter__()
-    for episodes in trainer.rows.values():
-        for eid,timeline in episodes.items():
-            episodes[eid]=CountedTimeline(timeline)
+    resolve = DialogueTimeline.resolve
+
+    def count_lookup(self, tick_ns, **kwargs):
+        lookups.append(tick_ns)
+        return resolve(self, tick_ns, **kwargs)
+
+    monkeypatch.setattr(DialogueTimeline, 'resolve', count_lookup)
     rows=[trainer.train_step(kind=kind) for kind in ('game','chat','game','chat')]
     assert len(lookups)==2
+    assert trainer._cached_game_reply.cache_info().hits == 1
+    assert trainer._cached_game_reply.cache_info().misses == 1
     assert all(np.isfinite(row[key]) for row in rows for key in ('loss','action_loss','recon_loss','speak_gate_loss','text_loss'))
     assert rows[0]['action_loss']>0 and rows[0]['text_loss']>0 and rows[0]['speak_gate_loss']>0 and rows[1]['action_loss']==rows[1]['recon_loss']==0
     assert True in contexts and False in contexts
@@ -155,6 +280,39 @@ def test_joint_updates_native_context_base_frozen_and_reload(tmp_path,monkeypatc
     assert not (tmp_path/'bad.pt').exists()
 
 
+def test_game_reply_cache_keys_keep_exact_utf8_mask_and_bypass_large_inputs(tmp_path):
+    from legamer.adapters.dialogue_trainer import JointDialogueTrainer
+
+    data(tmp_path)
+    trainer = JointDialogueTrainer(policy(), tmp_path, max_bytes=88)
+    prompt = '왼쪽 문을 열어. Open it.'
+    reply = '알겠어. 左のドアを開けるよ。' * 5
+
+    def verify(p, r):
+        actual = trainer._game_reply_bytes(p, r)
+        expected = format_chat_bytes((ChatMessage('user', p), ChatMessage('assistant', r)), max_bytes=trainer.max_bytes)
+        for field in expected:
+            np.testing.assert_array_equal(actual[field], expected[field])
+        return actual
+
+    first = verify(prompt, reply)
+    assert verify(prompt, reply) is first
+    assert verify('다른 지시', reply) is not first
+    assert verify(prompt, '다른 대사') is not first
+    trainer.max_bytes = 89
+    assert verify(prompt, reply) is not first
+    sizes = trainer._cached_game_reply.cache_info()
+    assert sizes.hits == 1 and sizes.misses == 4
+
+    trainer.max_bytes = 4096
+    verify(prompt, reply)
+    trainer.max_bytes = 89
+    verify(prompt, reply * 100)
+    assert trainer._cached_game_reply.cache_info() == sizes
+    with pytest.raises(UnicodeEncodeError):
+        trainer._game_reply_bytes(prompt, reply + chr(0xd800))
+
+
 def test_game_only_delegates_identically_and_chat_never_calls_vision(tmp_path,monkeypatch):
     import torch
     from legamer.adapters.trainer import MixedGameTrainer
@@ -168,6 +326,28 @@ def test_game_only_delegates_identically_and_chat_never_calls_vision(tmp_path,mo
     active=JointDialogueTrainer(b,{'game':root},dialogue_jsonl=chat_file(tmp_path/'chat.jsonl'),dialogue_ratio=1.,keep_idle_ratio=1.,drop_prob=0.)
     def forbidden(*a,**kw):raise AssertionError('chat must not encode vision')
     monkeypatch.setattr(b,'features',forbidden);assert active.train_step()['kind']=='chat'
+
+
+def test_inactive_joint_trainer_keeps_voice_goal_and_loads_once(tmp_path, monkeypatch):
+    from legamer.adapters.dialogue_trainer import JointDialogueTrainer
+
+    eid = data(tmp_path, replies=False)
+    write_episode_goals(tmp_path, eid, [GoalSegment(eid, 0, 10**15, 'Click red.', 'manual_timeline')])
+    original = Path.read_bytes
+    reads = []
+
+    def track(path):
+        if path == tmp_path / 'goals' / f'{eid}.parquet':
+            reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, 'read_bytes', track)
+    trainer = JointDialogueTrainer(policy(), tmp_path, use_voice_goals=True, seed=11,
+                                   keep_idle_ratio=1., drop_prob=0.)
+    assert not trainer.active and len(reads) == 1
+    _, sample = trainer.game._next_sample()
+    assert sample['voice_dialogue']['user_goal'] == 'Click red.'
+    assert sample['voice_dialogue']['reply_text'] == ''
 
 
 def test_joint_gradscaler_skip_allows_next_update(tmp_path):
@@ -234,3 +414,107 @@ def test_pre_attached_projection_lora_checkpoint_preserves_targets(tmp_path):
     path=trainer.save_checkpoint(tmp_path/'projection.pt');other=policy();load_joint_checkpoint(other,path)
     assert all(torch.equal(value,extract_lora_state_dict(other)[key]) for key,value in extract_lora_state_dict(actor).items())
     assert other.lm.body.up_proj.lora_B.requires_grad
+
+
+def test_dialogue_source_hash_rechecks_same_stat_change_and_load_race(tmp_path, monkeypatch):
+    import os
+    from legamer.dataset import aligned_label_cache, dialogue
+    from legamer.tools import stt_model_hash
+
+    if not stt_model_hash._on_local_ntfs(tmp_path):
+        pytest.skip('persistent corpus digest requires fixed Windows NTFS')
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path/'profile'))
+    monkeypatch.setattr(dialogue, '_CHAT_CACHE_MIN_BYTES', 1)
+    monkeypatch.setattr(dialogue, '_CHAT_HASH_MIN_BYTES', 1)
+    path = tmp_path/'chat.jsonl'
+    row = {'messages': [{'role': 'user', 'content': '문을 열어?'}, {'role': 'assistant', 'content': '왼쪽으로 가'}]}
+    first = (json.dumps(row, ensure_ascii=False) + '\n').encode()
+    second = first.replace('왼'.encode(), '오'.encode())
+    path.write_bytes(first)
+    full_hash = stt_model_hash.file_sha256
+    reads = []
+
+    def trace(path):
+        reads.append(path)
+        return full_hash(path)
+
+    monkeypatch.setattr(stt_model_hash, 'file_sha256', trace)
+    expected = DialogueDataset(path)[0]
+    warm = DialogueDataset(path)[0]
+    assert reads == [path]
+    for key in expected:
+        np.testing.assert_array_equal(warm[key], expected[key])
+
+    def rewrite(payload):
+        before = path.stat()
+        path.write_bytes(payload)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = path.stat()
+        assert (before.st_ino, before.st_size, before.st_mtime_ns) == (after.st_ino, after.st_size, after.st_mtime_ns)
+
+    rewrite(second)
+    changed = DialogueDataset(path)[0]
+    assert reads == [path, path]
+    assert not np.array_equal(changed['target_ids'], expected['target_ids'])
+    np.testing.assert_array_equal(changed['assistant_mask'], expected['assistant_mask'])
+    result_cache = aligned_label_cache.load_or_compile
+
+    def mutate_on_hit(*args):
+        table = result_cache(*args)
+        rewrite(first)
+        return table
+
+    monkeypatch.setattr(aligned_label_cache, 'load_or_compile', mutate_on_hit)
+    with pytest.raises(ValueError, match='dialogue JSONL changed during loading'):
+        DialogueDataset(path)
+
+
+def test_dialogue_dataset_arrow_cache_preserves_cjk_truncation_and_rebuilds(tmp_path, monkeypatch):
+    from legamer.dataset import dialogue
+
+    path = tmp_path / 'chat.jsonl'
+    rows = [
+        {'messages': [{'role': 'user', 'content': '다음은?'}, {'role': 'assistant', 'content': answer}]}
+        for answer in ('왼쪽へ！ 숫자 245', '日本語の文と 한국어', '오른쪽으로 가지 마')
+    ]
+
+    def write_rows():
+        path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows), encoding='utf8')
+
+    def equal(dataset, expected):
+        assert len(dataset) == len(expected)
+        for index, sample in enumerate(expected):
+            for key, values in sample.items():
+                np.testing.assert_array_equal(dataset[np.int64(index)][key], values)
+
+    write_rows()
+    conversations = load_dialogue_jsonl(path)
+    budget = 40
+    expected = [format_chat_bytes(row.messages, max_bytes=budget) for row in conversations]
+    monkeypatch.setattr(dialogue, '_CHAT_CACHE_MIN_BYTES', 1)
+    equal(DialogueDataset(path, max_bytes=budget), expected)
+    cache, = (tmp_path/'.dialogue-cache').glob('*.arrow')
+    with monkeypatch.context() as warm:
+        def unexpected(_):
+            pytest.fail('cache hit reparsed dialogue JSONL')
+        warm.setattr(dialogue, '_iter_dialogue_lines', unexpected)
+        dataset = DialogueDataset(path, max_bytes=budget)
+        equal(dataset, expected)
+        dataset[0]['assistant_mask'][:] = False
+        equal(dataset, expected)
+
+    cache.write_bytes(b'corrupt')
+    equal(DialogueDataset(path, max_bytes=budget), expected)
+    other_budget = budget + 5
+    other = [format_chat_bytes(row.messages, max_bytes=other_budget) for row in conversations]
+    equal(DialogueDataset(path, max_bytes=other_budget), other)
+    assert list((tmp_path/'.dialogue-cache').glob('*.arrow')) == [cache]
+
+    rows[0]['messages'][1]['content'] = '違う答えと 바뀐 응답'
+    write_rows()
+    changed = [format_chat_bytes(row.messages, max_bytes=other_budget) for row in load_dialogue_jsonl(path)]
+    equal(DialogueDataset(path, max_bytes=other_budget), changed)
+
+    path.write_text('{}\n', encoding='utf8')
+    with pytest.raises(ValueError, match='invalid dialogue JSONL line1'):
+        DialogueDataset(path, max_bytes=other_budget)

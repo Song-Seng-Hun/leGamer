@@ -45,18 +45,18 @@ def test_leftmost_monitor_uses_virtual_x_and_breaks_ties_upward():
     with pytest.raises(ValueError):leftmost_monitor([])
 
 
-def test_tray_icon_red_circle_recording_blue_square_otherwise(app):
+def test_tray_icon_distinguishes_idle_recording_pause_and_error(app):
     from PySide6.QtGui import QColor
-    from legamer.ui.icons import tray_icon_image,TRAY_RED,TRAY_BLUE,TRAY_ERROR
+    from legamer.ui.icons import tray_icon_image,TRAY_RED,TRAY_BLUE,TRAY_PAUSED,TRAY_ERROR
     def look(status):
         """(centre colour, filled share of the mark's bounding box): ~0.79 for a circle, ~1 for a square."""
         image=tray_icon_image(status,128);centre=image.pixelColor(64,64);hits=[(x,y) for x in range(128) for y in range(128) if image.pixelColor(x,y)==centre]
         xs=[x for x,_ in hits];ys=[y for _,y in hits];box=(max(xs)-min(xs)+1)*(max(ys)-min(ys)+1)
         return centre.name(),len(hits)/box
     colour,fill=look('recording');assert colour==QColor(TRAY_RED).name() and .7<fill<.85
-    for status in ('idle','paused_focus','executing'):
-        colour,fill=look(status);assert colour==QColor(TRAY_BLUE).name() and fill>.9
-    colour,fill=look('error');assert colour==QColor(TRAY_ERROR).name() and fill>.9
+    for status,expected in (('idle',TRAY_BLUE),('executing',TRAY_BLUE),('paused_focus',TRAY_PAUSED),('error',TRAY_ERROR)):
+        colour,fill=look(status);assert colour==QColor(expected).name() and fill>.9
+    assert len({TRAY_BLUE,TRAY_RED,TRAY_PAUSED,TRAY_ERROR})==4
 
 
 def test_menu_toggle_reads_record_then_stop_and_icon_follows(app,tmp_path):
@@ -68,7 +68,7 @@ def test_menu_toggle_reads_record_then_stop_and_icon_follows(app,tmp_path):
         assert toggle.text().split('\t')[0]=='녹화' and shell.state['status']=='idle';blue=icon_centre()
         toggle.trigger();assert shell.state['status']=='recording' and toggle.text().split('\t')[0]=='정지';red=icon_centre()
         assert red!=blue
-        shell.action('stop');assert shell.state['status']=='paused_focus' and toggle.text().split('\t')[0]=='정지' and icon_centre()==blue
+        shell.action('stop');assert shell.state['status']=='paused_focus' and toggle.text().split('\t')[0]=='정지' and icon_centre() not in (blue,red)
         assert shell.menu.items['record'].isVisible()   # 재개 after an emergency stop
         toggle.trigger();assert shell.state['status']=='idle' and not shell.state['active'] and toggle.text().split('\t')[0]=='녹화'
     finally:shell.cleanup()

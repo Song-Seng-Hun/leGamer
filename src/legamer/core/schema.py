@@ -39,6 +39,9 @@ class FrameRecord:
             raise ValueError('invalid frame geometry')
 
 
+RAW_INPUT_EVENT_KINDS = ('move', 'down', 'up', 'wheel', 'text', 'input_state', 'boundary', 'unsupported')
+
+
 @dataclass(frozen=True)
 class RawInputEvent:
     event_id: str
@@ -56,7 +59,7 @@ class RawInputEvent:
         ns(self.occurred_ns); ns(self.available_ns)
         if type(self.sequence) is not int or self.sequence<0 or self.available_ns<self.occurred_ns:
             raise ValueError('invalid raw sequence/time')
-        if self.kind not in ('move','down','up','wheel','text','input_state','boundary','unsupported'): raise ValueError('unknown event kind')
+        if self.kind not in RAW_INPUT_EVENT_KINDS: raise ValueError('unknown event kind')
 
 
 @dataclass(frozen=True)

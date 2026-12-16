@@ -9,6 +9,7 @@ STATUS_TEXT={'idle':'대기','recording':'녹화 중','paused_focus':'일시정�
 # One toggle, same rule as app.toggle_record (record key / side button): 녹화 with no session, 정지 (= save) while a session is open,
 # 긴급 정지 while the AI is executing.
 TOGGLE_TEXT={False:'녹화',True:'정지'}
+WINDOW_FOCUS_WAIT_TEXT='선택 창 포커스 대기'
 KILL_TEXT='긴급 정지'
 # Shortcut text mirrors native.GlobalHotkeys (Ctrl+Shift+F9); the toggle shows the user's record key.
 COMMANDS={'record':('재개','Ctrl+Shift+F9'),'settings':('설정…',''),'folder':('출력 폴더 열기',''),'power':('종료','')}
@@ -24,15 +25,15 @@ def short(title):
 
 class TrayMenu(QMenu):
     selected=Signal(object)      # hwnd of the chosen target window
-    def __init__(self,actions):
+    def __init__(self,actions,*,window_capture=False):
         """`actions` maps toggle/record/settings/folder/power/pick/monitor to callables."""
         super().__init__();self.setToolTipsVisible(True);self.actions_by_name=actions;self.items={}
-        self.titles={};self.key_text='';self.state=dict(active=False,status='idle')
+        self.titles={};self.key_text='';self.window_capture=window_capture;self.target_title='녹화 대상' if window_capture else TARGET_TITLE;self.state=dict(active=False,status='idle')
         self.status=self.addAction('');self.status.setEnabled(False)
         self.items['toggle']=self.addAction('');self.items['toggle'].triggered.connect(lambda checked=False:self.actions_by_name['toggle']())
         self.add_command('record')
         self.addSeparator()
-        self.windows=self.addMenu(TARGET_TITLE);self.items['pick']=self.windows.menuAction();self.set_windows(None)
+        self.windows=self.addMenu(self.target_title);self.items['pick']=self.windows.menuAction();self.set_windows(None)
         self.add_command('settings');self.add_command('folder');self.addSeparator();self.add_command('power')
         self.phone_url='';self.add_qr()
         self.set_record_key(VK_PAUSE);self.aboutToShow.connect(self.request_windows);self.set_state(self.state)
@@ -56,11 +57,18 @@ class TrayMenu(QMenu):
         """Show the record key next to the toggle it drives; a key that failed to register shows nothing."""
         self.key_text='' if failed else record_key_name(vk);self.set_state(self.state)
     def set_windows(self,windows,target=None):
-        """Tracking submenu: automatic foreground or a selected process; video always whole monitor. `None` means the window list has not arrived yet."""
+        """Show window choices and the separate full-monitor mode for Action V2."""
         self.windows.clear();group=QActionGroup(self.windows);group.setExclusive(True)
-        follow=self.windows.addAction('최상단 창 (자동)');follow.setCheckable(True);follow.setChecked(self.state.get('tracking_mode',self.state.get('target_kind')) in ('active_window','monitor'))
+        mode=self.state.get('tracking_mode',self.state.get('target_kind','monitor'))
+        follow=self.windows.addAction('최상단 창 (자동)');follow.setCheckable(True)
+        follow.setChecked(mode=='active_window' or (not self.window_capture and mode=='monitor'))
         group.addAction(follow);follow.triggered.connect(lambda checked=False:self.actions_by_name['active_window']())
-        capture=self.windows.addAction('영상: '+MONITOR_LABEL);capture.setEnabled(False)
+        capture=self.windows.addAction('영상: '+MONITOR_LABEL)
+        if self.window_capture:
+            capture.setCheckable(True);capture.setChecked(mode=='monitor');group.addAction(capture)
+            capture.triggered.connect(lambda checked=False:self.actions_by_name['monitor']())
+        else:
+            capture.setEnabled(False)
         self.windows.addSeparator()
         if not windows:
             placeholder=self.windows.addAction('창 목록 불러오는 중…' if windows is None else '선택할 창 없음');placeholder.setEnabled(False);return
@@ -72,6 +80,8 @@ class TrayMenu(QMenu):
     def target_label(self):
         if self.state.get('tracking_mode',self.state.get('target_kind'))=='window':
             return short(self.titles.get(self.state.get('tracking_target',self.state.get('target')),'선택한 창'))
+        if self.window_capture and self.state.get('tracking_mode',self.state.get('target_kind','monitor'))=='monitor':
+            return MONITOR_LABEL
         return short(self.state.get('tracked_window_title') or '최상단 창 (자동)')
     def set_state(self,state):
         self.state=dict(state);active=bool(state.get('active'));status=state.get('status','idle');saving=bool(state.get('saving'))
@@ -80,9 +90,17 @@ class TrayMenu(QMenu):
         self.items['toggle'].setEnabled(not saving and (ready or status=='executing'))
         self.items['toggle'].setText(text+(f'\t{self.key_text}' if self.key_text else ''))
         self.items['record'].setVisible(bool(active and state.get('emergency') and not saving))   # 재개 only after an emergency stop
-        self.items['pick'].setEnabled(not active and not saving);self.windows.setTitle(f'{TARGET_TITLE}: {self.target_label()}')
+        self.items['pick'].setEnabled(not active and not saving);self.windows.setTitle(f'{self.target_title}: {self.target_label()}')
         detail=f" · 세그먼트 {state.get('segment_count',0)}" if active else ''
-        self.status.setText(f"● {('저장 중…' if saving else STATUS_TEXT.get(status,status))}{detail}")
+        if status=='recording' and state.get('input_recording') and not saving:
+            detail+=' · 입력 상태 확인됨' if state.get('input_state_ready') else ' · 입력 상태 확인 중'
+        if (total := state.get('label_ticks',0)) and not active:
+            valid=state['valid_label_ticks']
+            detail+=f' · 유효 액션 {valid:,}/{total:,}틱 ({valid/total:.1%})'
+        if state.get('storage_notice'):detail+=' · '+state['storage_notice']
+        if state.get('pending_capture_notice'):detail+=' · '+state['pending_capture_notice']
+        status_text=WINDOW_FOCUS_WAIT_TEXT if state.get('waiting_for_window_focus') else STATUS_TEXT.get(status,status)
+        self.status.setText(f"● {('저장 중…' if saving else status_text)}{detail}")
         # The menu can land in a whole-monitor capture: the token-bearing QR never shows while recording.
         show_qr=bool(self.phone_url) and not active and not saving
         if show_qr:self.qr.set_text(self.phone_url);self.qr_caption.setText(f"{QR_CAPTION} · {self.phone_url.split('://',1)[-1].split('/',1)[0]}")

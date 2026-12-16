@@ -4,6 +4,9 @@ Torch is imported only when a neural class/function is used. Base LM parameters
 stay frozen; the default head-only target does not change center cache shapes.
 """
 import math
+from functools import lru_cache
+
+import numpy as np
 from ..dataset.dialogue import END_TURN
 
 
@@ -73,14 +76,25 @@ def load_lora_state_dict(policy,state):
     freeze_lm_base_keep_lora(policy)
 
 
-def _consume_bytes(policy,ids,at_ms=0):
-    """Respect the native single-event center budget even for long chat input."""
-    import torch
-    session=policy.session;outputs=[]
-    for chunk in ids.split(session.max_center_tokens,dim=1):
+def _consume_logit_chunks(policy,ids,at_ms=0,*,last_only=False):
+    """Consume all bytes in order, optionally yielding only the final row."""
+    session=policy.session
+    chunks=ids.split(session.max_center_tokens,dim=1)
+    for index,chunk in enumerate(chunks):
         stamp=session.stamp(max(int(at_ms),session.last_available_at_ms),source='host')
-        outputs.append(session.consume_text(chunk,stamp)['logits'])
-    return torch.cat(outputs,dim=1)
+        logits=session.consume_text(chunk,stamp)['logits']
+        if not last_only:
+            yield logits
+        elif index == len(chunks)-1:
+            # Copy the final row so a view cannot retain the whole prompt tensor.
+            yield logits[:,-1:].clone() if logits.size(1)>1 else logits
+        del logits
+
+
+@lru_cache(maxsize=128)
+def _chat_chunk_counts(valid_bytes, chunk_size):
+    return tuple(valid_bytes.count(b'\x01', start, start + chunk_size)
+                 for start in range(0, len(valid_bytes), chunk_size))
 
 
 def compute_text_ar_loss(policy,input_ids,target_ids,*,mask=None,at_ms=0):
@@ -93,19 +107,44 @@ def compute_text_ar_loss(policy,input_ids,target_ids,*,mask=None,at_ms=0):
     if ids.ndim!=2 or ids.shape[0]!=1 or ids.shape!=targets.shape or ids.shape[1]==0 or ((ids<0)|(ids>257)).any() or ((targets!=-100)&((targets<0)|(targets>255))).any():raise ValueError('aligned nonempty single-stream byte input/targets required')
     if mask is not None:
         keep=torch.as_tensor(mask,device=device,dtype=torch.bool).reshape(targets.shape);targets=targets.masked_fill(~keep,-100)
-    logits=_consume_bytes(policy,ids,at_ms)
-    valid=targets!=-100
-    return F.cross_entropy(logits[valid].float(),targets[valid]) if valid.any() else logits.sum()*0.
+    chunk_size = policy.session.max_center_tokens
+    target_chunks = targets.split(chunk_size, dim=1)
+    masks = tuple(chunk != -100 for chunk in target_chunks)
+    if (device.type == 'cuda' and type(target_ids) is np.ndarray and target_ids.dtype == np.int64
+            and target_ids.size <= 1024
+            and (mask is None or (type(mask) is np.ndarray and mask.dtype == np.bool_))):
+        # Training samples already have the targets and assistant mask on the host.
+        valid = target_ids.reshape(-1) != -100
+        if mask is not None:
+            valid &= mask.reshape(-1)
+        counts = _chat_chunk_counts(valid.tobytes(), chunk_size)
+    else:
+        counts = torch.stack(tuple(valid.sum() for valid in masks)).tolist()
+    total=sum(counts)
+    losses=[]
+    for logits,chunk,valid,count in zip(_consume_logit_chunks(policy,ids,at_ms),target_chunks,masks,counts):
+        if count:
+            if count == chunk.numel():
+                losses.append(F.cross_entropy(logits[0].float(),chunk[0],reduction='sum'))
+            else:
+                losses.append(F.cross_entropy(logits[valid].float(),chunk[valid],reduction='sum'))
+        elif not total:
+            # An all-masked sample still needs a zero connected to the graph.
+            losses.append(logits.sum())
+        del logits
+    loss=torch.stack(losses).sum()
+    return loss / total if total else loss * 0.
 
 
 def generate_reply_text(policy,prompt_text,*,max_new_bytes=64,temperature=0.):
     import torch
     if not isinstance(prompt_text,str) or type(max_new_bytes) is not int or not 0<=max_new_bytes<=4096 or not math.isfinite(temperature) or temperature<0:raise ValueError('text prompt, bounded byte budget and nonnegative temperature required')
     if not max_new_bytes:return ''
-    device=next(policy.lm.parameters()).device;session=policy.session
+    device=next(policy.lm.parameters()).device
     prompt=prompt_text.encode('utf8')[-2048:].decode('utf8',errors='ignore').encode('utf8') or b'[ASSISTANT] '
     def consume(ids):
-        return _consume_bytes(policy,torch.tensor([list(ids)],device=device,dtype=torch.long))[0,-1,:256].float()
+        chunks=_consume_logit_chunks(policy,torch.tensor([list(ids)],device=device,dtype=torch.long),last_only=True)
+        return next(chunks)[0,-1,:256].float()
     data=bytearray()
     with torch.no_grad():
         logits=consume(prompt)

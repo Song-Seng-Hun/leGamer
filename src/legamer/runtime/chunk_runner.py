@@ -9,8 +9,8 @@ from dataclasses import asdict,replace
 import math,time
 import numpy as np
 from ..core.codec import ActionStep,ActionChunk,VirtualExecutor,ActionConflict,MOTION,PROFILE,encode_chunk,decode_chunk
-from ..core.schema import FrameRecord
-from ..dataset.window import ObservationAssembler
+from ..core.action_timing import OBSERVATION_DEADMAN_MS, first_due_index, resolve_plan_lead_ms
+from .synthetic_rollout import _RolloutObservationWindow
 
 
 def frame_mean_abs_diff(frame_a,frame_b):
@@ -79,15 +79,14 @@ def rollout_chunked(env,predict_chunk,*,max_steps=16,commit_prefix=4,episode_id=
     """Synthetic/VirtualExecutor only. Read a fresh observation before every hand tick."""
     if type(max_steps) is not int or max_steps<1:raise ValueError('positive rollout step budget required')
     controller=ChunkExecutionController(predict_chunk,commit_prefix=commit_prefix,interrupt_on_goal_change=interrupt_on_goal_change,scene_change_threshold=scene_change_threshold,stop_predicate=stop_predicate)
-    assembler=ObservationAssembler();lease=max_steps*50+1000
+    observations=_RolloutObservationWindow(episode_id);lease=max_steps*50+1000
     ex=VirtualExecutor(lease_until_ms=lease,allowed=(True,)+(False,)*62)
-    frames=[];pictures={};history=0;false=0;rejected=0;success=False;trace=[];timings=[]
+    history=0;false=0;rejected=0;success=False;trace=[];timings=[]
     try:
         for turn in range(max_steps):
-            now=ex.now_ms*1_000_000;obs=env.observe();fid=f'{episode_id}-{turn}'
-            frames.append(FrameRecord(fid,episode_id,'screen',turn,now,now,obs.target_version));pictures[fid]=obs.image
+            now=ex.now_ms*1_000_000;obs=env.observe()
             state=ex.snapshot(cursor_uv=obs.cursor_uv,cursor_visible=obs.cursor_visible,cursor_position_valid=obs.cursor_position_valid,width=obs.width,height=obs.height,last_executed=(0.,0.,0.))
-            sample=assembler.assemble(episode_id,now,frames,pictures.__getitem__,goal_text=obs.goal_text,state=state)
+            sample=observations.assemble(now,turn,obs,state)
             before=obs.cursor_uv;step,meta=controller.next_step(sample,current_frame=obs.image,goal_text=obs.goal_text)
             if not meta['reused_chunk']:timings.append(meta['brain_latency_ms'])
             # Evaluator oracle is accessed only after prediction, never in inputs.
@@ -108,19 +107,21 @@ def rollout_chunked(env,predict_chunk,*,max_steps=16,commit_prefix=4,episode_id=
     return dict(success=success,false_clicks=false,stuck_holds=sum(ex.held),rejected=rejected,trace=trace,latencies_ms=timings,**controller.stats())
 
 
-def plan_phase(proposal,observation_capture_ns,now_ns,*,deadman_ms=400,lead_ns=None,timing_policy="strict",plan_lead_ms=None):
-    """Return future suffix index/deadline; never move t0 to dispatch time.
+def plan_phase(proposal,observation_capture_ns,now_ns,*,deadman_ms=OBSERVATION_DEADMAN_MS,lead_ns=None,timing_policy="strict",plan_lead_ms=None,action_anchor_ns=None):
+    """Select the future suffix on the action clock and check capture freshness.
 
     Strict rejects lost edges. live_suffix discards them; the executor validates
     the suffix against actual held/owned state. No missed edge is replayed.
     """
-    if timing_policy not in ('strict','live_suffix'):raise ValueError('unknown timing policy')
-    if plan_lead_ms is not None and (type(plan_lead_ms) is not int or not 0<plan_lead_ms<50):raise ValueError('plan_lead_ms must be integer1..49')
+    configured_lead_ms = resolve_plan_lead_ms(timing_policy, plan_lead_ms)
     if lead_ns is not None and plan_lead_ms is not None:raise ValueError('choose one lead unit')
-    if lead_ns is None:lead_ns=(plan_lead_ms if plan_lead_ms is not None else (35 if timing_policy=='strict' else 15))*1_000_000
+    if lead_ns is None:lead_ns=configured_lead_ms*1_000_000
     if any(type(v) is not int or v<0 for v in (observation_capture_ns,now_ns,lead_ns)) or now_ns<observation_capture_ns:raise ValueError('invalid plan clock')
     if now_ns-observation_capture_ns>=deadman_ms*1_000_000:raise ValueError('stale_observation')
-    offset=max(0,(now_ns+lead_ns-observation_capture_ns+49_999_999)//50_000_000)
+    if action_anchor_ns is None:action_anchor_ns=observation_capture_ns
+    if type(action_anchor_ns) is not int or not observation_capture_ns<=action_anchor_ns<=now_ns:
+        raise ValueError('invalid action anchor')
+    offset=first_due_index(action_anchor_ns,now_ns,lead_ns)
     if offset>=proposal.commit_prefix:raise ValueError('expired_horizon')
     if timing_policy=='strict' and any(any(s.commands) or s.wheel_y or s.text for s in proposal.steps[:offset]):raise ValueError('expired_action_edge')
-    return offset,observation_capture_ns+offset*50_000_000
+    return offset,action_anchor_ns+offset*50_000_000

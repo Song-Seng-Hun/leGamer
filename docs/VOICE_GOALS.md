@@ -20,17 +20,38 @@ python -I -B scripts/train_step9c_multigame.py --data-root E:\datasets --checkpo
 ```
 The aligner selects FLAC first, falling back to legacy WAV, and uses `audio/<ep>.json` to map audio zero into the episode's capture clock. For another WAV/clock, explicitly pass `--episode-start-ns`. Do not pass wall-clock time or a different monotonic epoch as though it were the recorder clock.
 
-`--hold-ms 15000` keeps each utterance active after its end; `--merge-gap-ms 1500` joins adjacent fragments. The next utterance caps the previous span. Spans use **[start,end)**, so the new goal owns a shared boundary. This is a deterministic textual grouping rule, not semantic command-boundary detection: choose a smaller merge gap for rapidly changing instructions. Post-hoc goals describe the human's intended action beginning at the utterance start; they do not claim that a live ASR system knew the full text before speech completed.
+`--merge-gap-ms 1500` joins adjacent fragments. The Whisper sidecar stores the first audio timestamp in `start_ns` and exposes the complete text during **[available_ns, end_ns)**. `available_ns` is the end of the complete utterance plus `--recognition-delay-ms` (default 0 ms, the earliest possible receipt). Use a measured delay for live timing replay. Each goal expires `--hold-ms` after availability or when the next one becomes available. Choose a smaller merge gap for rapidly changing instructions. Old Whisper user rows without `available_ns` are readable but excluded from goal conditioning. Regenerate them from their timed transcript using `align_voice_goals.py` or STT batch `--write-goals --overwrite`.
 
-`goals/<ep>.parquet` stores `episode_id`, `start_ns`, `end_ns`, stripped `goal_text` (1..512 chars), `source` (`voice_whisper/voice_live/manual_timeline`), optional confidence and safe `audio_relpath`. Nonoverlapping spans and the committed episode are validated. Only this atomic sidecar is replaced; original video, frame, signal, feedback and episode-marker bytes stay unchanged. Empty/silent timed transcripts create an empty timeline. Existing timelines are replaced deliberately, not appended. Single writer per episode.
+`goals/<ep>.parquet` stores `episode_id`, `start_ns`, `end_ns`, stripped `goal_text` (1..512 chars), `source` (`voice_whisper/voice_live/manual_timeline`), optional confidence and safe `audio_relpath`. Nonoverlapping spans and the committed episode are validated. Only this atomic sidecar is replaced; original video, frame, signal, feedback and episode-marker bytes stay unchanged. Empty/silent timed transcripts create an empty timeline. Transcript import replaces existing Whisper-generated timelines and refuses to overwrite a timeline containing any row whose source is not `voice_whisper`. Single writer per episode.
 
 `MixedGameTrainer(use_voice_goals=True)` snapshots timelines at construction. It resolves each tick's active text **before** the existing curriculum/condition dropout. No active spoken goal falls back to the episode's original text; no sidecar behaves as before. The default flag is OFF. Existing curriculum source tagging is retained (`[SYS2]` for the default instruct training stage); live user override is `[USER]`. We do not infer goals from future video or policy outputs.
+
+Repeated BC and joint dialogue training loads reuse validated goal rows and
+resolved half-open timelines from the disposable `.dialogue-timeline-cache`
+directory. It stores the original goal text and approved replies. When joint
+training supplies an approved export, the original validation still runs
+before cache lookup. Edits to goal bytes or approved replies rebuild the
+corresponding episode cache.
 
 ## Explicit remote/CPU STT and live override
 `JsonFileTranscriptProvider` reads an already-produced transcript. `HttpTranscriptProvider(url, timeout=30, mode='multipart')` uploads an explicitly supplied WAV or FLAC to that explicit HTTP(S) URL; JSON mode sends `{audio_base64, format:'wav'|'flac'}` matching the selected extension. Multipart uses the `file` field. Default TLS verification remains enabled; redirects and automatic retries are disabled, failures propagate. Input audio limit64MiB, response2MiB, timeout<=120s. No provider/network/model starts on import.
 ```powershell
 python -I -B scripts/align_voice_goals.py --dataset-root E:\datasets\game --episode-id ep-1 --wav E:\utterance.wav --stt-url http://trusted-cpu-server:8000/transcribe
 ```
+For repeated HTTP alignment, pass `--stt-cache E:\runs\voice-stt.sqlite` and
+`--stt-revision YOUR_PINNED_MODEL_AND_DECODER_REVISION`. The cache binds the
+endpoint, mode, audio format and exact audio bytes to that revision. It stores
+validated text and fragment timings, so keep the private local file outside the
+dataset. The database is limited to 64 MiB. Changing the hold, merge or
+recognition-delay settings re-aligns the fragments and writes a fresh goal
+timeline. The CLI reports `stt_cache_hit` and `stt_cache` storage usage.
+Cached responses remain usable near the limit. A miss with insufficient
+space exits with status 2 and `response_cache_blocked` before uploading.
+Use a new revision whenever the server's model or decoding configuration changes.
+If the server supplies a deployment ID, add `--stt-revision-path /your-path`
+for a same-origin GET endpoint returning `{"revision": "deployment-id"}`.
+The CLI checks it before cache lookup or audio upload.
+
 Audio upload is a separate explicit action; recording alone never uploads it. The client runs no local GPU STT; the chosen server's CPU/remote execution policy belongs to that server.
 
 The team's existing Mac Music Lens service uses its pinned/signed client. This generic HTTP client does **not** replace that authentication or bypass its TLS pin. Use the existing `music-lens-remote` workflow for an approved file, then pass normalized timed words/segments JSON to the offline aligner. Direct compatibility with that Mac service is not claimed or live-tested here. Do not copy its keys into URLs or this project.

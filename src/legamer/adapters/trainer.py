@@ -3,15 +3,23 @@
 Reuses LeGamerWindowDataset and MixedGameDataset directly without duplicating
 video decoding or observation assembly. Keeps the central H-nets LM frozen in FP32/eval.
 """
+from collections import Counter
+from itertools import compress, groupby
 from pathlib import Path
+import json
+import re
+import warnings
 import numpy as np
 from ..dataset.mixed import MixedGameDataset
 from ..dataset.window import DecodedFrameCache, LeGamerWindowDataset
+from ..dataset.decoded_frame_disk_cache import DEFAULT_FRAME_DISK_BYTES
 from ..runtime.instruction_slot import SOURCE_TAG
+from ..core.frame_stack import FRAME_PERIOD_NS
 from .checkpoint_io import save_checkpoint_atomic
 from .optimizer_step import optimizer_step
 
 CURRICULUM_STAGES = ('base', 'instruct', 'thinking')
+_TRAINING_FRAME_UPLOAD_LIMIT = 16 * 1024**2
 
 
 def apply_condition_dropout(goal_text, *, stage='instruct', drop_prob=0.25, source='sys2', rng=None):
@@ -50,20 +58,90 @@ def compute_joint_step_loss(policy, sample, *, recon_weight=0.1, quality_weight=
         images = sample['images']
         # Latest valid frame (last slot in causal window), normalized to [0, 1] NCHW.
         latest = torch.as_tensor(images[-1:], device=action_loss.device, dtype=torch.float32) / 255.0
-        recon_out = policy.vision.reconstruction_loss(latest, weight=float(recon_weight))
-        recon_loss = recon_out['loss']
+        objective = getattr(policy.vision, 'reconstruction_objective', None)
+        if objective is None:
+            recon_loss = policy.vision.reconstruction_loss(latest, weight=float(recon_weight))['loss']
+        else:
+            recon_loss = objective(latest, weight=float(recon_weight))
     total = policy_loss + recon_loss if quality_weight == 1.0 else quality_weight * policy_loss + recon_loss
     result=dict(loss=total,action_loss=action_loss,recon_loss=recon_loss,weighted_policy_loss=quality_weight*policy_loss,action_out=action_out)
     if 'talk_loss' in action_out:result['talk_loss']=action_out['talk_loss']
     return result
 
 
+def _stage_shared_training_frames(rows, device):
+    """Upload the used span of the loader's shared uint8 pixel slab."""
+    if len(rows) < 2:
+        return rows
+    first_clip = rows[0][1]['images']
+    slab = first_clip.base if isinstance(first_clip, np.ndarray) else None
+    if (not isinstance(slab, np.ndarray) or slab.ndim != 4 or slab.shape[1] != 3
+        or slab.dtype != np.uint8 or not slab.flags.c_contiguous):
+        return rows
+    frame_bytes = slab.strides[0]
+    if not frame_bytes:
+        return rows
+    base = slab.ctypes.data
+    offsets = []
+    for _, item in rows:
+        clip = item['images']
+        if (not isinstance(clip, np.ndarray) or clip.base is not slab
+            or clip.shape != (4, *slab.shape[1:]) or clip.dtype != slab.dtype
+            or not clip.flags.c_contiguous):
+            return rows
+        offset, remainder = divmod(clip.ctypes.data - base, frame_bytes)
+        if remainder or not 0 <= offset <= len(slab) - 4:
+            return rows
+        offsets.append(offset)
+    start, stop = min(offsets), max(offsets) + 4
+    if stop - start >= 4 * len(rows) or (stop - start) * frame_bytes > _TRAINING_FRAME_UPLOAD_LIMIT:
+        return rows
+
+    import torch
+    staged = torch.as_tensor(slab[start:stop], device=device)
+    return [(game, dict(item, images=staged[offset-start:offset-start+4]))
+            for (game, item), offset in zip(rows, offsets, strict=True)]
+
+
+def _quality_reference_weights(dataset, refs, episode_weights):
+    """Yield the weight of each reference's first executable action, or zero when absent."""
+    for eid, group in groupby(refs, key=lambda ref: ref.episode_id):
+        episode = list(group)
+        weights, times = episode_weights[eid]
+        first = dataset.first_action_index
+        if first >= dataset.horizon:
+            yield episode, np.zeros(len(episode), dtype=weights.dtype)
+            continue
+        ticks = np.fromiter((ref.tick_index for ref in episode), dtype=np.intp, count=len(episode))
+        windows = dataset.episodes[eid]['replay_action_windows']
+        if windows is None:
+            eligible = slice(None)
+        else:
+            # Widen uint8 slot indices before adding them to nanosecond timestamps.
+            first = np.maximum(first, windows[ticks, 0]).astype(np.int64)
+            eligible = first < dataset.horizon
+            first = first[eligible]
+        if times is None:
+            positions = ticks[eligible] + first
+        else:
+            anchors = np.fromiter((ref.decision_ns for ref in episode), dtype=np.int64, count=len(episode))
+            positions = times.searchsorted(anchors[eligible] + first * FRAME_PERIOD_NS)
+        first_weights = np.zeros(len(episode), dtype=weights.dtype)
+        first_weights[eligible] = weights[positions]
+        yield episode, first_weights
+
+
+def _quality_training_refs(dataset, refs, episode_weights):
+    return [ref for episode, weights in _quality_reference_weights(dataset, refs, episode_weights)
+            for ref in compress(episode, weights > 0)]
+
+
 class MixedGameTrainer:
     """Multi-game balanced trainer connecting MixedGameDataset to HNetBCPolicy.
 
     With an automatic cache budget, four-frame stateful training in four-tick
-    chunks uses 32 MiB per game when every episode supports indexed seeks.
-    This applies at unit stride and zero burn-in. Other paths use 128 MiB.
+    chunks shares one 32 MiB cache across games whose episodes support indexed seeks.
+    This applies at unit stride with zero burn-in or a short native warm-up. Other paths use 128 MiB.
     """
 
     def __init__(
@@ -83,6 +161,8 @@ class MixedGameTrainer:
         seed=0,
         allowed_profiles=('ui_client_px',),
         cache_bytes=None,
+        frame_disk_cache=None,
+        frame_disk_cache_bytes=DEFAULT_FRAME_DISK_BYTES,
         ffmpeg=None,
         use_voice_goals=False,
         use_quality_weights=False,
@@ -94,12 +174,15 @@ class MixedGameTrainer:
         training_capabilities=None,
         stateful=True,
         chunk_steps=4,
-        burn_in=0,
+        burn_in=None,
+        latency_replay=None,
     ):
         if stage not in CURRICULUM_STAGES:
             raise ValueError(f'stage must be one of {CURRICULUM_STAGES}')
-        if type(stateful) is not bool or type(chunk_steps) is not int or chunk_steps<1 or type(burn_in) is not int or burn_in<0:raise ValueError("stateful/chunk_steps/burn_in contract required")
-        self.stateful=stateful;self.chunk_steps=chunk_steps;self.burn_in=burn_in
+        if (type(stateful) is not bool or type(chunk_steps) is not int or chunk_steps<1
+                or (burn_in is not None and (type(burn_in) is not int or burn_in<0))):
+            raise ValueError("stateful/chunk_steps/burn_in contract required")
+        self.stateful=stateful;self.chunk_steps=chunk_steps
         self.policy = policy
         actual_architecture=getattr(policy,'architecture','legacy')
         if architecture is not None and architecture!=actual_architecture:raise ValueError('trainer/policy architecture mismatch')
@@ -120,6 +203,27 @@ class MixedGameTrainer:
         if frame_stack!=temporal:raise ValueError('dataset frame_stack must match policy temporal patch')
         self.frame_stack=frame_stack;self.tick_stride_range=tuple(tick_stride_range)
 
+        cache_options = {} if cache_bytes is None else {'cache_bytes': cache_bytes}
+        executable_suffix = (
+            hasattr(policy, 'first_action_index') and not policy.pen_enabled
+            and (policy.first_action_index == 1 or policy.successful_updates == 0)
+        )
+
+        if latency_replay is not None and (not executable_suffix or not stateful):
+            raise ValueError('latency replay requires stateful executable-suffix Platon')
+
+        def load_window(root, info, episode_inputs):
+            return LeGamerWindowDataset(
+                root, split=split,
+                horizon=policy.horizon if hasattr(policy, 'horizon') else policy.action.cfg.horizon,
+                ffmpeg=ffmpeg, frame_stack=frame_stack, tick_stride_range=tick_stride_range, seed=seed,
+                frame_size=getattr(policy, 'frame_size', None) or (256, 256),
+                action_format=self.action_format, _episode_inputs=episode_inputs, _dataset_info=info,
+                _executable_suffix=executable_suffix, latency_replay=latency_replay,
+                frame_disk_cache=frame_disk_cache, frame_disk_cache_bytes=frame_disk_cache_bytes,
+                **cache_options,
+            )
+
         self.mixed = MixedGameDataset(
             data_root if isinstance(data_root, (str, Path)) else dict(data_root),
             keep_idle_ratio=keep_idle_ratio,
@@ -129,34 +233,21 @@ class MixedGameTrainer:
             action_format=self.action_format,
             _training_index=True,
             _window_split=split,
+            _window_factory=load_window if self.action_format == 'action-v2' and frame_stack == 4 else None,
         )
         self.datasets = {}
         self.lookup = {}
+        provenance = {'idm_pseudo_labels': Counter(), 'stt_goals': Counter()}
         self.use_quality_weights=bool(use_quality_weights);self.quality_weights={}
         self.use_voice_goals=bool(use_voice_goals);self.voice_goals={};self.speech_fill={}
-        cache_options = {} if cache_bytes is None else {'cache_bytes': cache_bytes}
-        short_indexed_chunks = (
-            cache_bytes is None and stateful and frame_stack == 4 and chunk_steps == 4
-            and burn_in == 0 and self.tick_stride_range == (1, 1)
-        )
         for game in self.mixed.game_names:
-            info, episode_inputs = self.mixed._window_inputs.pop(game)
-            ds = LeGamerWindowDataset(
-                self.mixed.games[game][0].root,
-                split=split,
-                horizon=policy.horizon if hasattr(policy,'horizon') else policy.action.cfg.horizon,
-                ffmpeg=ffmpeg,
-                frame_stack=frame_stack,tick_stride_range=tick_stride_range,seed=seed,
-                frame_size=getattr(policy,'frame_size',None) or (256,256),
-                action_format=self.action_format,
-                _episode_inputs=episode_inputs, _dataset_info=info,
-                **cache_options,
-            )
-            if short_indexed_chunks and all(ep['replay'].indexed_video for ep in ds.episodes.values()):
-                ds.cache = DecodedFrameCache(32 * 1024 * 1024)
+            ds = self.mixed._windows.pop(game, None)
+            if ds is None:
+                info, episode_inputs = self.mixed._window_inputs.pop(game)
+                ds = load_window(self.mixed.games[game][0].root, info, episode_inputs)
             self.datasets[game] = ds
             from ..dataset.speech_fill import SpeechFillIndex, read_speech_fill_plan
-            fill_plan = read_speech_fill_plan(ds.root)
+            fill_plan = read_speech_fill_plan(ds.root, _training_cache=True)
             if fill_plan is not None:
                 self.speech_fill[game] = SpeechFillIndex(fill_plan)
             del fill_plan
@@ -165,25 +256,72 @@ class MixedGameTrainer:
                 if policy.deployment_contract is None:policy.bind_deployment_contract(recipe)
                 else:policy.deployment_contract.match(recipe)
             elif policy.deployment_contract is not None:raise ValueError('unverified dataset cannot train verified deployment artifact')
-            if self.action_format=='action-v2' and (vars(ds.motion)!=vars(policy.motion) or tuple(ds.motion.axis_range)!=(256.,256.)):
-                raise ValueError('dataset/policy MotionSpec mismatch or unsupported fixed head range')
+            if self.action_format=='action-v2' and vars(ds.motion)!=vars(policy.motion):
+                raise ValueError('dataset/policy MotionSpec mismatch')
             if self.use_voice_goals:
-                from ..dataset.voice_goals import read_episode_goals
-                self.voice_goals[game]={eid:read_episode_goals(ds.root,eid) for eid in ds.episodes}
+                from ..dataset.voice_goals import load_episode_dialogue
+                self.voice_goals[game] = {}
+                for eid in ds.episodes:
+                    _, timeline, pin = load_episode_dialogue(ds.root, eid, include_provenance=True)
+                    self.voice_goals[game][eid] = timeline
+                    if pin is not None:
+                        provenance['stt_goals'][pin] += 1
+            for episode in ds.episodes.values():
+                pseudo = episode['replay'].marker.get('pseudo_json')
+                if pseudo is not None:
+                    try:
+                        pin = json.loads(pseudo)['model_sha256']
+                    except (ValueError, KeyError, TypeError):
+                        pin = None
+                    if not isinstance(pin, str) or not re.fullmatch(r'[a-f0-9]{64}', pin):
+                        pin = 'untracked'
+                    provenance['idm_pseudo_labels'][pin] += 1
             self.lookup[game] = ds.tick_lookup
             self.mixed.games[game]=[ref for ref in self.mixed.games[game] if (ref.episode_id,ref.tick_index) in self.lookup[game]]
 
+        self.label_provenance = {label: dict(sorted(counts.items())) for label, counts in provenance.items() if counts}
+        for label, counts in self.label_provenance.items():
+            if len(counts) > 1:
+                warnings.warn(f'{label} uses mixed model provenance: {counts}', RuntimeWarning, stacklevel=2)
         if policy.deployment_contract is not None and any(ds.deployment_contract is None for ds in self.datasets.values()):raise ValueError('unverified dataset cannot train verified deployment artifact')
+        if hasattr(policy, 'first_action_index'):
+            policy.first_action_index = max(ds.first_action_index for ds in self.datasets.values())
+            if policy.first_action_index and policy.successful_updates==0:
+                policy.state_recipe='observed-state-v2'
+        native_warmup = stateful and getattr(policy,'state_recipe',None)=='observed-state-v2'
+        self.burn_in = burn_in if burn_in is not None else (8 if native_warmup else 0)
+        if cache_bytes is not None:
+            # An explicit budget bounds decoded frames across the whole trainer.
+            shared_cache = DecodedFrameCache(cache_bytes)
+            for ds in self.datasets.values():
+                ds.cache = shared_cache
+        else:
+            indexed_datasets = [
+                ds for ds in self.datasets.values()
+                if all(ep['replay'].indexed_video for ep in ds.episodes.values())
+            ]
+            compact_cache = (frame_stack == 4 and self.tick_stride_range == (1, 1)
+                             and stateful and chunk_steps == 4
+                             and (self.burn_in == 0 or native_warmup and self.burn_in <= 8))
+            if indexed_datasets and (compact_cache or len(indexed_datasets) > 1):
+                shared_cache = (DecodedFrameCache(32 * 1024 * 1024) if compact_cache
+                                else DecodedFrameCache())
+                for ds in indexed_datasets:
+                    ds.cache = shared_cache
         if policy.deployment_contract is not None:policy.checkpoint_metadata(self.training_capabilities)
         if self.use_quality_weights:
-            from ..dataset.feedback import read_episode_feedback,compute_tick_weights
+            from ..dataset.feedback import episode_tick_weights
             for game,ds in self.datasets.items():
                 self.quality_weights[game]={}
                 for eid,episode in ds.episodes.items():
-                    weights=compute_tick_weights(episode['signals'],read_episode_feedback(ds.root,eid),exclude_negative=exclude_negative,max_weight=max_quality_weight)
-                    self.quality_weights[game][eid]=weights
-                refs=self.mixed.games[game]
-                self.mixed.games[game]=[ref for ref in refs if self.quality_weights[game][ref.episode_id][ref.tick_index]>0]
+                    aligned = episode['aligned']
+                    signals, times = (episode['signals'], None) if aligned is None else (aligned[0], aligned[2])
+                    weights = episode_tick_weights(ds.root, eid, signals, times=times,
+                                                   exclude_negative=exclude_negative, max_weight=max_quality_weight)
+                    self.quality_weights[game][eid] = (weights, times)
+                self.mixed.games[game] = _quality_training_refs(
+                    ds, self.mixed.games[game], self.quality_weights[game],
+                )
         self.mixed.games={game:refs for game,refs in self.mixed.games.items() if refs}
         if not self.mixed.games:raise ValueError('quality feedback excludes all supervised training ticks' if self.use_quality_weights else 'requested split excludes all supervised training ticks')
         self.mixed.game_names=tuple(self.mixed.games)
@@ -199,27 +337,35 @@ class MixedGameTrainer:
         self.use_cuda = next(self.policy.parameters()).is_cuda
         self.scaler = torch.amp.GradScaler('cuda', init_scale=32) if self.use_cuda else None
 
+    def _feedback_weights(self, ref, decision_ns, horizon):
+        weights, times = self.quality_weights[ref.game][ref.episode_id]
+        if times is None:
+            return weights[ref.tick_index:ref.tick_index + horizon]
+        expected = decision_ns + np.arange(horizon, dtype=np.int64) * FRAME_PERIOD_NS
+        return weights[times.searchsorted(expected)]
+
     def _next_sample(self,reference=None,*,drop_override=None,loaded=None):
         ref = self.mixed.sample(self.rng) if reference is None else reference
-        ds = self.datasets[ref.game]
-        idx = self.lookup[ref.game][(ref.episode_id, ref.tick_index)]
-        sample = dict(ds[idx] if loaded is None else loaded)
+        if loaded is None:
+            idx = self.lookup[ref.game][ref.episode_id, ref.tick_index]
+            loaded = self.datasets[ref.game][idx]
+        sample = dict(loaded)
         fill_index = self.speech_fill.get(ref.game)
         if fill_index is not None:
             # Supervision metadata only; never an observation/goal feature.
-            sample['speech_fill_pending'] = fill_index.pending_at(ref.episode_id, ref.decision_ns)
+            sample['speech_fill_pending'] = fill_index.pending_at(ref.episode_id, sample['decision_ns'])
         if self.action_format=='action-v2':sample['training_capabilities']=self.training_capabilities
         if any(any(m) for m in sample.get('pen_label_mask',())) and not getattr(self.policy,'pen_enabled',False):raise ValueError('pen labels require a pen-enabled adapter')
         if self.use_quality_weights:
-            weights=self.quality_weights[ref.game][ref.episode_id];tick=ref.tick_index
-            sample['quality_weight']=float(weights[tick])
             mask=sample['action_loss_mask'].copy()
-            for i in range(len(mask)):
-                if tick+i<len(weights) and weights[tick+i]<=0:mask[i]=False
+            weights = self._feedback_weights(ref, sample['decision_ns'], len(mask))
+            first = self.datasets[ref.game].first_train_action(ref.episode_id,ref.tick_index)
+            sample['quality_weight'] = float(weights[first]) if first<len(weights) else 0.
+            mask[:len(weights)] &= weights > 0
             sample['action_loss_mask']=mask
         if self.use_voice_goals:
             from ..dataset.voice_goals import resolve_dialogue_for_tick
-            dialogue = resolve_dialogue_for_tick(ref.decision_ns, self.voice_goals[ref.game][ref.episode_id])
+            dialogue = resolve_dialogue_for_tick(sample['decision_ns'], self.voice_goals[ref.game][ref.episode_id])
             sample['voice_dialogue'] = dialogue
             if dialogue['user_goal']:
                 sample['goal_text'] = dialogue['user_goal']
@@ -249,11 +395,29 @@ class MixedGameTrainer:
         rows=[]
         from dataclasses import replace
         loaded = ds.load_chunk(indices) if self.frame_stack == 4 else [None] * len(indices)
+        warm_count=sum(j<index for j in indices)
+        if warm_count and loaded[warm_count] is not None:
+            # Replay only the causal suffix of the same observation stream.
+            # The normal policy reset at a boundary inside the supervised
+            # portion still applies.
+            start=warm_count
+            keys = getattr(self.policy, 'memory_stream_fields', ('target_version', 'control_source', 'input_epoch'))
+            while start:
+                after,before=loaded[start],loaded[start-1]
+                if (after.get('discontinuity') or after['decision_ns'] <= before['decision_ns']
+                        or any(after.get(key) != before.get(key) for key in keys)):
+                    break
+                start-=1
+            indices=indices[start:]
+            loaded=loaded[start:]
+            warm_count-=start
         for j, sample in zip(indices, loaded):
             _,tick=ds.index[j]
             if (eid,tick) not in self.lookup[first.game]:continue
-            rows.append(self._next_sample(replace(first,tick_index=tick,decision_ns=ds.episodes[eid]['signals'][tick]['decision_ns']),drop_override=drop,loaded=sample))
-        return rows,sum(1 for j in indices if j<index)
+            decision_ns = sample['decision_ns'] if sample is not None else ds.episodes[eid]['signals'][tick]['decision_ns']
+            ref = replace(first, tick_index=tick, decision_ns=decision_ns)
+            rows.append(self._next_sample(ref, drop_override=drop, loaded=sample))
+        return rows,warm_count
 
     def train_step(self):
         import torch
@@ -269,8 +433,10 @@ class MixedGameTrainer:
             losses=[]
             # memory_chunk owns TBPTT; lifecycle still resets source/epoch discontinuities.
             from contextlib import nullcontext
+            training_rows = (_stage_shared_training_frames(rows, next(self.policy.parameters()).device)
+                             if self.use_cuda and self.frame_stack == 4 else rows)
             with self.policy.memory_chunk() if hasattr(self.policy,'memory_chunk') else nullcontext():
-                for i,(_,item) in enumerate(rows):
+                for i,(_,item) in enumerate(training_rows):
                     if i<warm_count or i>last_supervised:
                         with torch.no_grad():self.policy.features(item)
                         self.policy.detach_memory()
@@ -287,6 +453,7 @@ class MixedGameTrainer:
             out = chunk_loss()
         # BC delegates nonfinite CUDA updates to GradScaler and keeps its existing CPU behavior.
         update = optimizer_step(self.policy,self.optimizer,self.scaler,out['loss'],self.grad_clip,check_finite=False)
+        self.optimizer.zero_grad(set_to_none=True)
 
         assert not self.policy.lm.training and not any(p.requires_grad for p in self.policy.lm.parameters())
         if not update['skipped']:self.policy.successful_updates+=1

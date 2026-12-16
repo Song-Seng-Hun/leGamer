@@ -27,6 +27,55 @@ python scripts/distill_lumine2.py bootstrap --env-factory your_package.env:make_
 
 Bootstrap plugin contract: `reset() -> uint8 RGB`, `step(ActionStep) -> (RGB, finite reward, bool done, info)`. Only import a trusted plugin: importing it is Python execution. `ActionStep.offset_ms` increases across chunks at 50ms per step. The teacher is queried every four actions (5Hz brain, 20Hz hands). No wall-clock/OS scheduling is supplied. Return threshold controls commit; meeting it does not prove terminal success. Provenance records return, threshold and termination. Query failure rejects the entire bootstrap episode. Below-threshold rollouts are not published.
 
+For repeated `relabel` or `dagger` runs, pass `--reuse-video-from PATH` with the
+prior distillation **game directory** (the directory containing `meta/episodes`).
+Use a separate output. A matching RGB frame sequence and encoding recipe can
+reuse that episode's checksum-verified MP4. When its verifier version, verified
+frame table and ordered RGB hashes also match, distillation reuses the prior
+decoded-frame hashes and quality metrics. It rebuilds metadata and labels from
+this run's teacher results. Missing or invalid frame evidence triggers a
+full verification decode. An unavailable or damaged MP4 is encoded again.
+`video_reuse_hits` and `video_verification_hits` count published reuses.
+
+For repeated `relabel` or `dagger` runs, pass `--frame-disk-cache PATH` and optionally
+`--frame-disk-cache-mib` (default 512). Use a disposable local SQLite file
+outside the source and output trees. Indexed VFR sources seek only for
+consecutive missing blocks. Unindexed sources verify the source with a full
+sequential decode on first use and save blocks covering the selected windows
+or the full relabel range. The same database can serve both modes.
+Cached blocks are checked against committed pixel hashes, including when
+sourced from the training RGB cache. Teacher requests and output video
+encoding use their normal paths.
+
+To resume an offline `relabel` or `dagger` run, keep the same output directory,
+response cache and pinned teacher revision. Fully successful windows with a matching
+source, goals and recipe count as `completed_window_hits` after their committed files
+are verified. An interrupted copy or a partially labeled window is processed again.
+The existing episode or window limit still selects the same prefix of the run.
+
+For repeated offline runs against the same teacher, pass `--response-cache PATH`
+and `--teacher-revision REVISION` with the exact deployed model revision. The
+local SQLite lookup uses the resized RGB pixels, prompt, and request settings
+before PNG encoding. A hit revalidates the cached answer. Older full-request
+entries can be reused and their new keys are written in groups of up to 16.
+New teacher replies are written immediately. The cache
+stores responses and request hashes. Keep it local and protect it like the
+teacher inference traces.
+
+
+The CLI includes response DB `bytes`, `growth_bytes`, `limit_bytes` and write
+status in its JSON output. The size counts the SQLite file, excluding journals.
+If the teacher server exposes a deployment ID, add `--teacher-revision-path /your-path`.
+The same-origin endpoint must return `{"revision": "deployment-id"}`. The ID
+joins the manual revision in both response and completed-window cache keys.
+The default ceiling is 512 MiB per response database. Use `--response-cache-max-mib` to set a different limit. Starting
+an uncached run needs about 9 MiB of headroom. Existing hits
+remain readable at the ceiling. The run pauses before sending an uncached
+request if the cache cannot reserve space for its reply. Existing responses
+are not evicted. Increase the budget and resume with the same run/output and
+cache paths to reuse prior replies. The preflight checks current SQLite usage;
+concurrent writes or disk errors can still prevent a later cache write.
+
 ## Response contract and conversion
 
 Return optional `<think>...</think>` plus one JSON object with `steps`, or a JSON array. A single JSON code fence is accepted; extra prose, malformed tags/JSON, nonfinite numbers and unknown step fields are rejected. `reasoning_content` takes precedence over tag text when nonempty. Thinking can be empty.

@@ -43,6 +43,72 @@ def setup_policy(mem=0,budget=32):
     return p,sample
 
 
+@pytest.mark.parametrize('backend', ['hit', 'conv_precision'])
+def test_repeated_goal_reuses_projection_without_changing_features(backend):
+    import torch
+    from legamer.adapters.hnets import HNetBCPolicy
+
+    p, sample = setup_policy()
+    if backend == 'conv_precision':
+        p = HNetBCPolicy(p.lm, vision_backend=backend, max_center_tokens=32)
+    p.eval()
+    calls = []
+    hook = p.goal_projection.register_forward_hook(lambda *_: calls.append(True))
+    inputs = [
+        dict(sample, goal_text=text, decision_ns=i * 50_000_000)
+        for i, text in enumerate(('왼쪽!', '왼쪽!', '', '왼쪽!'))
+    ]
+    with torch.no_grad():
+        expected = []
+        for row in inputs:
+            p._goal_bias_cache = None
+            hidden, state = p.features(row)
+            expected.append((hidden.clone(), state))
+        assert len(calls) == 4
+        p.reset_memory()
+        calls.clear()
+        for row, (hidden, state) in zip(inputs, expected):
+            actual, actual_state = p.features(row)
+            assert torch.equal(actual, hidden) and actual_state == state
+        assert len(calls) == 3
+
+        p.reset_memory()
+        ids, _, token = p._goal_features('', torch.device('cpu'))
+        assert ids.tolist() == [[256]] and token.dtype == torch.float32
+        with torch.autocast('cpu', dtype=torch.bfloat16):
+            _, _, amp = p._goal_features('', torch.device('cpu'))
+            assert amp.dtype == torch.bfloat16
+        weights = {key: value.clone() for key, value in p.state_dict().items()}
+        weights['goal_projection.bias'].add_(1)
+        source = p._goal_features('new goal', torch.device('cpu'))[-1]
+        p.load_state_dict(weights)
+        updated = p._goal_features('new goal', torch.device('cpu'))[-1]
+        assert not torch.equal(source, updated)
+
+    p.train()
+    token = p._goal_features('new goal', torch.device('cpu'))[-1]
+    token.sum().backward()
+    assert p.goal_projection.weight.grad is not None and p._goal_bias_cache is None
+    hook.remove()
+
+
+
+def test_training_reuses_long_goal_bytes_without_aliasing_token_ids():
+    import torch
+
+    policy, _ = setup_policy()
+    text = '왼쪽 doorを開けて。' * 4
+    device = torch.device('cpu')
+    policy.train()
+    with torch.inference_mode():
+        ids, _, _ = policy._goal_features(text, device)
+        ids.zero_()
+
+    ids, _, token = policy._goal_features(text, device)
+    assert ids.tolist() == [list(text.encode('utf8'))]
+    token.sum().backward()
+    assert policy.goal_projection.weight.grad is not None
+
 def test_lifecycle_persists_then_isolates_every_boundary():
     import torch
     p,s=setup_policy(8);p.eval()

@@ -26,6 +26,154 @@ def setup(*,game=False,x=80,driver=None):
 def chunk(motion,*steps,start=0,name='c'):
     return ActionChunkV2(name,tuple(steps),len(steps),motion=motion,profile=motion.profile,capabilities=TRUE112,start_ms=start)
 
+@pytest.mark.parametrize('late_ms', (0, 15, 30, 31))
+def test_tap_keeps_full_pulse_after_delayed_button_down(late_ms):
+    c, _, clock, driver, motion = setup()
+    try:
+        assert c.submit(chunk(motion, ActionStepV2('tap', 0, commands=cmds('LMB', 3)), start=50))
+        clock.ms = 50 + late_ms
+        if late_ms == 31:
+            assert not c.tick() and c.reason == 'late_chunk' and not driver.calls
+            return
+        assert c.tick() and driver.owned == {'LMB'}
+        clock.ms = 50 + late_ms + 39
+        assert c.tick() and driver.owned == {'LMB'}
+        clock.ms += 1
+        assert c.tick() and not driver.owned
+        assert [call['kind'] for call in driver.calls] == ['down', 'up']
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize(('first_delay','second_down'), [(0,100), (15,105), (30,120)])
+@pytest.mark.parametrize('replacement', (False, True))
+def test_adjacent_taps_wait_for_release_within_original_deadline(first_delay, second_down, replacement):
+    c, _, clock, driver, motion = setup()
+    c.timing_policy = 'live_suffix'
+    first = ActionStepV2('first', 0, commands=cmds('LMB',3))
+    second = ActionStepV2('second', 50, dx=1., commands=cmds('LMB',3))
+    try:
+        queued = (first,) if replacement else (first, second)
+        assert c.submit(chunk(motion,*queued,start=50))
+        clock.ms = 50 + first_delay
+        assert c.tick() and driver.owned == {'LMB'}
+        if replacement:
+            assert c.submit(chunk(motion,replace(second,offset_ms=0),start=100,name='next'))
+        if first_delay:
+            clock.ms = 100
+            assert c.tick() and [r['kind'] for r in driver.calls] == ['down']
+        else:
+            clock.ms = 90
+            assert c.tick() and not driver.owned
+        clock.ms = second_down
+        assert c.tick() and driver.owned == {'LMB'}
+        assert [r['kind'] for r in driver.calls] == ['down','up','move','down']
+        clock.ms = second_down + 40
+        assert c.tick() and not driver.owned
+        assert driver.calls[-1]['kind'] == 'up'
+    finally:
+        c.close()
+
+
+def test_delayed_tap_does_not_extend_original_lateness_limit():
+    c, _, clock, driver, motion = setup()
+    c.timing_policy = 'live_suffix'
+    try:
+        tap = ActionStepV2('first',0,commands=cmds('LMB',3))
+        assert c.submit(chunk(motion,tap,replace(tap,step_id='second',offset_ms=50),start=50))
+        clock.ms = 80
+        assert c.tick()
+        clock.ms = 100
+        assert c.tick() and driver.owned == {'LMB'}
+        clock.ms = 131
+        assert not c.tick() and c.reason == 'late_chunk'
+        assert not driver.owned and [r['kind'] for r in driver.calls] == ['down','up']
+    finally:
+        c.close()
+
+
+def test_tap_rounds_submission_time_up_without_delaying_safety_cleanup(monkeypatch):
+    c, _, clock, driver, motion = setup()
+    sub_ms = 0
+    original_down = driver.button_down
+
+    def submit_then_return(channel):
+        nonlocal sub_ms
+        call = original_down(channel)
+        sub_ms = 250_000
+        return call
+
+    monkeypatch.setattr(clock, 'now_ns', lambda: clock.ms * 1_000_000 + sub_ms)
+    monkeypatch.setattr(driver, 'button_down', submit_then_return)
+    try:
+        assert c.submit(chunk(motion, ActionStepV2('tap', 0, commands=cmds('LMB', 3)), start=50))
+        clock.ms = 80
+        assert c.tick() and driver.owned == {'LMB'}
+        clock.ms = 120
+        sub_ms = 0
+        assert c.tick() and driver.owned == {'LMB'}
+        c.request_stop('priority_stop')
+        assert c.stopped.wait(1.) and not driver.owned and not c.core._pending
+        assert [call['kind'] for call in driver.calls] == ['down', 'up']
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize('repress', (False, True))
+def test_trimmed_hold_releases_at_cut_even_after_new_plan(repress):
+    c, _, clock, driver, motion = setup()
+    c.timing_policy = 'live_suffix'
+    try:
+        hold = chunk(motion, ActionStepV2('down',0,commands=cmds('LMB',1)), start=50)
+        assert c.submit(hold, boundary_releases=())
+        clock.ms = 50
+        assert c.tick() and 'LMB' in driver.owned
+        if repress:
+            next_plan = chunk(motion, ActionStepV2('up',0,commands=cmds('LMB',2)), start=60, name='next')
+        else:
+            next_plan = chunk(motion, ActionStepV2('idle',0), start=80, name='next')
+        assert c.submit(next_plan)
+        if repress:
+            clock.ms = 60
+            assert c.tick() and not driver.owned
+            again = chunk(motion, ActionStepV2('repress',0,commands=cmds('LMB',1)), start=75, name='repress')
+            assert c.submit(again)
+            clock.ms = 75
+            assert c.tick() and 'LMB' in driver.owned
+        clock.ms = 99
+        assert c.tick() and 'LMB' in driver.owned
+        clock.ms = 100
+        assert c.tick() and not c.stop_event.is_set()
+        if repress:
+            assert 'LMB' in driver.owned
+            assert [row['kind'] for row in driver.calls] == ['down', 'up', 'down']
+        else:
+            assert not driver.owned
+            assert [row['kind'] for row in driver.calls] == ['down', 'up']
+    finally:
+        c.close()
+
+
+def test_cut_release_cleans_existing_owned_channel_and_preserves_foreign_hold():
+    c, _, clock, driver, motion = setup()
+    c.timing_policy = 'live_suffix'
+    try:
+        assert c.submit(chunk(motion,ActionStepV2('down',0,commands=cmds('LMB',1)))) and c.tick()
+        foreign = CHANNELS_V2.index('RMB')
+        c.core.held[foreign] = True
+        c.foreign.add('RMB')
+        driver.foreign.add('RMB')
+        releases = (CHANNELS_V2.index('LMB'), foreign)
+        assert c.submit(chunk(motion,ActionStepV2('idle',0),start=50,name='short'),boundary_releases=releases)
+        clock.ms = 50
+        assert c.tick() and driver.owned == {'LMB'}
+        clock.ms = 100
+        assert c.tick() and not driver.owned and c.core.held[foreign]
+        assert [(call['kind'],call['channel']) for call in driver.calls] == [('down','LMB'),('up','LMB')]
+    finally:
+        c.close()
+
+
 def test_actual_carry_replacement_and_edge_rounding():
     c,b,t,d,m=setup()
     try:
@@ -111,6 +259,42 @@ def test_fake_fps_signed_counts_and_native_support_guard():
         assert c.submit(chunk(m,ActionStepV2('native',0,1.))) and c.tick()
         assert c.cursor==(81,60) and c.carry==(0.,0.) and len(api.packets)==1
     finally:c.close()
+
+def test_v2_arrow_masks_validate_bits_and_label_contract():
+    import numpy as np
+    import pyarrow as pa
+    from legamer.core.action_registry import CHANNEL_TABLE_HASH
+    from legamer.dataset.window import _pack_v2_window_masks
+
+    held = [i in (0, 63, 111) for i in range(112)]
+    supported = [i not in (0, 63, 111) for i in range(112)]
+    row = dict(labeler_version='window-labeled-v2', action_format='action-v2',
+               channel_table_hash=CHANNEL_TABLE_HASH, compiler_config_id='config',
+               loss_mask=True, input_state_known=True)
+    def table(**change):
+        base = dict(row, held_before=held, supported=supported)
+        return pa.Table.from_pylist([base, {**base, **change}])
+
+    positive = table(held_before=supported, supported=held)
+    packed = _pack_v2_window_masks(pa.concat_tables([positive.slice(0, 1), positive.slice(1)]), 'config')
+    np.testing.assert_array_equal(packed[0], np.packbits([held, supported], axis=1))
+    np.testing.assert_array_equal(packed[1], np.packbits([supported, held], axis=1))
+
+    for key, bad, message in (
+        ('held_before', held[:-1], 'held state'),
+        ('held_before', None, 'held state'),
+        ('supported', supported[:-1] + [None], 'supported mask'),
+        ('input_state_known', False, 'without observed state'),
+        ('channel_table_hash', 'foreign', 'window label contract'),
+        ('compiler_config_id', 'foreign', 'window label contract'),
+    ):
+        with pytest.raises(ValueError, match=message):
+            _pack_v2_window_masks(table(**{key: bad}), 'config')
+    non_bool = positive.set_column(positive.schema.get_field_index('supported'), 'supported',
+                                   pa.array([[1] * 112, [0] * 112]))
+    with pytest.raises(ValueError, match='supported mask'):
+        _pack_v2_window_masks(non_bool, 'config')
+
 
 def test_real_capture_dataset_chunk_ipc_actuator_preserves_continuous(tmp_path):
     from legamer.capture.session import CaptureSession

@@ -35,10 +35,17 @@ class FakeObserver:
 
 def test_privacy_gate_and_post_capture_race(tmp_path):
     c=FakeClock();b=FakeBackend(c);observer=FakeObserver()
+    focus=dict(hwnd=456,pid=84,process_name='example.exe',title='Example',class_name='ExampleWindow')
+    focus_samples=[]
+    def foreground_snapshot():
+        focus_samples.append(focus)
+        return focus
+    b.foreground_snapshot=foreground_snapshot
     with CaptureSession(tmp_path,123,backend=b,clock=c,observer=observer,segment_max_frames=20) as s:
         assert s.poll();c.t+=50_000_000
         for change in (dict(foreground=False),dict(minimized=True),dict(valid=False)):
             b.state=replace(b.state,**change);assert not s.poll();c.t+=50_000_000
+            if 'foreground' in change:assert not s.poll();c.t+=50_000_000
             b.state=WindowState(123,42,width=320,height=240,cursor_x=1,cursor_y=1,cursor_visible=True)
         assert observer.calls==1 and b.captures==1
         b.change_during_capture=replace(b.state,foreground=False)
@@ -46,8 +53,12 @@ def test_privacy_gate_and_post_capture_race(tmp_path):
     ids=list_episodes(tmp_path);assert len(ids)==1
     replay=ReplayEnv(tmp_path,ids[0]);assert replay.marker['frame_count']==1 and len(replay.raw)==1
     assert replay.raw[0].channel=='LMB'
-    reasons=[json.loads(x).get('reason') for x in s.journal_path.read_text().splitlines()]
-    assert {'focus_lost','minimized','window_closed_or_replaced','post_capture_focus_lost'}<=set(reasons)
+    rows=[json.loads(x) for x in s.journal_path.read_text().splitlines()]
+    reasons={row.get('reason') for row in rows}
+    assert {'focus_lost','minimized','window_closed_or_replaced','post_capture_focus_lost'}<=reasons
+    diagnostics=[row for row in rows if 'foreground' in row]
+    assert len(focus_samples)==len(diagnostics)==2
+    assert all(row['foreground']==focus and row['target_hwnd']==123 and row['target_pid']==42 for row in diagnostics)
     assert observer.resets>=4
 
 
@@ -100,7 +111,7 @@ from test_step3 import FakeClock,FakeBackend
 from legamer.capture.session import CaptureSession
 c=FakeClock();b=FakeBackend(c)
 s=CaptureSession(Path(sys.argv[3]),123,backend=b,clock=c,segment_max_frames=2)
-s.poll();c.t+=50_000_000;s.poll();c.t+=50_000_000;s.poll()
+s.poll();c.t+=50_000_000;s.poll();c.t+=50_000_000;s.poll();c.t+=70_000_000;s.max_frames=3;s.poll()
 Path(sys.argv[4]).write_text(s.session_id)
 time.sleep(30)
 """
@@ -110,14 +121,69 @@ time.sleep(30)
         deadline=time.monotonic()+15
         while not ready.exists() and p.poll() is None and time.monotonic()<deadline:time.sleep(.05)
         assert ready.exists(),p.communicate(timeout=2)
+        clock=FakeClock();backend=FakeBackend(clock)
+        with pytest.raises(FileExistsError):
+            CaptureSession(root,123,backend=backend,clock=clock)
         p.kill();p.wait(timeout=5)
         ids=list_episodes(root);assert len(ids)==1
         assert ReplayEnv(root,ids[0]).validate()['frame_count']==2
         pending=list((root/'.pending').iterdir());assert len(pending)==1
-        assert (pending[0]/'frames.rgb').is_file() and (root/'.writer.lock').is_file()
+        journal=pending[0]/'capture_frames.jsonl'
+        rgb=pending[0]/'frames.rgb'
+        assert len(journal.read_bytes().splitlines())==2
+        with journal.open('ab') as fp:fp.write(b'[123,')  # torn tail
+        source={f:f.read_bytes() for f in pending[0].rglob('*') if f.is_file()}
+        assert (root/'.writer.lock').exists() == (os.name != 'nt')
+        with CaptureSession(root,123,backend=backend,clock=clock) as restarted:
+            assert restarted.poll()
+        assert len(list_episodes(root))==2
+        from legamer.capture.recovery import recover_pending_video
+        from legamer.dataset.video import decode_vfr_range
+        recovered=tmp_path/'recovered.mp4'
+        assert recover_pending_video(root,pending[0].name,recovered)==2
+        expected=np.frombuffer(source[rgb],np.uint8).reshape(2,256,256,3).transpose(0,3,1,2)
+        actual=np.stack(list(decode_vfr_range(recovered,[0,70_001],width=256,height=256)))
+        assert np.array_equal(actual,expected)
+        assert all(f.read_bytes()==data for f,data in source.items())
+        with pytest.raises(FileExistsError):recover_pending_video(root,pending[0].name,recovered)
+        assert list((root/'.pending').iterdir())==pending
+        bad=tmp_path/'corrupt.mp4'
+        with rgb.open('r+b') as fp:fp.write(bytes([source[rgb][0]^1]))
+        with pytest.raises(ValueError,match='checksum mismatch'):
+            recover_pending_video(root,pending[0].name,bad)
+        assert not bad.exists() and (root/'.writer.lock').exists() == (os.name != 'nt')
     finally:
         if p.poll() is None:p.kill();p.wait(timeout=5)
         p.stdout.close();p.stderr.close()
+
+
+def test_recovery_ignores_incomplete_final_pixels_and_rejects_late_corruption(tmp_path):
+    import hashlib
+    from legamer.capture.recovery import FRAME_JOURNAL, recover_pending_video
+    from legamer.dataset.video import decode_vfr_range
+
+    root = tmp_path / 'recording'
+    segment = root / '.pending/episode-1'
+    segment.mkdir(parents=True)
+    frames = [bytes([i]) * (16 * 16 * 3) for i in (5, 6, 7)]
+    timestamps = [10_000, 50_010_000, 120_010_000]
+    pixels = segment / 'frames.rgb'
+    journal = segment / FRAME_JOURNAL
+    journal.write_text(''.join(json.dumps([t, 16, 16, hashlib.sha256(rgb).hexdigest()]) + '\n'
+                               for t, rgb in zip(timestamps, frames, strict=True)), encoding='utf8')
+    available = frames[0] + frames[1] + frames[2][:20]
+    pixels.write_bytes(available)
+    exported = tmp_path / 'recovered.mp4'
+    assert recover_pending_video(root, 'episode-1', exported) == 2
+    decoded = list(decode_vfr_range(exported, [0, 50_000], width=16, height=16))
+    assert [image.transpose(1, 2, 0).tobytes() for image in decoded] == frames[:2]
+    assert pixels.read_bytes() == available
+
+    pixels.write_bytes(frames[0] + bytes([99]) + available[len(frames[0]) + 1:])
+    output = tmp_path / 'corrupt.mp4'
+    with pytest.raises(ValueError, match='recovery frame checksum mismatch'):
+        recover_pending_video(root, 'episode-1', output)
+    assert not output.exists() and not list(tmp_path.glob('.legamer-recover-*'))
 
 
 def test_native_owned_window_smoke(tmp_path):

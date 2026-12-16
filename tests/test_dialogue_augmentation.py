@@ -91,21 +91,243 @@ def test_recorded_persona_and_grounded_fill_resume_source_preservation(tmp_path,
     n=len(fake.calls);assert run_augmentation(root,out,cfg,fake,model='fake',terms_ref='test-only',max_requests=50,context_provider=context,images=True)==state and len(fake.calls)==n
     assert all(p.read_bytes()==b for p,b in before.items())
     approved=[r['id'] for r in state['rows'] if r['status']=='proposed'];target=export_augmentation(root,out,approved)
-    rows=load_augmentation_targets(root,target);assert rows['a'] and all(r['speaker']=='self' for r in rows['a'])
+    from legamer.dataset import dialogue_augmentation as augmentation
+
+    hash_state = augmentation._hash
+    run_digests = []
+
+    def count_run_digest(value):
+        digest = hash_state(value)
+        if isinstance(value, dict) and 'requests' in value:
+            run_digests.append(digest)
+        return digest
+
+    with monkeypatch.context() as tracked:
+        tracked.setattr(augmentation, '_hash', count_run_digest)
+        rows = load_augmentation_targets(root, target)
+    assert rows['a'] and all(r['speaker'] == 'self' for r in rows['a'])
+    assert run_digests == [json.loads(target.read_text('utf8'))['run_sha256']]
+
+    receipt = out / '.verified-dialogue-source.json'
+    assert receipt.is_file()
+
+    def unexpected_plan(*args, **kwargs):
+        pytest.fail('warm verified source should not rebuild the augmentation plan')
+
+    with monkeypatch.context() as tracked:
+        tracked.setattr(augmentation, 'plan_augmentation', unexpected_plan)
+        assert load_augmentation_targets(root, target) == rows
+
+    receipt.write_text('"invalid"', encoding='utf8')
+    assert load_augmentation_targets(root, target) == rows
+    assert receipt.read_text(encoding='utf8') != '"invalid"'
+
+    # A new committed marker with microphone evidence changes the inventory,
+    # even though all initially pinned files still match.
+    new_marker = root / 'meta/episodes/b.parquet'
+    new_mic = root / 'audio/b.wav'
+    new_marker.write_bytes(before[root/'meta/episodes/a.parquet'])
+    new_mic.touch()
+    try:
+        with pytest.raises(ValueError):
+            load_augmentation_targets(root, target)
+    finally:
+        new_marker.unlink()
+        new_mic.unlink()
+
+    snapshot = out / 'run.json'
+    snapshot_bytes = snapshot.read_bytes()
+    snapshot.write_text(json.dumps(dict(json.loads(snapshot_bytes), status='running')), encoding='utf8')
+    with pytest.raises(ValueError, match='stale dialogue export provenance'):
+        load_augmentation_targets(root, target)
+    snapshot.write_bytes(snapshot_bytes)
+    clock.write_bytes(before[clock] + b'\n')
+    with pytest.raises(ValueError, match='stale speech-fill'):
+        load_augmentation_targets(root, target)
+    clock.write_bytes(before[clock])
     assert all(p.read_bytes()==b for p,b in before.items())
     doc=json.loads(target.read_text('utf8'));doc['rows'][0]['start_ns']=0;target.write_text(json.dumps(doc),encoding='utf8')
     with pytest.raises(ValueError):load_augmentation_targets(root,target)
+
+def test_run_reuses_verified_job_plan_and_rechecks_sources(tmp_path, monkeypatch):
+    from legamer.dataset import dialogue_augmentation as augmentation
+
+    root = source(tmp_path/'data')
+    config = profiles(tmp_path)
+    client = Fake()
+    out = tmp_path/'run'
+    original = augmentation.plan_augmentation
+    rebuilt = []
+
+    def count(*args, **kwargs):
+        rebuilt.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(augmentation, 'plan_augmentation', count)
+
+    def run(cfg=config):
+        return run_augmentation(root, out, cfg, client, model='fake', terms_ref='test',
+                                max_requests=50, context_provider=context, images=True)
+
+    expected = run()
+    assert expected['status'] == 'complete' and rebuilt == [1]
+    assert run() == expected and rebuilt == [1]
+    assert original(root, config) == expected['plan']
+
+    receipt = out/'.dialogue-plan-receipt.json'
+    receipt.write_text('invalid', encoding='utf8')
+    assert run() == expected and rebuilt == [1, 1]
+
+    with pytest.raises(ValueError, match='profile/backend settings changed'):
+        run({**config, 'changed': True})
+    calls = len(client.calls)
+    stt = root/'audio/a.stt.json'
+    before = stt.read_bytes()
+    stt.write_bytes(before + b' ')
+    with pytest.raises(ValueError, match='stale speech-fill'):
+        run()
+    assert len(client.calls) == calls
+    stt.write_bytes(before)
+
+    class MutatingClient(Fake):
+        def request(self, *args, **kwargs):
+            result = super().request(*args, **kwargs)
+            stt.write_bytes(before + b' ')
+            return result
+
+    interrupted = tmp_path/'changed-while-running'
+    with pytest.raises(ValueError, match='stale speech-fill'):
+        run_augmentation(root, interrupted, config, MutatingClient(), model='fake', terms_ref='test',
+                         max_requests=50, context_provider=context, images=True)
+    assert augmentation.read_augmentation_run(interrupted)['status'] == 'running'
+
 
 def test_budget_and_unknown_request_never_automatically_retry(tmp_path):
     root=source(tmp_path/'data');cfg=profiles(tmp_path);fake=Fake()
     state=run_augmentation(root,tmp_path/'budget',cfg,fake,model='fake',terms_ref='test',max_requests=1,context_provider=context,images=True)
     assert state['status']=='budget_exhausted' and len(fake.calls)==1
+    resumed = run_augmentation(root,tmp_path/'budget',cfg,fake,model='fake',terms_ref='test',
+                               max_requests=50,context_provider=context,images=True)
+    assert resumed['status'] == 'complete'
+    assert len(fake.calls) == len(resumed['requests'])
+    assert not (tmp_path/'budget/run.events.jsonl').exists()
     class Broken(Fake):
         def request(self,*a,**k):self.calls.append(True);raise TimeoutError('private request must not leak')
     broken=Broken()
     with pytest.raises(RuntimeError,match='uncertain|unresolved'):run_augmentation(root,tmp_path/'broken',cfg,broken,model='fake',terms_ref='test',max_requests=50)
     with pytest.raises(RuntimeError,match='uncertain|unresolved'):run_augmentation(root,tmp_path/'broken',cfg,broken,model='fake',terms_ref='test',max_requests=50)
     assert len(broken.calls)==1
+
+def test_dialogue_journal_recovers_responses_and_blocks_unknown_requests(tmp_path, monkeypatch):
+    from legamer.dataset import dialogue_augmentation as augmentation
+
+    root = source(tmp_path/'data')
+    cfg = profiles(tmp_path)
+    kwargs = dict(model='fake', terms_ref='test', max_requests=50,
+                  context_provider=context, images=True)
+
+    class Interrupted(Fake):
+        def request(self, *args, **kwargs):
+            self.calls.append(True)
+            raise KeyboardInterrupt()
+
+    interrupted = Interrupted()
+    unknown = tmp_path/'unknown'
+    with pytest.raises(KeyboardInterrupt):
+        run_augmentation(root, unknown, cfg, interrupted, **kwargs)
+    state = augmentation.read_augmentation_run(unknown)
+    assert [request['status'] for request in state['requests'].values()] == ['inflight']
+    with pytest.raises(RuntimeError, match='unresolved'):
+        run_augmentation(root, unknown, cfg, interrupted, **kwargs)
+    assert len(interrupted.calls) == 1
+
+    def run_cached(folder, model):
+        return run_augmentation(root, folder, cfg, model, **kwargs, model_revision='fake-v1',
+                                text_response_cache=folder.with_suffix('.sqlite3'))
+
+    fake = Fake()
+    resumable = tmp_path/'resumable'
+    append = augmentation._append_run_event
+
+    def stop_before_first_row(path, event):
+        if 'row' in event:
+            raise KeyboardInterrupt()
+        append(path, event)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(augmentation, '_append_run_event', stop_before_first_row)
+        with pytest.raises(KeyboardInterrupt):
+            run_cached(resumable, fake)
+    state = augmentation.read_augmentation_run(resumable)
+    assert state['requests'] and all(r['status'] == 'done' for r in state['requests'].values())
+    completed = run_cached(resumable, fake)
+    assert len(fake.calls) == len(completed['requests'])
+    assert json.loads((resumable/'run.json').read_text('utf8')) == completed
+    assert not (resumable/'run.events.jsonl').exists()
+
+    stalled = tmp_path/'checkpoint'
+    write_snapshot = augmentation.write_json_atomic
+
+    def stop_at_checkpoint(path, state, **kwargs):
+        write_snapshot(path, state, **kwargs)
+        if path.name == 'run.json' and state['status'] == 'complete':
+            raise KeyboardInterrupt()
+
+    fresh = Fake()
+    with monkeypatch.context() as patch:
+        patch.setattr(augmentation, 'write_json_atomic', stop_at_checkpoint)
+        with pytest.raises(KeyboardInterrupt):
+            run_cached(stalled, fresh)
+    assert (stalled/'run.events.jsonl').exists()
+    assert augmentation.read_augmentation_run(stalled) == completed
+    assert run_cached(stalled, fresh) == completed
+    assert len(fresh.calls) == len(completed['requests'])
+    assert not (stalled/'run.events.jsonl').exists()
+
+    journal = unknown/'run.events.jsonl'
+    with journal.open('ab') as stream:
+        stream.write(b'{"key":')
+    with pytest.raises(RuntimeError, match='invalid dialogue run journal'):
+        run_augmentation(root, unknown, cfg, interrupted, **kwargs)
+    assert len(interrupted.calls) == 1
+
+
+@pytest.mark.parametrize('changed', ['append', 'checkpoint'])
+def test_dialogue_journal_recovery_pins_the_read_prefix(tmp_path, monkeypatch, changed):
+    from legamer.dataset import dialogue_augmentation as augmentation
+
+    snapshot = tmp_path/'run.json'
+    journal = tmp_path/'run.events.jsonl'
+    state = dict(status='running', requests={}, rows=[])
+    augmentation.write_json_atomic(snapshot, state)
+    for i in range(3):
+        augmentation._append_run_event(journal, dict(index=i, row={'text': str(i)}))
+    monkeypatch.setattr(augmentation, '_JOURNAL_READ_BYTES', 1)
+
+    lines = augmentation._journal_lines
+    changed_once = False
+
+    def racing(path):
+        nonlocal changed_once
+        for line in lines(path):
+            yield line
+            if changed_once:
+                continue
+            changed_once = True
+            if changed == 'append':
+                augmentation._append_run_event(journal, dict(index=3, row={'text': 'new'}))
+            else:
+                augmentation.write_json_atomic(snapshot, dict(state, status='complete', rows=[{'text': 'saved'}]))
+                journal.unlink()
+
+    monkeypatch.setattr(augmentation, '_journal_lines', racing)
+    actual = augmentation.read_augmentation_run(tmp_path)
+    if changed == 'append':
+        assert actual['rows'] == [{'text': str(i)} for i in range(3)]
+        assert augmentation.read_augmentation_run(tmp_path)['rows'][-1] == {'text': 'new'}
+    else:
+        assert actual == dict(state, status='complete', rows=[{'text': 'saved'}])
+
 
 def test_missing_scene_stays_pending_and_numeric_persona_change_rejected(tmp_path):
     root=source(tmp_path/'data');cfg=profiles(tmp_path)
@@ -126,6 +348,205 @@ def test_text_backend_uses_separate_scene_teacher_and_noncausal_input_is_held(tm
     bad=lambda e,t:dict(context(e,t),frame_times=[t+1])
     state=run_augmentation(root,tmp_path/'future',cfg,Fake(),model='fake',terms_ref='test',max_requests=50,context_provider=bad,images=True)
     assert all(r.get('reason')=='noncausal_scene_context' for r in state['rows'] if r['kind']=='fill')
+
+def test_scene_cache_reuses_only_matching_validated_scene_requests(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from legamer.dataset.dialogue_augmentation import request_attempts
+
+    root = source(tmp_path/'data')
+    cfg = profiles(tmp_path)
+    db_path = tmp_path/'private'/'scenes.sqlite'
+
+    def run(name, *, scene_context=context, revision='vision-v1', cache=True, budget=50, vision=None):
+        language = Fake()
+        if vision is None:
+            vision = Fake()
+        kwargs = dict(scene_cache_path=db_path, vision_revision=revision) if cache else {}
+        state = run_augmentation(root, tmp_path/name, cfg, language, model='fake',
+                                 terms_ref='test', max_requests=budget, context_provider=scene_context,
+                                 vision_client=vision, vision_model='fake', **kwargs)
+        return state, language.calls, vision.calls
+
+    baseline, text_calls, vision_calls = run('baseline', cache=False)
+    assert vision_calls
+    cold, cold_text, cold_vision = run('cold')
+    assert cold['rows'] == baseline['rows'] and cold_text == text_calls and cold_vision == vision_calls
+    warm, warm_text, warm_vision = run('warm', budget=len(text_calls))
+    assert warm['status'] == 'complete' and warm['rows'] == baseline['rows']
+    assert warm_text == text_calls and warm_vision == []
+    assert request_attempts(warm) == len(text_calls)
+    assert sum(r.get('source')=='scene_cache' for r in warm['requests'].values()) == len(vision_calls)
+    assert not (tmp_path/'warm'/'targets.json').exists()
+    approved = [next(r['id'] for r in warm['rows'] if r['kind']=='fill' and r['status']=='proposed')]
+    assert export_augmentation(root, tmp_path/'warm', approved, dry_run=True)['rows'] == (
+        export_augmentation(root, tmp_path/'baseline', approved, dry_run=True)['rows']
+    )
+
+    def changed_image(eid, timestamp):
+        return dict(context(eid, timestamp), image_url='data:image/png;base64,AQAA')
+
+    assert run('new-image', scene_context=changed_image)[2] == vision_calls
+    assert run('new-revision', revision='vision-v2')[2] == vision_calls
+    with pytest.raises(ValueError, match='settings changed'):
+        run('warm', revision='vision-v2')
+
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("UPDATE responses_v1 SET payload=?", (json.dumps(dict(summary='wrong',sha256='bad')),))
+    recovered, _, repeated_vision = run('corrupt-cache')
+    assert repeated_vision == vision_calls and recovered['rows'] == baseline['rows']
+
+    class InvalidVision(Fake):
+        def request(self, messages, **kwargs):
+            super().request(messages, **kwargs)
+            return dict(content='not JSON')
+
+    rejected, _, first = run('invalid-a', revision='bad-vision', vision=InvalidVision())
+    _, _, second = run('invalid-b', revision='bad-vision', vision=InvalidVision())
+    assert first == second == vision_calls
+    assert all(r.get('reason')=='invalid_model_json' for r in rejected['rows'] if r['kind']=='fill')
+
+
+def test_response_cache_reader_closes_after_exception_and_sees_committed_writes(tmp_path, monkeypatch):
+    import sqlite3
+    from legamer.dataset.teacher_response_cache import TeacherResponseCache
+
+    cache = TeacherResponseCache(tmp_path/'responses.sqlite3', 'model-v1')
+    connect = sqlite3.connect
+    opened, writers = [], []
+
+    def track(path, *args, **kwargs):
+        db = connect(path, *args, **kwargs)
+        if path == cache.path.as_uri()+'?mode=ro':
+            opened.append(db)
+        elif path == cache.path:
+            writers.append(db)
+        return db
+
+    monkeypatch.setattr(sqlite3, 'connect', track)
+    with pytest.raises(RuntimeError, match='interrupted'):
+        with cache.read_session() as lookup, cache.write_session() as store:
+            assert lookup('missing') is None and not opened and not writers
+            store('first', {'text':'one'})
+            assert lookup('first') == {'text':'one'}
+            store('second', {'text':'two'})
+            assert lookup('second') == {'text':'two'}
+            assert lookup('missing') is None and len(opened) == len(writers) == 1
+            raise RuntimeError('interrupted')
+    for db in opened + writers:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            db.execute('SELECT 1')
+    assert cache.read('second') == {'text':'two'}
+
+
+def test_buffered_response_cache_hits_pending_spills_and_drains_tail(tmp_path, monkeypatch):
+    from legamer.dataset import teacher_response_cache
+
+    monkeypatch.setattr(teacher_response_cache, '_RESPONSE_WRITE_BYTES', 25)
+    cache = teacher_response_cache.TeacherResponseCache(tmp_path/'responses.sqlite3', 'model-v1')
+    with pytest.raises(RuntimeError, match='interrupted'):
+        with cache.buffered_session() as (lookup, store):
+            store('first', {'text': 'one'})
+            assert lookup('first') == {'text': 'one'} and not cache.path.exists()
+            store('second', {'text': 'two'})
+            assert cache.read('first') == {'text': 'one'}
+            assert cache.read('second') is None
+            assert lookup('second') == {'text': 'two'}
+            store('large', {'text': 'x'*100})
+            assert cache.read('second') == {'text': 'two'}
+            assert cache.read('large') == {'text': 'x'*100}
+            store('tail', {'text': 'last'})
+            assert cache.read('tail') is None
+            raise RuntimeError('interrupted')
+    assert cache.read('tail') == {'text': 'last'}
+
+
+def test_dialogue_text_cache_reuses_proposals_and_invalidates_changed_requests(tmp_path, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+    from legamer.dataset.dialogue_augmentation import request_attempts
+
+    root = source(tmp_path/'data')
+    cfg = profiles(tmp_path)
+    text_db = tmp_path/'private'/'text.sqlite'
+    scene_db = tmp_path/'private'/'scene.sqlite'
+
+    def run(name, *, revision='text-v1', ctx=context, budget=50, cached=True):
+        text, vision = Fake(), Fake()
+        options = dict(scene_cache_path=scene_db, vision_revision='vision-v1',
+                       text_response_cache=text_db, model_revision=revision) if cached else {}
+        state = run_augmentation(root, tmp_path/name, cfg, text, model='fake',
+                                 terms_ref='test', max_requests=budget, context_provider=ctx,
+                                 vision_client=vision, vision_model='fake', **options)
+        return state, text.calls, vision.calls
+
+    baseline, text_calls, vision_calls = run('baseline', cached=False)
+    assert {r['stage'] for r in text_calls} == {'persona','fill'}
+    assert vision_calls
+    connect = sqlite3.connect
+    readers, writers = [], []
+
+    def track(path, *args, **kwargs):
+        db = connect(path, *args, **kwargs)
+        if path in {p.as_uri()+'?mode=ro' for p in (text_db, scene_db)}:
+            readers.append((path, db))
+        elif path in (text_db, scene_db):
+            writers.append((path, db))
+        return db
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sqlite3, 'connect', track)
+        cold, cold_text, cold_vision = run('cold')
+        assert cold['rows'] == baseline['rows'] and cold_text == text_calls and cold_vision == vision_calls
+        assert sorted(path for path, _ in writers) == sorted((text_db, scene_db))
+        for _, writer in writers:
+            with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+                writer.execute('SELECT 1')
+        readers.clear()
+        writers.clear()
+        warm, warm_text, warm_vision = run('warm', budget=1)
+        assert not writers
+    assert sorted(path for path, _ in readers) == sorted(p.as_uri()+'?mode=ro' for p in (text_db, scene_db))
+    for _, reader in readers:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            reader.execute('SELECT 1')
+    assert warm['status'] == 'complete' and warm['rows'] == baseline['rows']
+    assert not warm_text and not warm_vision and request_attempts(warm) == 0
+    assert not (tmp_path/'warm'/'targets.json').exists()
+    approved = [next(r['id'] for r in warm['rows'] if r['kind']=='fill' and r['status']=='proposed')]
+    assert export_augmentation(root, tmp_path/'warm', approved, dry_run=True)['rows'] == (
+        export_augmentation(root, tmp_path/'baseline', approved, dry_run=True)['rows']
+    )
+
+    def changed_input(eid, tick):
+        return dict(context(eid,tick), actions=[dict(available_ns=tick-1,kind='move',value=[1,0])])
+
+    _, changed_text, changed_vision = run('changed-prompt', ctx=changed_input)
+    assert changed_text and all(call['stage']=='fill' for call in changed_text)
+    assert changed_vision
+    _, changed_text, changed_vision = run('changed-model',revision='text-v2')
+    assert changed_text == text_calls and not changed_vision
+
+    with closing(sqlite3.connect(text_db)) as db, db:
+        db.execute("UPDATE responses_v1 SET payload=?", (json.dumps(dict(text='broken',sha256='bad')),))
+    repaired, repeated, vision = run('corrupted')
+    assert repeated == text_calls and not vision and repaired['rows']==baseline['rows']
+
+    from legamer.dataset.dialogue_augmentation import _hash
+    corrupted_numeric = 0
+    with closing(sqlite3.connect(text_db)) as db, db:
+        for key, serialized in db.execute('SELECT key,payload FROM responses_v1').fetchall():
+            value = json.loads(serialized)['text']
+            if '3' in value:
+                changed = value.replace('3','4')
+                db.execute('UPDATE responses_v1 SET payload=? WHERE key=?',
+                           (json.dumps(dict(text=changed, sha256=_hash((key,changed)))), key))
+                corrupted_numeric += 1
+    assert corrupted_numeric > 0
+    revalidated, repeated, vision = run('current-validator')
+    assert len(repeated) == 1 and repeated[0]['stage']=='persona' and not vision
+    assert revalidated['rows']==baseline['rows']
+
 
 def test_profiles_cli_private_defaults_and_no_side_effect_preview(tmp_path,capsys):
     from legamer.tools.augment_dialogue import main
@@ -163,11 +584,25 @@ def test_joint_trainer_explicit_overlay_trains_reply_and_preserves_user(tmp_path
     root=tmp_path/'data';eid=data(root,replies=False)
     rows={eid:[dict(episode_id=eid,start_ns=0,end_ns=10**15,goal_text='좋아, 가보자.',speaker='self',source='llm_persona')],
           'heldout_episode':[]}
-    monkeypatch.setattr(aug,'load_augmentation_targets',lambda *a:rows)
+    approvals = []
+    def load_verified(*args):
+        approvals.append(args)
+        return rows
+    monkeypatch.setattr(aug, 'load_augmentation_targets', load_verified)
     t=JointDialogueTrainer(policy(),{'game':root},dialogue_targets=tmp_path/'targets.json',keep_idle_ratio=1.,drop_prob=0.,max_bytes=96)
     assert t.active and 'heldout_episode' not in t.rows['game']
     result=t.train_step(kind='game')
     assert result['action_loss']>0 and result['text_loss']>0 and result['speak_gate_loss']>0
+    from legamer.dataset import voice_goals
+    with monkeypatch.context() as patch:
+        def unexpected(*args, **kwargs):
+            pytest.fail('warm joint trainer reparsed the original goal sidecar')
+        patch.setattr(voice_goals, 'read_episode_goals', unexpected)
+        warm = JointDialogueTrainer(policy(), {'game': root}, dialogue_targets=tmp_path/'targets.json',
+                                    keep_idle_ratio=1., drop_prob=0., max_bytes=96)
+    assert len(approvals) == 2
+    assert warm.rows == t.rows
+    assert warm.game.voice_goals['game'][eid].resolve(1)['reply_text'] == '좋아, 가보자.'
 
 def test_past_dialogue_does_not_cross_train_eval_split(tmp_path,monkeypatch):
     from test_stt_context import source as mic
@@ -193,11 +628,13 @@ def test_past_dialogue_does_not_cross_train_eval_split(tmp_path,monkeypatch):
     from legamer.dataset import speech_fill
 
     sources = {}
-    fill_plan = speech_fill.read_speech_fill_plan(root, episode_context=sources)
+    fill_plan = speech_fill.read_speech_fill_plan(root, recorded_dialogue=sources)
+    assert sources['a'][0] == 'train' and sources['b'][0] == 'eval'
+    assert sources['a'][3] == ((1.0, 3.0, '이전 발화'),)
     fill_plan['candidates'].append(dict(pieces=[dict(episode_id='a'), dict(episode_id='b')]))
 
-    def read_cross_split(_, *, episode_context):
-        episode_context.update(sources)
+    def read_cross_split(_, *, recorded_dialogue):
+        recorded_dialogue.update(sources)
         return fill_plan
 
     monkeypatch.setattr(speech_fill, 'read_speech_fill_plan', read_cross_split)
@@ -272,11 +709,23 @@ def test_glossary_multiword_alias_with_direction_or_negation_stays_pending():
         out=fix(text,terms);assert out['text'] is None and out['reason']=='glossary_ambiguous' and out['edits'][0]['why']==['common_word']
     assert fix('파이어 볼 써',terms)['text']=='파이어볼 써'
 
-def test_run_uses_glossary_not_model_for_correction_and_keeps_raw(tmp_path):
+def test_run_uses_glossary_not_model_for_correction_and_keeps_raw(tmp_path, monkeypatch):
+    from legamer.dataset import dialogue_augmentation
+
+    original = dialogue_augmentation._PreparedGlossary
+    prepared = []
+
+    def track(terms):
+        prepared.append(terms)
+        return original(terms)
+
+    monkeypatch.setattr(dialogue_augmentation, '_PreparedGlossary', track)
     root=source(tmp_path/'data');a,b=init_profiles(tmp_path)
     def cfg(terms):
         v=json.loads(b.read_text('utf8'));v['terms']=terms;b.write_text(json.dumps(v,ensure_ascii=False),encoding='utf8');return load_profiles(a,b)
     fake=Fake();state=run_augmentation(root,tmp_path/'hit',cfg([dict(canonical='물약',aliases=['포션'])]),fake,model='fake',terms_ref='test',max_requests=50)
+    assert sum(row['kind'] == 'recorded' for row in state['rows']) > 1
+    assert len(prepared) == 1
     assert fake.calls and all(c['stage']=='persona' for c in fake.calls)
     row=next(r for r in state['rows'] if r['kind']=='recorded' and r['text']=='포션 3개')
     assert row['corrected_text']=='물약 3개' and row['correction']['reason']=='glossary_applied' and row['status']=='proposed'
@@ -285,6 +734,7 @@ def test_run_uses_glossary_not_model_for_correction_and_keeps_raw(tmp_path):
     row=next(r for r in state['rows'] if r['kind']=='recorded' and r['text']=='포션 3개')
     assert row['status']=='pending' and row['reason']=='glossary_ambiguous' and row['corrected_text'] is None and row['persona_text'] is None
     assert not any(c['text']=='포션 3개' for c in fake.calls)
+    assert len(prepared) == 2
     other=next(r for r in state['rows'] if r['kind']=='recorded' and r['text']!='포션 3개')
     assert other['corrected_text']==other['text'] and other['correction']['reason']=='no_glossary_hit'
 

@@ -12,6 +12,11 @@ def mask(value,name):
     if not isinstance(value,tuple) or len(value)!=112 or any(type(v) is not bool for v in value):
         raise ValueError(name+' requires112 booleans')
 
+def button_state_stamp(held, owned, pending_tap):
+    """Private plan handoff stamp, with one digit per action channel."""
+    return ''.join(chr(48 + h + 2 * o + 4 * p) for h, o, p in zip(held, owned, pending_tap, strict=True))
+
+
 def number(value):
     if type(value) not in (int,float) or not math.isfinite(value):
         raise ValueError('finite numeric motion required (bool is not motion)')
@@ -212,6 +217,18 @@ def decode_label(payload):
         if not isinstance(obj['actuator_capabilities'],list):raise ValueError('actuator capabilities must be array or null')
         obj['actuator_capabilities']=tuple(obj['actuator_capabilities'])
     label=ActionLabelV2(**obj);return label.step,label
+
+
+def client_pixel_position(cursor_uv, width, height):
+    """Recover integer client pixels from the pixel-centre UV convention."""
+    return round(cursor_uv[0] * (width - 1)), round(cursor_uv[1] * (height - 1))
+
+
+def client_pixel_target(cursor, delta, width, height):
+    x, y = cursor[0] + delta[0], cursor[1] + delta[1]
+    if not 0 <= x < width or not 0 <= y < height:
+        raise v1.ActionConflict('out_of_bounds')
+    return x, y
 
 
 def quantize_motion(requested,carry):

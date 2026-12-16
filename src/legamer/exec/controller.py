@@ -7,7 +7,7 @@ from ..core.codec import VirtualExecutor,ActionState,ActionChunk,ActionConflict,
 from ..core.schema import ExecutionReceipt
 from .driver import TAG
 from .ledger import ReceiptLedger
-from ..core.action_v2 import ActionStateV2,ActionChunkV2,MotionSpec,create_executor,quantize_motion
+from ..core.action_v2 import ActionStateV2,ActionChunkV2,MotionSpec,create_executor,quantize_motion,button_state_stamp,client_pixel_position,client_pixel_target
 from ..core.action_registry import CHANNELS_V2,MOUSE_V2
 
 @dataclass(frozen=True)
@@ -64,7 +64,7 @@ class SafeExecutionController:
         self.cursor=(state.cursor_uv[0]*(binding.geometry[0]-1),state.cursor_uv[1]*(binding.geometry[1]-1))
         if self.is_v2:
             if binding.profile=='ui_client_px' and not state.cursor_position_valid:raise ValueError('v2 UI execution requires an observed cursor')
-            self.cursor=tuple(round(v) for v in self.cursor)  # Recover observed integer pixels from normalized metadata.
+            self.cursor=client_pixel_position(state.cursor_uv, *binding.geometry[:2])
         self.ledger=ledger or ReceiptLedger();self.session_id=uuid4().hex;self.active_id=None;self.reason=None;self.channel_owners={};self.stopped=threading.Event()
         from .spline import AbortEvent
         self.max_lateness_ms=max_lateness_ms;self.lock=threading.RLock();self.stop_event=AbortEvent();self.closed=False
@@ -82,6 +82,9 @@ class SafeExecutionController:
             if self.tick_thread is not None:raise RuntimeError('controller already running')
             self.tick_thread=threading.Thread(target=self._tick_loop,daemon=True,name='legamer-exec');self.tick_thread.start()
     def _now(self):return self.clock.now_ns()//1_000_000
+
+    def _tap_lateness_ms(self):
+        return self.max_lateness_ms if self.is_v2 and self.timing_policy == 'live_suffix' else 0
     def _record(self,status,proposal,*,accepted=None,reason=None,calls=(),steps=(),effect=None):
         receipt=ExecutionReceipt(uuid4().hex,self.session_id,proposal,status,self.clock.now_ns(),
             tuple(steps),reason,accepted=accepted,driver_calls=tuple(calls),observed_effect=effect,driver_kind=self.driver.kind)
@@ -184,7 +187,7 @@ class SafeExecutionController:
         with self.lock:
             if obs_id!=self.core.obs_id:
                 self.core.obs_id=obs_id;self._cancel('stale_obs')
-    def submit(self,chunk,*,skipped_prefix=False):
+    def submit(self,chunk,*,skipped_prefix=False,observed_buttons=None,observed_motion=None,boundary_releases=None):
         self.last_rejection=None;self.last_rejection_transient=False
         if type(chunk) is not (ActionChunkV2 if self.is_v2 else ActionChunk):
             with self.lock:self._cancel('invalid_proposal')
@@ -195,30 +198,57 @@ class SafeExecutionController:
             try:reason=self._gate(chunk)
             except (OSError,ActionConflict) as error:reason='driver_error:'+str(error)
             if reason is None and self.driver.dry_run:reason='dry_run'
+            if reason is None and observed_buttons is not None:
+                if (not self.is_v2 or type(observed_buttons) is not str or len(observed_buttons) != len(self.channels)
+                        or any(digit not in '01234567' for digit in observed_buttons)):
+                    reason = 'invalid_button_snapshot'
+                elif self.timing_policy == 'live_suffix' and any(any(step.commands) for step in chunk.steps[:chunk.commit_prefix]):
+                    current = button_state_stamp(self.core.held, self.core.owned,
+                                                 (i in self.core._pending for i in range(len(self.channels))))
+                    if observed_buttons != current:
+                        reason = 'stale_button_state'
+            if reason is None and observed_motion is not None:
+                width, height = self.binding.geometry[:2]
+                if (not self.is_v2 or self.binding.profile != 'ui_client_px'
+                        or type(observed_motion) not in (list, tuple) or len(observed_motion) != 4
+                        or any(type(v) is not int or not 0 <= v < bound
+                               for v, bound in zip(observed_motion[:2], (width, height)))
+                        or any(type(v) not in (float, int) or not -.5 <= v <= .5 for v in observed_motion[2:])):
+                    reason = 'invalid_motion_snapshot'
+                elif (self.timing_policy == 'live_suffix'
+                      and tuple(observed_motion) != (*self.cursor, *self.carry)
+                      and any(step.dx or step.dy for step in chunk.steps[:chunk.commit_prefix])):
+                    reason = 'stale_motion_state'
+            if reason is None and boundary_releases is not None and (
+                    not self.is_v2 or self.binding.profile != 'ui_client_px' or self.timing_policy != 'live_suffix'
+                    or type(boundary_releases) not in (list, tuple) or len(boundary_releases) > len(self.channels)
+                    or any(type(i) is not int or not 0 <= i < len(self.channels) for i in boundary_releases)):
+                reason = 'invalid_boundary_cleanup'
             if reason is None:
                 try:
                     # Keep live state and pending input cleanup, but start the forecast's audit list empty.
                     forecast=copy.deepcopy(self.core,{id(self.core.history):[]})
-                    forecast.submit(chunk)
-                    effects=forecast.advance(chunk.start_ms+chunk.steps[chunk.commit_prefix-1].offset_ms)
+                    forecast.submit(chunk, boundary_releases=boundary_releases)
+                    tap_lateness = self._tap_lateness_ms()
+                    last_due = chunk.start_ms + chunk.steps[chunk.commit_prefix-1].offset_ms
+                    effects=forecast.advance(last_due + tap_lateness, tap_lateness_ms=tap_lateness)
                     x,y=self.cursor;w,h,_,_=self.binding.geometry;forecast_carry=self.carry
                     for e in effects:
                         if e.kind=='text':raise ActionConflict('unsupported_text')
                         if e.kind=='move':
                             delta,forecast_carry=quantize_motion(e.value,forecast_carry) if self.is_v2 else (e.value,forecast_carry)
                             if self.binding.profile=='game_raw_counts':continue
-                            x+=delta[0];y+=delta[1]
-                            if not 0<=x<w or not 0<=y<h:raise ActionConflict('out_of_bounds')
+                            x, y = client_pixel_target((x, y), delta, w, h)
                 except ActionConflict as error:reason='disallowed_channel' if 'unsupported channel' in str(error) else str(error)
             if reason is not None:
                 self._record('accepted',chunk.chunk_id,accepted=False,reason=reason)
                 self.last_rejection=reason
                 legality=any(reason.startswith(prefix) for prefix in ('click requires released channel:', 'tap pending:', 'modifier release pending', 'cannot release foreign hold', 'ambiguous modifier tap chord'))
-                transient=self.timing_policy=='live_suffix' and (reason=='late_chunk' or (skipped_prefix and legality))
+                transient=self.timing_policy=='live_suffix' and (reason in ('late_chunk', 'stale_button_state', 'stale_motion_state') or (skipped_prefix and legality))
                 self.last_rejection_transient=transient
                 if reason!='dry_run' and not transient:self._cancel(reason)
                 return False
-            self.core.submit(chunk);self.active_id=chunk.chunk_id
+            self.core.submit(chunk, boundary_releases=boundary_releases);self.active_id=chunk.chunk_id
             self._record('accepted',chunk.chunk_id,accepted=True);return True
     def _emit_effect(self,proposal,steps):
         if self.effects is None:self._record('effect',proposal,accepted=True,effect=None);return
@@ -295,17 +325,19 @@ class SafeExecutionController:
             except (OSError,ActionConflict) as error:reason='driver_error:'+str(error)
             if reason:self._cancel(reason);return False
             now=self._now()
+            tap_lateness = self._tap_lateness_ms()
             while True:
-                policy=self.core._queue[0][0] if self.core._queue else math.inf
-                cleanup=min((p[0] for p in self.core._pending.values()),default=math.inf)
+                scheduled=self.core._queue[0][0] if self.core._queue else math.inf
+                policy=self.core.next_policy_ms(tap_lateness)
+                cleanup=self.core.next_cleanup_ms()
                 due=min(policy,cleanup)
                 if due>now:break
-                if policy<now-self.max_lateness_ms:self._cancel('late_chunk');return False
+                if scheduled<now-self.max_lateness_ms:self._cancel('late_chunk');return False
                 duration_us=getattr(self.core._queue[0][1],"dt_ms",50)*1000 if policy==due else 50_000
                 completed=self.core._queue[0][2] if policy==due else None
                 before=len(self.core.history);next_carry=self.carry;attempted_motion=None;driver_attempted=False;motion_attempted=False
                 try:
-                    self.core.advance(int(due))
+                    self.core.advance(int(due), tap_lateness_ms=tap_lateness)
                     if policy==due and len(self.core.history)==before:
                         self._record('effect',self.active_id,accepted=True,reason='no_driver_action',effect=None)
                     for event in self.core.history[before:]:
@@ -327,8 +359,7 @@ class SafeExecutionController:
                                 call=self.driver.move_relative(*quantized) if any(quantized) else dict(kind='move_relative',dx=0,dy=0,driver=self.driver.kind)
                                 if any(quantized) and tuple(call.get('submitted',()))!=quantized:raise ActionConflict('uncertain_relative_submission')
                             else:
-                                x=self.cursor[0]+quantized[0];y=self.cursor[1]+quantized[1];w,h,_,_=self.binding.geometry
-                                if not 0<=x<w or not 0<=y<h:raise ActionConflict('out_of_bounds')
+                                x, y = client_pixel_target(self.cursor, quantized, *self.binding.geometry[:2])
                                 if any(quantized):driver_attempted=True;motion_attempted=True
                                 call=self.driver.move_client(x,y) if any(quantized) else dict(kind='move',x=x,y=y,driver=self.driver.kind)
                                 if self.is_v2 and (call['x'],call['y'])!=(x,y):raise ActionConflict('clipped_motion')
@@ -338,10 +369,16 @@ class SafeExecutionController:
                         elif event.kind in ('down','up'):
                             fn=getattr(self.driver,('button_' if event.channel in MOUSE_V2 else 'key_')+event.kind)
                             driver_attempted=True;call=fn(event.channel)
-                            if self.is_v2 and self.motion_interp=='pchip' and event.kind=='down':
-                                i=self.channels.index(event.channel)
-                                if i in self.core._pending:
-                                    at,g,mods=self.core._pending[i];self.core._pending[i]=(max(at,self._now()+self.core.pulse_ms),g,mods)
+                            if event.kind == 'down':
+                                i = self.channels.index(event.channel)
+                                pending = self.core._pending.get(i)
+                                if pending is not None:
+                                    # Keep the full pulse after successful driver submission.
+                                    # Round the submission time up so cleanup cannot run early.
+                                    at, generation, modifiers = pending
+                                    submitted_ms = (self.clock.now_ns() + 999_999) // 1_000_000
+                                    release_ms = max(at, submitted_ms + self.core.pulse_ms)
+                                    self.core._pending[i] = (release_ms, generation, modifiers)
                         elif event.kind=='wheel':
                             driver_attempted=True;call=self.driver.wheel(event.value)
                         else:raise ActionConflict('unsupported_text')

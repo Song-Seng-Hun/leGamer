@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from PySide6.QtCore import Qt,QRectF,Signal
 from PySide6.QtGui import QPainter,QColor,QPen,QFont,QFontMetrics,QGuiApplication
 from PySide6.QtWidgets import (QDialog,QWidget,QFrame,QLabel,QPushButton,QComboBox,QScrollArea,QButtonGroup,
-    QHBoxLayout,QVBoxLayout,QSizePolicy)
+    QHBoxLayout,QVBoxLayout,QSizePolicy,QSpinBox)
 from .icons import UI_FONT
 from .prefs import FIELDS,MODES,MODE_TITLES,SIDE_BUTTON_MODES,record_key_name
 from .qr import qr_matrix
@@ -161,6 +161,7 @@ class SettingsDialog(QDialog):
     phone_remote_chosen=Signal(bool)
     phone_token_requested=Signal()
     sound_cues_chosen=Signal(bool)
+    feedback_port_chosen=Signal(object)
     def __init__(self,parent=None,capture_api=None):
         super().__init__(parent);self.setObjectName('settings');self.setWindowTitle(TITLE);self.setModal(False)
         self.capture_api=capture_api;self.capture_excluded=False;self.capture_error=''   # capture_api: native.NativeUiApi seam for tests
@@ -257,17 +258,40 @@ class SettingsDialog(QDialog):
         open_=button('열기');open_.clicked.connect(self.folder_requested.emit)
         self.row('출력 폴더',open_);self.output_path=PathLabel();self.body.addSpacing(5);self.body.addWidget(self.output_path)
     def build_info(self):
-        self.heading('환경·정보','읽기 전용입니다. 바꾸려면 실행 옵션이나 환경 변수를 고친 뒤 다시 시작하세요.')
+        self.heading('환경·정보')
+        from ..runtime.feedback_bridge import ANTI_CHEAT_NOTICE
+        self.feedback_port = QSpinBox()
+        self.feedback_port.setRange(0, 65535)
+        self.feedback_port.setSpecialValueText('끔')
+        self.feedback_port.setToolTip(ANTI_CHEAT_NOTICE)
+        apply_port = button('저장')
+        apply_port.clicked.connect(self.save_feedback_port)
+        controls = QWidget()
+        inline = QHBoxLayout(controls)
+        inline.setContentsMargins(0, 0, 0, 0)
+        inline.addWidget(self.feedback_port)
+        inline.addWidget(apply_port)
+        self.row('로컬 피드백 포트', controls, 'feedback_port', first=True)
+        self.help['feedback_port'].setText('0은 끔. 1024–65535를 설정하면 다음 실행부터 127.0.0.1에서 수신합니다. 안티치트 게임에는 사용하지 마세요.')
         self.info={}
         for i,(key,title) in enumerate((('prefs','설정 파일'),('ffmpeg','ffmpeg'),('action_format','행동 형식'),('motion','움직임'),('capture','캡처'))):
             if i:self.body.addSpacing(10)
             line=QHBoxLayout();line.setSpacing(12);name=label(title,9.5,'muted');name.setFixedWidth(84);value=PathLabel()
             line.addWidget(name);line.addWidget(value,1);self.body.addLayout(line);self.info[key]=value
     # ---- values
+    def save_feedback_port(self):
+        port = self.feedback_port.value()
+        if 0 < port < 1024:
+            self.help['feedback_port'].setText('0 또는 1024–65535를 입력하세요.')
+            return
+        self.feedback_port_chosen.emit(port or None)
+
     def pick_game_name(self,index):self.game_name_chosen.emit(self.game_names.itemData(index))
     def remove_alias(self,exe):self.exe_alias_removed.emit(exe)
     def refresh(self,prefs,info):
         """Show `prefs` (RecordingPrefs) and `info` (SettingsInfo). Safe to call any time; emits nothing."""
+        if not self.feedback_port.hasFocus():
+            self.feedback_port.setValue(prefs.feedback_bridge_port or 0)
         for field,c in self.choices.items():c.set_value(getattr(prefs,field).value)
         for field in FIELDS:self.help[field].setText(MODES[field][getattr(prefs,field).value][1])
         if info.cli_record_audio and prefs.mic.value=='off':self.help['mic'].setText('--record-audio로 실행 중이라 이번 실행 동안 마이크 녹음(FLAC)을 저장합니다. 설정값은 끔으로 남습니다.')

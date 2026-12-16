@@ -39,6 +39,22 @@ windows = LeGamerWindowDataset('E:/datasets/legamer_lumine2/cyberpunk2077', spli
 
 Existing EpisodeRecorder verifies media/hashes and publishes the episode marker last. A failed segment leaves diagnostic staging files, no committed marker. Finished earlier segments remain valid. A retry reuses matching committed segments and finishes the rest. Per-clip completion receipts in `meta/lumine2/` and per-segment `lumine2_json` record source path/key, source hashes, license, geometry, conversion options and stats. Source/config changes form a different import identity. `meta/info.json` describes the dataset contract; provenance is per clip/segment so multiple clips can coexist.
 
+When reimporting into a separate output, point `--reuse-video-from` at the
+previous import's game directory. New imports publish reusable MP4 keys based
+on the ordered raw frames, geometry, FPS and encoding recipe. A matching
+MP4 is copied and checked against its published checksum. Labels are rebuilt
+from the current events. When the previous frame table and verifier match,
+the importer verifies the current RGB spool and reuses the decoded-frame
+hashes and quality metrics. Missing or changed verification evidence triggers
+a fresh decode and quality check. Old markers without a video key and damaged
+MP4s encode normally. `video_reuse_hits` counts copied MP4s and
+`video_verification_hits` counts reused frame verifications.
+
+Completed non-destructive TAR imports can reuse the full shard SHA-256 on local
+NTFS for files at least 16 MiB. A changed file is read again before checking
+the existing shard receipt. Extracted folders use the same local cache for
+large MP4 files and read the event JSONL for each import.
+
 `--delete-source-tar` is **OFF by default**. Even when requested, deletion occurs only after the entire shard succeeds, without max-clips/max-seconds limits, with no unconsumed trailing events. Skipped receipts retain this condition and their referenced assets are hash-checked before deletion. A failure, truncated run, unsafe member, missing pair or trailing event keeps the TAR. Folder inputs are never deleted. Review emitted JSON counts and committed data before choosing deletion.
 
 Output is schema 0.4 / `game_raw_counts` / `source_kind=lumine2_import`; JSON summary includes clip/segment/tick counts, active/idle/masked counts, rare VK count, active/idle ratios, and game roots. Runs that skip existing clips report skipped count without recounting their metrics. All imported episodes are train split; create disjoint sources for evaluation rather than treating this import as an evaluation split.

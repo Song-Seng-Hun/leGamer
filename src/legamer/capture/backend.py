@@ -8,6 +8,7 @@ from typing import Protocol
 import numpy as np
 from PIL import Image
 from ..core.schema import ns
+from ..core.vision_geometry import CANVAS_HW,LetterboxTransform
 from ..dataset.mixed import aspect_fit_even
 
 
@@ -31,12 +32,12 @@ class WindowState:
     def geometry(self):
         return self.width,self.height,self.origin_x,self.origin_y
 
-    def rejection(self,pid):
+    def rejection(self,pid,*,shell_focus=None):
         if not self.valid or self.pid!=pid:return 'window_closed_or_replaced'
         if self.minimized:return 'minimized'
         if not self.visible:return 'hidden'
         if self.width<2 or self.height<2:return 'empty_client'
-        if not self.foreground:return 'focus_lost'
+        if not self.foreground and (shell_focus is None or not shell_focus()):return 'focus_lost'
         return None
 
     def cursor_metadata(self):
@@ -65,6 +66,18 @@ def capture_foreground(candidate):
     if state.pid<=0 or state.pid==os.getpid() or state.rejection(state.pid):return None
     if candidate.class_name in {'Shell_TrayWnd','Shell_SecondaryTrayWnd','Progman','WorkerW','NotifyIconOverflowWindow'}:return None
     return candidate
+
+
+class CaptureTargetChanged(OSError):
+    def __init__(self,reason):
+        super().__init__(reason)
+        self.drop_reason='capture_'+reason
+
+
+def require_capture_target(current,expected,*,shell_focus=None):
+    reason=current.rejection(expected.pid,shell_focus=shell_focus)
+    if reason:raise CaptureTargetChanged(reason)
+    if current.geometry!=expected.geometry:raise CaptureTargetChanged('geometry_changed')
 
 
 class CaptureBackend(Protocol):
@@ -236,6 +249,36 @@ class Win32Backend:
             if not (ox+w<=ml or ox>=mr or oy+h<=mt or oy>=mb):return candidate
         return first
 
+    def foreground_handle(self):
+        return int(self.u.GetForegroundWindow() or 0)
+
+    def shell_has_focus(self):
+        """Recognize the taskbar, notification overflow and this tray's own popup."""
+        hwnd=self.u.GetForegroundWindow()
+        if not hwnd:return False
+        kind=C.create_unicode_buffer(128)
+        self.u.GetClassNameW(hwnd,kind,len(kind))
+        pid=W.DWORD()
+        self.u.GetWindowThreadProcessId(hwnd,C.byref(pid))
+        if kind.value in ('Shell_TrayWnd','Shell_SecondaryTrayWnd','NotifyIconOverflowWindow','TopLevelWindowForOverflowXamlIsland'):
+            return self.process_name(pid.value).lower() in ('explorer.exe','shellexperiencehost.exe')
+        return pid.value==os.getpid() and kind.value.startswith('Qt') and 'Popup' in kind.value
+
+    def foreground_snapshot(self):
+        """Local diagnostics for the raw Win32 foreground, including shell windows."""
+        hwnd=self.u.GetForegroundWindow()
+        pid=W.DWORD()
+        title=C.create_unicode_buffer(256)
+        kind=C.create_unicode_buffer(128)
+        if hwnd:
+            self.u.GetWindowThreadProcessId(hwnd,C.byref(pid))
+            self.u.GetClassNameW(hwnd,kind,len(kind))
+            # Own windows can synchronously call back into the GUI owner.
+            if pid.value and pid.value!=os.getpid():
+                self.u.GetWindowTextW(hwnd,title,len(title))
+        return dict(hwnd=int(hwnd or 0),pid=pid.value,process_name=self.process_name(pid.value),
+                    title=title.value,class_name=kind.value)
+
     def foreground_window(self):
         """Foreground metadata only; no Z-order fallback and no screenshot."""
         hwnd=self.u.GetForegroundWindow()
@@ -269,9 +312,9 @@ class Win32Backend:
         if not self.u.EnumWindows(callback,0):raise C.WinError(C.get_last_error())
         return result
 
-    def capture_client(self,state):
+    def capture_client(self,state,*,shell_focus=None):
         current=self.status(state.hwnd)
-        if current.rejection(state.pid) or current.geometry!=state.geometry:raise OSError('target not admitted for capture')
+        require_capture_target(current,state,shell_focus=shell_focus)
         return self._render_client(current)
 
     def _render_client(self,state):
@@ -297,8 +340,7 @@ class Win32Backend:
                 if not self.u.PrintWindow(state.hwnd,memory,3):raise OSError('PrintWindow client render failed')
                 raw=C.string_at(bits,state.width*state.height*4)
                 rgb=np.frombuffer(raw,np.uint8).reshape(state.height,state.width,4)[:,:,:3][:,:,::-1]
-                if self.frame_size==(448,768):
-                    from ..core.vision_geometry import LetterboxTransform
+                if self.frame_size==CANVAS_HW:
                     return LetterboxTransform.from_source((state.height,state.width)).apply(rgb.transpose(2,0,1))
                 target_size=(256,256) if self.max_long_side is None else aspect_fit_even(state.width,state.height,self.max_long_side)
                 resized=Image.fromarray(rgb).resize(target_size,Image.Resampling.BILINEAR)

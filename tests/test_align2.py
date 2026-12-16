@@ -1,4 +1,5 @@
 """ALIGN2 exact raw timing, physical units, writer ownership and UI privacy."""
+import os
 import ctypes as C
 from dataclasses import replace
 import json,threading,wave
@@ -12,6 +13,22 @@ from legamer.capture.raw_input import RawInputObserver,RawHeader,RawMouse,RawKey
 from legamer.capture.modern import BlackFrameDetector,ModernCaptureBackend
 from test_step3 import FakeClock,FakeBackend
 from test_step6a_input_labels import raw,snapshot,frames
+
+def test_label_writers_keep_frame_order_for_ties_and_delayed_frames():
+    from types import SimpleNamespace
+    from legamer.capture.session import WindowSegment
+    from legamer.dataset.recorder import EpisodeRecorder
+
+    frame_rows = [dict(episode_id='ep', frame_id=str(i), available_ns=ms*1_000_000)
+                  for i, ms in enumerate((50, 150, 50, 100, 100, 250))]
+    expected = [None, '2', '4', '4', '4', '5']
+    stub = SimpleNamespace(frames=frame_rows, raw=[], episode_id='ep',
+                           meta=SimpleNamespace(start_ns=0), owner=SimpleNamespace(input_enabled=False))
+    for rows in (WindowSegment._signals(stub), EpisodeRecorder._signals(stub),
+                 compile_window_labels([], frame_rows, start_ns=0, input_enabled=False)):
+        assert [row['frame_id'] for row in rows] == expected
+        assert [row['decision_ns'] for row in rows] == [i*50_000_000 for i in range(6)]
+
 
 def test_repeat_keeps_raw_but_recovers_held_w_label():
     state=snapshot();state['held']=list(state['held']);state['held'][25]=True
@@ -120,7 +137,68 @@ def test_async_seal_does_not_block_next_capture_and_bounds_spools(tmp_path):
         assert session.discontinuity=='seal_backpressure' and len(session.pending_seals)==1
     finally:gate.set();session.close()
     from legamer.dataset import list_episodes
-    assert len(list_episodes(tmp_path))==2 and not (tmp_path/'.writer.lock').exists()
+    assert len(list_episodes(tmp_path))==2
+    assert (tmp_path/'.writer.lock').exists() == (os.name != 'nt')
+
+@pytest.mark.parametrize('corrupt', [False, True])
+def test_async_seal_releases_queued_input_objects_and_checks_spool(tmp_path, corrupt):
+    import weakref
+    from legamer.capture.input_observer import BufferedInputObserver
+    from legamer.capture.session import CaptureSession, WindowSegment
+    from legamer.dataset.replay import ReplayEnv, list_episodes
+
+    entered = threading.Event()
+    gate = threading.Event()
+    refs = []
+
+    class Segment(WindowSegment):
+        def append(self, *args, **kwargs):
+            super().append(*args, **kwargs)
+            refs.extend(weakref.ref(row) for row in self.raw[len(refs):])
+
+        def finalize(self):
+            entered.set()
+            assert gate.wait(5)
+            return super().finalize()
+
+    clock = FakeClock()
+    backend = FakeBackend(clock)
+    observer = BufferedInputObserver(123, backend, clock, state_reader=lambda: ([False]*63, [True]*63))
+    session = CaptureSession(tmp_path, 123, backend=backend, clock=clock, observer=observer,
+                             segment_max_frames=2, async_seal=True)
+    session.segment_class = Segment
+    try:
+        assert session.poll()
+        clock.t += 20_000_000
+        observer.emit('move', value=(1, 0))
+        clock.t += 30_000_000
+        assert session.poll()
+        assert entered.wait(2)
+        segment, _ = session.pending_seals[0]
+        assert len(segment.raw) == len(refs) == 2
+        assert all(ref() is None for ref in refs)
+        spool = segment.stage/'raw/events'/f'{segment.episode_id}.jsonl'
+        if corrupt:
+            original = spool.read_bytes()
+            changed = original.replace(b'[1, 0]', b'[2, 0]')
+            assert original != changed and len(original) == len(changed)
+            spool.write_bytes(changed)
+    finally:
+        gate.set()
+        if corrupt:
+            with pytest.raises((ValueError, RuntimeError), match='checksum|segment writer'):
+                session.close()
+        else:
+            session.close()
+    if corrupt:
+        assert spool.exists()
+        assert not list_episodes(tmp_path)
+    else:
+        eid, = list_episodes(tmp_path)
+        replay = ReplayEnv(tmp_path, eid)
+        assert [event.kind for event in replay.raw] == ['input_state', 'move']
+        assert replay.raw[1].value == [1, 0]
+
 
 def test_native_packets_support112_relative_and_stop_chord_without_dispatch():
     from legamer.exec.driver import Win32SendInputDriver

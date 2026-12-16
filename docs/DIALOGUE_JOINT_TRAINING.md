@@ -80,6 +80,12 @@ $env:CUDA_VISIBLE_DEVICES=''
 python -I -B scripts/train_joint_dialogue.py --demo-synthetic --steps 4 --out-dir E:\dev\ml_proj\runs\dialogue_demo
 ```
 
+Chat JSONL files of at least 256 KiB reuse compiled UTF-8 samples and packed
+assistant masks from `.dialogue-cache` beside the corpus. The cache is keyed by
+the original file contents, encoder and byte budget, and is replaced when the
+budget changes. It contains private training text. Keep it with the corpus
+and remove it independently if space is needed.
+
 Explicit real-data route (set H-nets source and FFmpeg as for ordinary BC):
 
 ```powershell

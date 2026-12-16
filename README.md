@@ -85,12 +85,12 @@ dataset_root/
 > **Verified scope**: Core contracts, capture/tray UI, custom HiT vision, multi-game BC/RL/dialogue trainers, 5Hz/20Hz chunk runner, `action-v2` wide motion, lossless FLAC audio, offline microphone STT batching, Lumine 2 import/distillation, and NAS staging are implemented; at `2d0cbe9` (`active-window`), the full CPU suite passed **632 CPU tests** (5 GPU-only skipped), and on `acecc55`/`9fb420b` (`border-badge` + `hover-dodge`), `test_border_badge.py` (17) and the focused UI suite (84) passed with a live Windows smoke confirming `TRANSPARENT|LAYERED` and `WDA_EXCLUDEFROMCAPTURE` (`0x11`) hold after a dodge cycle (full CPU on `acecc55` ran 645 passed / 5 skipped with 1 Windows `cp949` encoding failure in `test_audio_flac`, also reproducible on `2d0cbe9`). **Unverified scope**: live multi-monitor/non-1.0 DPI scaling, real-game active-window switching and inference badge, real iPhone/Android PWA & firewall prompt, zero speaker-to-mic chime bleed, real-speech STT latency, RTX 2060 (6GB) 150M training/5Hz latency benchmarks, and real NAS throughput remain to be measured.
 
 1. **Core Contract, Replay & Causal Windows (Steps 1–2)**: Action codec (`ui_client_px` / `game_raw_counts`), short-GOP H.264 MP4 + Parquet + raw JSONL `schema 0.4`, deterministic replay, causal `LeGamerWindowDataset`, and `HNetBCPolicy` adapter.
-2. **Windows Capture, Sandboxed Execution & Tray App (Steps 3–5, 10B, 10D)**: Monitor/window/follow-active-window (`현재 활성 창 (자동)`) capture, opt-in sandbox executor, PySide6 tray app (left-click toggle, slim right-click menu + optional idle QR, dark/blue `SettingsDialog`, persistent top-left target badge + recording-only 12% cursor hover-dodge across cardless overlays, vertical blue mic meter, top-right `ScoreOverlay`, opt-in 1-switch LAN phone remote PWA, toggleable bleed-free start/stop chimes, async background FLAC game-audio finalizer, console-less `CREATE_NO_WINDOW` capability-checked FFmpeg), default-ON supervised keyboard/mouse capture, `Ctrl+Alt+F9/F10` quality marks, and ROM-safe Unicode/manual game folder naming ([docs/GAME_NAMING.md](docs/GAME_NAMING.md)).
+2. **Windows Capture, Sandboxed Execution & Tray App (Steps 3–5, 10B, 10D)**: Monitor/window/follow-active-window (`현재 활성 창 (자동)`) capture, opt-in sandbox executor, PySide6 tray app (left-click toggle, slim right-click menu + optional idle QR, dark/blue `SettingsDialog`, persistent top-left target badge + recording-only 12% cursor hover-dodge across cardless overlays, vertical blue mic meter, top-right `ScoreOverlay`, opt-in 1-switch LAN phone remote PWA, toggleable bleed-free start/stop chimes, async lossless game-audio finalizer, console-less `CREATE_NO_WINDOW` capability-checked FFmpeg), default-ON supervised keyboard/mouse capture, `Ctrl+Alt+F9/F10` quality marks, and ROM-safe Unicode/manual game folder naming ([docs/GAME_NAMING.md](docs/GAME_NAMING.md)).
 3. **Custom HiT Vision, Multi-Game Blending & Mini VPT (Steps 9B–9D)**: 100% from-scratch 768px aspect-fit `hit_learned` vision bridge, `MixedGameDataset` (`equal`/`sqrt`/`proportional` weighting + ~95% idle filtering), internet video ingestion, standalone HiT vision pretraining, and shared-HiT inverse dynamics pseudo-labeling.
 4. **Specialist Teachers, Quality Feedback, Auto-Grader ReST & BC→RL (Steps 9E–9I)**: Per-game discrete teacher distillation, 3-channel quality feedback (loopback mod bridge / hotkeys / post-hoc grader), pure-NumPy ROI state detector + offline `EmbeddingGemma 2` auto-grader, 6GB-safe sequential ReST loop, and BC-initialized RL fine-tuning (`awr` / `ppo_clip`).
 5. **Joint Action+Dialogue & 5Hz/20Hz Chunk Execution (Steps 10A, 10C)**: Shared-brain action AR + natural-language dialogue AR (`lm_head` LoRA + `SpeakGateHead`) and `ChunkExecutionController` (5Hz brain chunk prediction, 20Hz virtual execution, goal/scene/conflict interrupts with guaranteed key release).
 6. **Lumine 2 Import, NAS Staging & Remote Teacher Distillation (Steps 11–12B)**: Streaming `LumineResearch/Lumine2-data` TAR importer ([docs/LUMINE2_IMPORT.md](docs/LUMINE2_IMPORT.md)), NAS cold archive → bounded local `E:` segment staging ([docs/NAS_STAGING.md](docs/NAS_STAGING.md)), and license-gated remote Lumine 2 (9B) distillation (`relabel` / `dagger` / `bootstrap`, [docs/LUMINE2_DISTILL.md](docs/LUMINE2_DISTILL.md)).
-7. **Live Timing, Wide Motion, Lossless FLAC & Offline Mic STT (2026-12-09)**: `action-v2` `±768px` `multiscale13` motion heads, `live_suffix` 20Hz async timing policy, lossless `.flac` mic/game audio (with async FIFO background encoding and legacy `.wav` compatibility), and offline microphone STT batch post-processing (`python -m legamer.tools.stt_batch`, [docs/STT_BATCH.md](docs/STT_BATCH.md)).
+7. **Live Timing, Wide Motion, Lossless FLAC & Offline Mic STT (2026-12-09)**: `action-v2` `±768px` `multiscale13` motion heads, `live_suffix` 20Hz async timing policy, lossless microphone FLAC and game audio (float32 WavPack or integer FLAC) with async FIFO background encoding, and offline microphone STT batch post-processing (`python -m legamer.tools.stt_batch`, [docs/STT_BATCH.md](docs/STT_BATCH.md)).
 
 > See [DESIGN.md](DESIGN.md) for the full technical design and [docs/BACKLOG.md](docs/BACKLOG.md) for v0.2+ backlog ideas.
 
@@ -166,6 +166,16 @@ H-nets consumers have **not** switched in this task (that repository is read-onl
 The remaining migration is a separate atomic consumer switch to thin imports;
 until then, H-nets' legacy codec must not be treated as a synchronized second
 implementation. This Step 1 provides virtual replay, not the live handover daemon.
+
+### Windows Raw Input replay acceleration
+
+Wheel installations use the Python Raw Input parser. To speed up cold replay
+index builds in a Windows source checkout, run
+`python scripts/build_rust_events.py` with the Rust toolchain and locked
+dependencies already cached locally. Replay uses the optional DLL automatically
+when available and verifies the full input checksum before caching. The DLL is
+built locally and is not bundled with the wheel. The focused native tests require
+this build; the Python tests also run without it.
 
 ## Step 2: causal windows and explicit H-nets BC
 
@@ -330,7 +340,7 @@ read-only runtime/env diagnostics. Preferences are saved immediately to
 screen+input only (`OFF`, aside from `sound_cues=True`). Non-off mic modes record
 lossless `.flac` sidecars on the next recording start for offline post-processing
 ([docs/STT_BATCH.md](docs/STT_BATCH.md), backwards-compatible with `.wav`), and
-`system_audio=on` records separate per-process WASAPI `.flac` game audio when
+`system_audio=on` records separate per-process WASAPI game audio (`.wv` for float32, `.flac` for integer PCM) when
 targeting a window (encoded asynchronously in a bounded background queue so `stop()`
 returns immediately while draining cleanly at exit); webcam remains a preference only.
 FFmpeg invocations on Windows use `CREATE_NO_WINDOW` with `stdin=DEVNULL` so no
