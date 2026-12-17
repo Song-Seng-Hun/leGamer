@@ -91,12 +91,15 @@ def test_masked_middle_row_retains_tbptt_gradient(monkeypatch):
 def test_actuator_drops_do_not_refresh_or_starve_deadman(monkeypatch,case):
     import queue,threading
     import legamer.runtime.async_pipeline as ap
-    from legamer.core.codec import encode_chunk
+    from legamer.core.codec import chunk_from_json_value, chunk_json_value
     from legamer.core.action_v2 import ActionStateV2
     now=[190_000_000 if case=='expired' else 30_000_000]
     monkeypatch.setattr(ap.time,'monotonic_ns',lambda:now[0])
     p=ActionChunkV2('p',tuple(ActionStepV2(str(i),i*50,commands=cmds('F5',1) if i==0 else (0,)*112) for i in range(4)),4,capabilities=(True,)*112)
-    payload=json.dumps(dict(chunk=encode_chunk(p),instruction_version=0,goal_text='',produced_ns=10_000_000,state_sampled_ns=0,state_valid=True,deployment_contract=None,observation_capture_ns=0,action_anchor_ns=0,frame_seq=1,target_version='runtime')).encode()
+    payload=json.dumps(dict(chunk=chunk_json_value(p),instruction_version=0,goal_text='',produced_ns=10_000_000,state_sampled_ns=0,state_valid=True,deployment_contract=None,observation_capture_ns=0,action_anchor_ns=0,frame_seq=1,target_version='runtime')).encode()
+    wire_chunk = json.loads(payload)["chunk"]
+    assert isinstance(wire_chunk, dict)
+    assert chunk_from_json_value(wire_chunk) == p
     class Slot:
         def read(self,after=0):
             if after>=3:now[0]+=400_000_000  # Bound a broken no-tick implementation too.

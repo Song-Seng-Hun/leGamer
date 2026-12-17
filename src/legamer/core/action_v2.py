@@ -141,7 +141,11 @@ def _parse_motion(value):
     return MotionSpec(**motion_config_kwargs(obj, require_axis_range=True))
 
 def decode_v2_chunk(payload):
-    obj=_object(json.loads(payload),ActionChunkV2)
+    return v2_chunk_from_json_value(json.loads(payload))
+
+
+def v2_chunk_from_json_value(value):
+    obj=_object(value,ActionChunkV2)
     if not isinstance(obj['steps'],list):raise ValueError('steps must be array')
     obj['steps']=tuple(_parse_step(value) for value in obj['steps']);obj['motion']=_parse_motion(obj['motion'])
     for name in ('capabilities','label_mask'):
