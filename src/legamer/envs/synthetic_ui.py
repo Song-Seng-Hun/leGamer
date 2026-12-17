@@ -13,8 +13,12 @@ from typing import Sequence, Tuple
 
 import numpy as np
 
-from ..core.codec import ActionState, ActionStep, Event, MOTION, PROFILE
-from ..core.codec import ActionChunk, VirtualExecutor
+from ..core.action import ActionChunk, ActionState, ActionStep, MotionSpec, create_executor
+from ..core.action_registry import PHYSICAL_CHANNELS
+from ..core.codec import Event, PROFILE
+
+
+SYNTHETIC_CAPABILITIES = tuple(name == 'LMB' for name in PHYSICAL_CHANNELS)
 
 
 @dataclass(frozen=True)
@@ -235,24 +239,24 @@ class OracleRelativePolicy:
         x,y=(v*255 for v in observation.cursor_uv)
         if self.overshoot_recovery and not self._overshot:
             self._overshot=True
-            steps=(ActionStep('overshoot',0,MOTION.quantize(target[0]+(30 if target[0]<200 else -30)-x),MOTION.quantize(target[1]-y)),)
+            steps=(ActionStep('overshoot',0,min(255, max(0, target[0] + (30 if target[0] < 200 else -30))) - x, target[1] - y),)
         elif math.dist((x,y),target)>.6:
             steps=[]
             for i in range(self.horizon):
-                dx,dy=MOTION.quantize(target[0]-x),MOTION.quantize(target[1]-y)
+                dx,dy=target[0]-x,target[1]-y
                 steps.append(ActionStep(str(i),i*50,dx,dy))
-                x=min(255.,max(0.,x+MOTION.decode(dx))); y=min(255.,max(0.,y+MOTION.decode(dy)))
+                x=min(255.,max(0.,x+dx)); y=min(255.,max(0.,y+dy))
                 if math.dist((x,y),target)<=.6: break
             steps=tuple(steps)
         else:
-            commands=[0]*63; commands[0]=(2 if held else 1) if w.kind=='slider' else 3
+            commands=[0]*len(PHYSICAL_CHANNELS); commands[0]=(2 if held else 1) if w.kind=='slider' else 3
             steps=(ActionStep('press-release',0,commands=tuple(commands)),)
         return ActionChunk(chunk_id,steps,len(steps),obs_id=observation.obs_id,start_ms=now_ms,
-                           available_at_ms=now_ms,lease_until_ms=100_000)
+                           available_at_ms=now_ms,lease_until_ms=100_000,capabilities=SYNTHETIC_CAPABILITIES)
 
     def run(self,env,*,on_events=None,max_chunks=20):
         self._overshot=False
-        ex=VirtualExecutor(lease_until_ms=100_000)
+        ex=create_executor(motion=MotionSpec(), allowed=SYNTHETIC_CAPABILITIES, lease_until_ms=100_000)
         history=0; false_clicks=0; success=False
         def apply_history():
             nonlocal history,false_clicks,success

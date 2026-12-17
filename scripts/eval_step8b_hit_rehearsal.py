@@ -2,7 +2,7 @@
 import os,sys,json,time,random,gc,argparse
 from pathlib import Path
 import numpy as np,torch
-REPO=Path(r'E:\dev\leGamer');sys.path[:0]=[str(REPO/'src'),str(REPO/'scripts')]
+REPO=Path(__file__).resolve().parents[1];sys.path[:0]=[str(REPO/'src'),str(REPO/'scripts')]
 os.environ.setdefault('LEGAMER_HNETS_SOURCE',r'E:\dev\H-nets')
 from legamer.adapters.hnets import HNetBCPolicy
 import eval_memory_ablation as ab

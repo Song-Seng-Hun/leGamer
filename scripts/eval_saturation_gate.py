@@ -11,9 +11,9 @@ import torch.nn.functional as F
 from legamer.adapters.hnets import HNetBCPolicy,VisionHiTConfig
 from legamer.envs.synthetic_ui import SyntheticUIEnv,OracleRelativePolicy
 from legamer.envs.memory_cue import MemoryCueEnv,balanced_memory_cases
-from legamer.core.codec import ActionStep,VirtualExecutor
+from legamer.core.action import ActionStep, MotionSpec, create_executor
 from legamer.runtime.synthetic_rollout import rollout
-from eval_memory_ablation import sample,CHECKPOINT
+from eval_memory_ablation import first_action_loss,sample,CHECKPOINT
 
 RECIPE=dict(phase='training-coverage repair Pilot; original failed results retained',seed=601,goal_scenes=list(range(400,404)),goal_points=12,
     goal_checks=[250,500],goal_gate_clean='all goals in frozen4scenes',goal_gate_total='computed before training',memory_scenes=2,memory_base=600,
@@ -44,10 +44,10 @@ def goal_demonstrations(scene):
     for widget in template._widgets:
         env=SyntheticUIEnv();env.reset(scene,'train','click');env._target_id=widget.widget_id
         env.goal_text=f'Click the {widget.color_name} {widget.shape} button.'
-        oracle=OracleRelativePolicy(horizon=1);ex=VirtualExecutor(lease_until_ms=100_000);history=0;frames=[];pictures={}
+        oracle=OracleRelativePolicy(horizon=1);ex=create_executor(motion=MotionSpec(),allowed=(True,)+(False,)*111,lease_until_ms=100_000);history=0;frames=[];pictures={}
         try:
             for tick in range(8):
-                obs=env.observe();state=replace(ex.snapshot(cursor_uv=obs.cursor_uv),supported=(True,)+(False,)*62,last_executed=(0.,0.,0.))
+                obs=env.observe();state=replace(ex.snapshot(cursor_uv=obs.cursor_uv),supported=(True,)+(False,)*111,last_executed=(0.,0.,0.))
                 s=sample(obs,state,f'goal-demo-{scene}-{widget.widget_id}',tick,frames,pictures)
                 chunk=oracle.chunk(obs,env.oracle_info(),state,chunk_id=str(tick),now_ms=ex.now_ms)
                 yield s,chunk.steps[0]
@@ -58,10 +58,9 @@ def goal_demonstrations(scene):
         finally:ex.hard_cancel()
 
 def loss_batch(p,rows,indices):
-    selected=[rows[i] for i in indices];hidden=torch.cat([r[0] for r in selected]);states=[r[1] for r in selected]
-    targets=torch.tensor([r[2] for r in selected],device='cuda');z=p.action(hidden,states)
-    loss=(F.cross_entropy(z['dx_logits'][:,0].float(),targets[:,0])+F.cross_entropy(z['dy_logits'][:,0].float(),targets[:,1]))/2+4*F.cross_entropy(z['channel_logits'][:,0,0].float(),targets[:,2])
-    return loss
+    selected=[rows[i] for i in indices]
+    return first_action_loss(p.action,torch.cat([r[0] for r in selected]),[r[1] for r in selected],[r[2] for r in selected])
+
 def saturation(p,rows):
     values=[];raw=[]
     with torch.no_grad():
@@ -72,7 +71,7 @@ def saturation(p,rows):
     z=torch.cat(values);r=torch.cat(raw)
     return dict(abs_gt5_pct=float((z.abs()>5).float().mean()*100),abs_max=float(z.abs().max()),rms=float(z.square().mean().sqrt()),raw_linear_abs_gt5_pct=float((r.abs()>5).float().mean()*100))
 def train(p,rows,opt,rng,count):
-    click=[i for i,r in enumerate(rows) if r[2][2]==3];move=[i for i,r in enumerate(rows) if r[2][2]==0 and r[2][:2]!=(16,16)];idle=[i for i,r in enumerate(rows) if r[2]==(16,16,0)]
+    click=[i for i,r in enumerate(rows) if r[2][2]==3];move=[i for i,r in enumerate(rows) if r[2][2]==0 and r[2][:2]!=(0,0)];idle=[i for i,r in enumerate(rows) if r[2]==(0,0,0)]
     assert click and move
     groups=[click,move]+([idle] if idle else [])
     for _ in range(count):

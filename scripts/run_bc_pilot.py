@@ -11,7 +11,6 @@ import time
 from dataclasses import replace
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
-from legamer.core.codec import ActionState,ActionChunk,ActionStep,VirtualExecutor,MOTION
 from legamer.core.schema import FrameRecord
 from legamer.envs.synthetic_ui import SyntheticUIEnv,OracleRelativePolicy
 from legamer.dataset import EpisodeRecorder
@@ -41,7 +40,7 @@ def evaluate(policy,dataset,torch):
     with torch.no_grad(),torch.amp.autocast('cuda',dtype=torch.float16):
         for eid in dataset.episode_ids:
             indices=[i for i,(ep,_) in enumerate(dataset.index) if ep==eid]
-            out=policy.loss(dataset[indices[len(indices)//2]]); losses.append(float(out['loss']))
+            out=policy.loss(dict(dataset[indices[len(indices)//2]],training_capabilities=(True,)+(False,)*111)); losses.append(float(out['loss']))
     return float(np.mean(losses))
 
 
@@ -105,7 +104,7 @@ def main():
         sample=train[order[(step-1)%len(order)]]
         opt.zero_grad(set_to_none=True)
         torch.cuda.synchronize(); start=time.perf_counter()
-        with torch.amp.autocast('cuda',dtype=torch.float16): result=policy.loss(sample)
+        with torch.amp.autocast('cuda',dtype=torch.float16): result=policy.loss(dict(sample,training_capabilities=(True,)+(False,)*111))
         loss=result['loss']
         if not torch.isfinite(loss): raise RuntimeError('nonfinite BC loss')
         scaler.scale(loss).backward(); scaler.unscale_(opt)

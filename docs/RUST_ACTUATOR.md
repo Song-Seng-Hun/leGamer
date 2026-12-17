@@ -1,7 +1,7 @@
 # Opt-in Rust spline actuator
 
 `SafeExecutionController(..., motion_interp="pchip", interp_substeps=10)` adds
-bounded within-tick motion for action-v2. Default `off` preserves the single
+bounded within-tick motion for Action. Default `off` preserves the single
 quantized movement path. Count1..25 is accepted for pchip;50ms/10 targets200Hz,
 100ms chunks need20 for200Hz. No uncommitted future observation is consulted:
 only the already queued next step is used, so no lookahead latency is added.
@@ -24,7 +24,7 @@ harmonic (Fritsch-Carlson) Hermite slopes are per axis. A missing neighbor uses
 the current secant; an explicit stationary neighbor has zero tangent. Isolated
 moves use minimum-jerk10u^3-15u^4+6u^5. Progress clamps0..1 and cumulative integers
 are monotone inside the endpoint box. Last cumulative position is forced to the
-ties-even rounded total; carry matches action_v2.quantize_motion. Signed32 totals
+ties-even rounded total; carry matches action.quantize_motion. Signed32 totals
 and representable finite chord geometry are required. Python/Rust use the same
 arithmetic order and normalized chord calculation to avoid backend drift.
 
@@ -91,7 +91,7 @@ are cumulative submitted count coordinates, not observed cursor coordinates.
 
 ## Verification and benchmarking
 
-Run focused `tests/test_rust_spline_actuator.py` and existing action-v2/Step4 tests;
+Run focused `tests/test_rust_spline_actuator.py` and existing Action execution tests;
 full CPU regression uses UTF8/offscreen and disabled OS input. Rust unit tests use
 `cargo test --offline` with CARGO_TARGET_DIR/CARGO_HOME under`.cargo-target`.
 `python scripts/bench_rust_actuator.py --out E:/.../benchmark.json` measures full

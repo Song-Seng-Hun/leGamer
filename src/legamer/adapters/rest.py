@@ -78,13 +78,14 @@ def synthetic_demo_components():
     import torch
     from dataclasses import replace
     from .hnets import HNetBCPolicy,HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec
-    from ..envs.synthetic_ui import SyntheticUIEnv
+    from ..envs.synthetic_ui import SYNTHETIC_CAPABILITIES, SyntheticUIEnv
     from ..runtime.teacher_adapter import SyntheticUITeacherAdapter,rollout_teacher_to_dataset
     from ..runtime.roi_detector import RoiBox,RoiTemplate,RoiStateDetector,extract_roi_patch
     from .auto_grader import GradeRule
     torch.set_num_threads(1);torch.manual_seed(71)
     cfg=HierarchicalHNetConfig(stages=(StageSpec(dim=32,enc_layers=1,dec_layers=1,target_ratio=.5,head_dim=16,gdn_chunk_size=8,gate_rank=16,skip_dropout=0.),),center=CenterSpec(dim=64,pattern='GA',head_dim=16,kv_ratio=2,n_sinks=2,gdn_chunk_size=8,gate_rank=16,lattice_dim=16),n_depth_regs=2,attnres_dyn_rank=8)
     policy=HNetBCPolicy(HierarchicalHNetLM(cfg),max_center_tokens=32)
+    policy.training_capabilities=SYNTHETIC_CAPABILITIES
     class DemoUI(SyntheticUIEnv):
         def observe(self):
             obs=super().observe();image=obs.image.copy();image[:,:16,:16]=np.array([0,0,0] if self._done else [255,255,255],np.uint8)[:,None,None]

@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 from unittest.mock import patch
-from legamer.core.codec import ActionState,ActionStep,ZERO
+from legamer.core.action import ActionState, ActionStep, MotionSpec
 
 
 def policy():
@@ -18,7 +18,8 @@ def policy():
 
 
 def sample():
-    return dict(images=np.random.default_rng(3).integers(0,256,(4,3,256,256),dtype=np.uint8),frame_stack=4,frame_ids=('0','1','2','3'),frame_available_ns=(0,0,0,0),frame_target_versions=('v',)*4,target_version='v',episode_id='ep',goal_text='move left',decision_ns=0,state=ActionState())
+    return dict(images=np.random.default_rng(3).integers(0,256,(4,3,256,256),dtype=np.uint8),frame_stack=4,frame_ids=('0','1','2','3'),frame_available_ns=(0,0,0,0),frame_target_versions=('v',)*4,target_version='v',episode_id='ep',goal_text='move left',decision_ns=0,state=ActionState(supported=(True,)*112),
+                motion=MotionSpec(),channel_label_mask=((True,)*112,)*4,training_capabilities=(True,)*112)
 
 
 def test_unified_direct_vision_one_center_and_full_s16_backward():

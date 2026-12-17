@@ -3,6 +3,7 @@
 ratio=0 and no reply timelines delegates unchanged to MixedGameTrainer. Importing
 this module does not import torch; construct a trainer to opt into neural work.
 """
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from pathlib import Path
 from hashlib import sha256
 from functools import lru_cache
@@ -214,7 +215,7 @@ class JointDialogueTrainer:
         from .checkpoint_io import save_checkpoint_atomic
         if not self.last_finite or not _trainable_parameters_finite(self.policy):raise ValueError('refusing nonfinite checkpoint')
         learned={k:v for k,v in self.policy.learned_state_dict().items() if not k.startswith('speak_gate.')}
-        fmt='legamer-joint-dialogue-v2' if self.policy.action_format=='action-v2' else 'legamer-joint-dialogue-v1'
+        fmt='legamer-joint-dialogue-v2'
         return save_checkpoint_atomic(dict(format=fmt,learned=self.policy.checkpoint_payload(learned),speak_gate={k:v.detach().cpu() for k,v in self.speak_gate.state_dict().items()},lora=extract_lora_state_dict(self.policy),rank=self.rank,alpha=self.alpha,targets=self.targets),path)
 
 
@@ -222,7 +223,7 @@ def load_joint_checkpoint(policy,path):
     import torch
     from .dialogue_lora import attach_dialogue_lora,load_lora_state_dict,SpeakGateHead
     payload=torch.load(path,map_location='cpu',weights_only=True)
-    fmt='legamer-joint-dialogue-v2' if policy.action_format=='action-v2' else 'legamer-joint-dialogue-v1'
+    fmt='legamer-joint-dialogue-v2'
     if payload.get('format')!=fmt:raise ValueError('joint dialogue checkpoint action format mismatch')
     learned=policy.unpack_policy_checkpoint(payload['learned'])
     if any(k.startswith('lm.') for k in learned):raise ValueError('base LM keys forbidden')
@@ -231,7 +232,7 @@ def load_joint_checkpoint(policy,path):
     attach_dialogue_lora(policy,rank=payload['rank'],alpha=payload['alpha'],target_names=payload['targets'])
     if not hasattr(policy,'speak_gate'):policy.speak_gate=SpeakGateHead(policy.action.cfg.d_center).to(next(policy.parameters()).device)
     policy.load_state_dict(learned,strict=False);policy.speak_gate.load_state_dict(payload['speak_gate'],strict=True);load_lora_state_dict(policy,payload['lora'])
-    if policy.action_format=='action-v2':policy.training_capabilities=tuple(payload['learned']['metadata']['training_capabilities'])
+    policy.training_capabilities=tuple(payload['learned']['metadata']['training_capabilities'])
     policy.invalidate_policy_runtime();return payload['format']
 
 

@@ -29,9 +29,9 @@ def test_actual_action_path_keeps_goal_and_state_logit_differences():
     def hook(module,inputs,output):values.append(output.detach())
     handle=p.action.decoder.condition.register_forward_hook(hook)
     with torch.no_grad():
-        h,state=p.features(s);red=p.action(h,[state])['dx_logits'][:,0]
-        p.reset_memory();h,blue_state=p.features(dict(s,goal_text='Click blue.'));blue=p.action(h,[blue_state])['dx_logits'][:,0]
-        shifted=p.action(h,[replace(blue_state,cursor_uv=(.2,.8))])['dx_logits'][:,0]
+        h,state=p.features(s);red=p.action(h,[state])['motion'][:,0]
+        p.reset_memory();h,blue_state=p.features(dict(s,goal_text='Click blue.'));blue=p.action(h,[blue_state])['motion'][:,0]
+        shifted=p.action(h,[replace(blue_state,cursor_uv=(.2,.8))])['motion'][:,0]
     handle.remove()
     assert (red-blue).abs().max()>1e-5 and (blue-shifted).abs().max()>1e-5
     assert all((z.abs()>5).float().mean()<.1 for z in values)

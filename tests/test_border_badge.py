@@ -55,7 +55,7 @@ def test_border_tick_follows_controller_label(tray,state,label):
 
 
 def test_demo_target_switch_drops_stale_label(tray):
-    tray.action('save');tray.action('active_window');tray.border_tick();assert tray.border.label=='추적 창 없음'
+    tray.action('save');tray.action('active_window');tray.border_tick();assert tray.border.label=='활성 창 대기 중'
     tray.action('monitor');tray.border_tick();assert tray.border.label=='모니터 전체'
 
 

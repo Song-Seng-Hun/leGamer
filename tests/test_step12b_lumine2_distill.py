@@ -14,7 +14,8 @@ import numpy as np
 import pyarrow.parquet as pq
 import pytest
 
-from legamer.core.codec import CHANNELS, MOTION, Event
+from legamer.core.codec import Event
+from legamer.core.action_registry import PHYSICAL_CHANNELS as CHANNELS
 from legamer.dataset.recorder import EpisodeRecorder, digest
 from legamer.dataset.replay import list_episodes, ReplayEnv
 from legamer.dataset.mixed import MixedGameDataset
@@ -70,17 +71,17 @@ def test_parser_thinking_30_to_20_motion_taps_and_strict_failures():
           dict(dx=1,mouse_buttons=['Left']),dict(dx=1,mouse_buttons=[])]
     parsed=parse_lumine2_response('<think>brief</think>```json\n'+json.dumps({'steps':rows})+'\n```')
     assert parsed['thinking_text']=='brief' and parsed['source_hz']==30 and len(parsed['steps'])==4
-    assert sum(MOTION.decode(s.dx) for s in parsed['steps'])==6
+    assert sum((s.dx) for s in parsed['steps'])==6
     assert sum(s.wheel_y for s in parsed['steps'])==1
     assert parsed['steps'][0].commands[CHANNELS.index('A')]==3
     assert parsed['steps'][1].commands[CHANNELS.index('B')]==1 and parsed['steps'][2].commands[CHANNELS.index('B')]==2
     assert not any(parsed['held_after'])
     exact=parse_lumine2_response(json.dumps([dict(dx=5),{},{},{}]),reasoning_content='separate thought')
     assert exact['thinking_text']=='separate thought'
-    assert [MOTION.decode(s.dx) for s in exact['steps']] == [4, 0, 0, 1]
-    with pytest.raises(ValueError, match='motion total not representable at 20Hz'):
-        parse_lumine2_response(json.dumps([dict(dx=x) for x in (255,256,256,256)]))
-    with pytest.raises(ValueError, match='total exceeds four-step codebook'):
+    assert [s.dx for s in exact['steps']] == [5, 0, 0, 0]
+    near_limit = parse_lumine2_response(json.dumps([dict(dx=x) for x in (255,256,256,256)]))
+    assert [step.dx for step in near_limit['steps']] == [255,256,256,256]
+    with pytest.raises(ValueError, match='raw motion exceeds'):
         parse_lumine2_response(json.dumps([dict(dx=x) for x in (257,256,256,256)]))
     wheels=parse_lumine2_response(json.dumps({'steps':[{'wheel_y':1},{'wheel_y':1},{},{},{},{}]}))
     assert sum(s.wheel_y for s in wheels['steps'])==2
@@ -91,29 +92,20 @@ def test_parser_thinking_30_to_20_motion_taps_and_strict_failures():
         with pytest.raises(ValueError):parse_lumine2_response(text)
 
 
-def test_repeated_motion_solver_reuses_counts_and_respects_held_state():
-    from legamer.dataset.lumine2_distill import _solve_motion_counts
-
+def test_identical_motion_counts_do_not_override_held_state():
     content = json.dumps({'steps': [
         {'dx': 2, 'keys_down': ['W']}, {'dx': 3}, {'keys_up': ['W']}, {}, {}, {},
     ]})
     channel = CHANNELS.index('W')
-    held = [False]*63
-    _solve_motion_counts.cache_clear()
-    try:
-        released = parse_lumine2_response(content, held_before=held)
-        first = _solve_motion_counts.cache_info()
-        held[channel] = True
-        pressed = parse_lumine2_response(content, held_before=held)
-        second = _solve_motion_counts.cache_info()
-        assert first.misses == second.misses == 1 and second.hits == first.hits + 1
-        assert sum(MOTION.decode(step.dx) for step in pressed['steps']) == 5
-        assert [step.dx for step in released['steps']] == [step.dx for step in pressed['steps']]
-        assert released['steps'][0].commands[channel] == 1
-        assert pressed['steps'][0].commands[channel] == 0
-        assert released['held_after'] == pressed['held_after'] == (False,)*63
-    finally:
-        _solve_motion_counts.cache_clear()
+    held = [False]*112
+    released = parse_lumine2_response(content, held_before=held)
+    held[channel] = True
+    pressed = parse_lumine2_response(content, held_before=held)
+    assert [step.dx for step in pressed['steps']] == [5,0,0,0]
+    assert [step.dx for step in released['steps']] == [step.dx for step in pressed['steps']]
+    assert released['steps'][0].commands[channel] == 1
+    assert pressed['steps'][0].commands[channel] == 0
+    assert released['held_after'] == pressed['held_after'] == (False,)*112
 
 
 def test_license_guard_no_queries_and_source_output_overlap(source,tmp_path):
@@ -129,7 +121,7 @@ def test_license_guard_no_queries_and_source_output_overlap(source,tmp_path):
     with server() as (destination,received),server([{'redirect':destination+'/v1/chat/completions'}]) as (redirect,requests):
         client=OpenAICompatTeacherClient(redirect,ACK.teacher_model,api_key='loopback-test-only')
         with pytest.raises(ValueError,match='redirects'):
-            client.query(np.zeros((32,32,3),np.uint8),goal_text='',held_before=(False,)*63,context={})
+            client.query(np.zeros((32,32,3),np.uint8),goal_text='',held_before=(False,)*112,context={})
         assert not received and len(requests)==1
 
 
@@ -167,10 +159,11 @@ def test_loopback_relabel_dagger_goals_masks_and_readers(source,tmp_path):
     train=LeGamerWindowDataset(both,split='train');evaluation=LeGamerWindowDataset(both,split='eval')
     assert len(train.episodes)==len(evaluation.episodes)==1 and set(train.episodes).isdisjoint(evaluation.episodes)
     from legamer.adapters.hnets import HNetBCPolicy
+    from legamer.dataset.lumine2_distill import TEACHER_MASK, TEACHER_MOTION
     from legamer.adapters.trainer import MixedGameTrainer
     setup=runpy.run_path(str(Path(__file__).with_name('test_step6b_memory_goal.py')))['setup_policy']
-    base,_=setup();policy=HNetBCPolicy(base.lm,vision_backend='conv_precision',action_profile='game_raw_counts',max_center_tokens=32)
-    trainer=MixedGameTrainer(policy,both,allowed_profiles=('game_raw_counts',),keep_idle_ratio=1,recon_weight=0)
+    base,_=setup();policy=HNetBCPolicy(base.lm,vision_backend='conv_precision',action_profile='game_raw_counts',motion=TEACHER_MOTION,max_center_tokens=32)
+    trainer=MixedGameTrainer(policy,both,allowed_profiles=('game_raw_counts',),keep_idle_ratio=1,recon_weight=0,training_capabilities=TEACHER_MASK)
     assert all(ref.episode_id in train.episodes for refs in trainer.mixed.games.values() for ref in refs)
     assert trainer._next_sample()[1]['split']=='train'
     assert original=={p.relative_to(source).as_posix():digest(p) for p in source.rglob('*') if p.is_file()}
@@ -191,7 +184,7 @@ def test_pinned_teacher_cache_reparses_success_and_never_reuses_failures(tmp_pat
 
     cache = tmp_path/'teacher.sqlite3'
     frames = np.zeros((16, 16, 3), np.uint8)
-    held = (False,)*63
+    held = (False,)*112
     context = {'mode': 'dagger', 'tick': 4}
     stats = _stats(tmp_path)
     with server(['malformed JSON', ANSWER]) as (url, seen):
@@ -223,7 +216,7 @@ def test_legacy_teacher_response_is_promoted_without_network_or_repeat_png(tmp_p
     from legamer.dataset import lumine2_distill as module
 
     image = np.zeros((3,448,768), dtype=np.uint8)
-    held = (False,)*63
+    held = (False,)*112
     context = {'mode': 'relabel', 'tick': 0}
     client = OpenAICompatTeacherClient('http://127.0.0.1:1', ACK.teacher_model,
                                        response_cache=tmp_path/'previous.sqlite', teacher_revision='pinned')

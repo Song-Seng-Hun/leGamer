@@ -86,11 +86,11 @@ def test_record_key_capture_from_the_window(shell,tmp_path):
 
 
 def test_diagnostics_show_real_values(shell,tmp_path):
-    from legamer.core.action_v2 import MotionSpec
+    from legamer.core.action import MotionSpec
     shell.action_format='action-v2';shell.motion=MotionSpec('UI_PIXEL','physical_px',(8192.,8192.));shell.open_settings();wait_probe(shell)
     info=shell.settings.info;dot,line=shell.settings.status['ffmpeg']
     assert info['prefs'].full==str(tmp_path/'prefs.json') and shell.settings.output_path.full==str(tmp_path/'out')
-    assert info['action_format'].full=='action-v2' and info['motion'].full=='UI_PIXEL · ±8192 physical_px' and info['capture'].full=='긴 변 768 px'
+    assert 'action_format' not in info and info['motion'].full=='UI_PIXEL · ±8192 physical_px' and info['capture'].full=='긴 변 768 px'
     assert 'no-ffmpeg.exe' in info['ffmpeg'].full and '(LEGAMER_FFMPEG)' in info['ffmpeg'].full   # the real refusal from ffmpeg_path()
     assert not dot.ok and 'ffmpeg를 찾지 못함' in line.text()
     hotkeys=[row[:2] for row in shell.settings.hotkey_rows]

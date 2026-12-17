@@ -7,9 +7,16 @@ import pytest
 from multiprocessing.shared_memory import SharedMemory
 from legamer.core.frame_stack import RecentFrameStack,FRAME_PERIOD_NS
 from legamer.core.schema import FrameRecord
-from legamer.core.codec import ActionState,ActionStep,ActionChunk,CHANNELS
+from legamer.core.action import ActionState, ActionStep, ActionChunk
+from legamer.core.action_registry import PHYSICAL_CHANNELS as CHANNELS
 from legamer.dataset.window import ObservationAssembler,LeGamerWindowDataset
 from legamer.runtime.async_pipeline import AsyncPipeline,AsyncConfig,BackendSpec,SharedLatest
+
+
+def _fixture_action_chunk(*args, **kwargs):
+    from legamer.core.action import ActionChunk as Chunk
+    kwargs.setdefault('capabilities', (True,) * 112)
+    return Chunk(*args, **kwargs)
 
 
 @pytest.mark.parametrize('frame_size', [(448, 768), (256, 256)])
@@ -63,11 +70,11 @@ class FakePolicy:
             raise RuntimeError('injected model crash')
         if self.stall_after and self.calls>=self.stall_after:time.sleep(.8)
         time.sleep(self.delay);self.calls+=1
-        commands=[0]*63;commands[CHANNELS.index('LMB')]=1
+        commands=[0]*112;commands[CHANNELS.index('LMB')]=1
         # A valid forecast puts its edge in a still-future slot after simulated compute.
         edge=min(commit_prefix-1,(time.monotonic_ns()-sample['frame_capture_ns'][-1]+49_999_999+75_000_000)//50_000_000)
-        steps=tuple(ActionStep(f'{self.calls}:{i}',i*50,commands=tuple(commands) if i==edge else (0,)*63) for i in range(commit_prefix))
-        return ActionChunk(f'plan{self.calls}',steps,commit_prefix,profile=sample['state'].profile)
+        steps=tuple(ActionStep(f'{self.calls}:{i}',i*50,commands=tuple(commands) if i==edge else (0,) * len(CHANNELS)) for i in range(commit_prefix))
+        return _fixture_action_chunk(f'plan{self.calls}',steps,commit_prefix,profile=sample['state'].profile)
     def close(self):pass
 
 
@@ -84,7 +91,7 @@ class FakeActuator:
         if held is not None:
             import faulthandler
             self.trace=open(audit+'.stacks','w');faulthandler.dump_traceback_later(2,file=self.trace)
-        self.driver=RecordingFakeDriver();foreign=tuple(i==CHANNELS.index('A') for i in range(63))
+        self.driver=RecordingFakeDriver();foreign=tuple(i==CHANNELS.index('A') for i in range(len(CHANNELS)))
         self.controller=SafeExecutionController(IntentBinding(123,42,(256,256,0,0),'host',time.monotonic_ns()//1_000_000+10_000),backend=Backend(),clock=MonotonicClock(),driver=self.driver,state=ActionState(held=foreign))
     def state(self):return self.controller.core.snapshot()
     def complete_plan(self,reason):return self.controller.complete_plan(reason)
@@ -94,7 +101,7 @@ class FakeActuator:
     def execute_step(self,step,plan,*,start_ms):
         from dataclasses import replace
         s=replace(step,offset_ms=0)
-        return self.controller.submit(ActionChunk(f'{plan.chunk_id}:{s.step_id}:{start_ms}',(s,),1,obs_id='host',profile=plan.profile,start_ms=start_ms,available_at_ms=min(start_ms,time.monotonic_ns()//1_000_000),lease_until_ms=self.controller.binding.lease_until_ms))
+        return self.controller.submit(_fixture_action_chunk(f'{plan.chunk_id}:{s.step_id}:{start_ms}',(s,),1,obs_id='host',profile=plan.profile,start_ms=start_ms,available_at_ms=min(start_ms,time.monotonic_ns()//1_000_000),lease_until_ms=self.controller.binding.lease_until_ms))
     def tick(self):
         result=self.controller.tick()
         if self.held is not None and self.driver.owned:self.held.set()
@@ -147,7 +154,7 @@ def test_temporal_padding_bounded_ring_and_irregular_no_future(latest_tail):
 
 def test_latency_replay_keeps_latest_causal_observation_and_masks_expired_slots():
     from legamer.core.action_timing import LatencyReplay
-    from legamer.core.action_v2 import ActionChunkV2, ActionStepV2
+    from legamer.core.action import ActionChunk, ActionStep
     from legamer.runtime.chunk_runner import plan_phase
 
     ms = 1_000_000
@@ -156,7 +163,7 @@ def test_latency_replay_keeps_latest_causal_observation_and_masks_expired_slots(
                     (4, 120*ms, 120*ms, True), (5, 410*ms, 0, False)]
     schedule = dict(LatencyReplay(65, 65).select(observations, 4))
     assert schedule == {0:2, 3:2, 4:2, 5:4}
-    plan = ActionChunkV2('test', tuple(ActionStepV2(str(i), i*50) for i in range(4)), 4)
+    plan = _fixture_action_chunk('test', tuple(ActionStep(str(i), i*50) for i in range(4)), 4)
     assert plan_phase(plan, 61*ms, 130*ms, timing_policy='live_suffix', action_anchor_ns=61*ms)[0] == schedule[3]
     with pytest.raises(ValueError, match='stale_observation'):
         plan_phase(plan, 0, 475*ms, timing_policy='live_suffix', action_anchor_ns=410*ms)
@@ -194,14 +201,14 @@ def test_latency_replay_drops_shifted_phase_without_replacing_the_previous_plan(
 
 
 def test_replay_uses_runtime_lead_deadman_and_horizon():
-    from legamer.core.action_v2 import ActionChunkV2, ActionStepV2
+    from legamer.core.action import ActionChunk, ActionStep
     from legamer.runtime.async_pipeline import AsyncConfig
     from legamer.runtime.chunk_runner import plan_phase
 
     ms = 1_000_000
     runtime = AsyncConfig(timing_policy='live_suffix', plan_lead_ms=25, deadman_ms=45)
     replay = runtime.latency_replay(30, 30)
-    plan = ActionChunkV2('timed', tuple(ActionStepV2(str(i), i*50) for i in range(4)), 4)
+    plan = _fixture_action_chunk('timed', tuple(ActionStep(str(i), i*50) for i in range(4)), 4)
     anchors = [(0, 0, 0, False), (1, 100*ms, 85*ms, False)]
     assert list(replay.select(anchors, 4)) == [(0, 2), (1, 4)]
     kwargs = dict(timing_policy=runtime.timing_policy, plan_lead_ms=runtime.plan_lead_ms,
@@ -344,7 +351,7 @@ def test_temporal_adapter_and_trainer_boundary_in_fresh_process(tmp_path):
 import sys,numpy as np
 sys.path.insert(0,sys.argv[1])
 from legamer.adapters.hnets import HNetBCPolicy
-from legamer.core.codec import ActionState,ActionStep
+from legamer.core.action import ActionState,ActionStep,MotionSpec
 from legamer.dataset.window import ObservationAssembler
 from legamer.core.schema import FrameRecord
 import torch
@@ -356,8 +363,9 @@ vc=VisionHiTConfig(t_patch=4,d_lv1=32,d_lv2=48,d_lv3=64,heads_lv1=4,heads_lv2=4,
 p=HNetBCPolicy(lm,vision_cfg=vc,vision_backend='hit');shapes=[]
 hook=p.vision.patch_embed.proj.register_forward_pre_hook(lambda m,a:shapes.append(tuple(a[0].shape)))
 row=FrameRecord('f','ep','screen',0,0,0,'v')
-s=ObservationAssembler(frame_stack=4).assemble('ep',0,[row],lambda fid:np.zeros((3,256,256),np.uint8),goal_text='go',state=ActionState())
-s.update(target_steps=tuple(ActionStep(str(i),50*i) for i in range(4)),action_loss_mask=np.ones(4,dtype=bool))
+s=ObservationAssembler(frame_stack=4).assemble('ep',0,[row],lambda fid:np.zeros((3,256,256),np.uint8),goal_text='go',state=ActionState(supported=(True,)*112))
+s.update(target_steps=tuple(ActionStep(str(i),50*i) for i in range(4)),action_loss_mask=np.ones(4,dtype=bool), motion=MotionSpec(),
+         channel_label_mask=((True,)*112,)*4,training_capabilities=(True,)*112)
 loss=p.loss(s)['loss'];loss.backward();assert torch.isfinite(loss) and any(x.grad is not None for x in p.vision.parameters())
 assert shapes and all(x==(1,3,4,256,256) for x in shapes)
 p.eval();p.reset_memory();before=(p.session.revision,p.session.center_state,p._binding,tuple(p._seen))

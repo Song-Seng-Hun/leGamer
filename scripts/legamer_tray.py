@@ -2,6 +2,7 @@
 import argparse,sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -10,7 +11,7 @@ def main():
     parser.add_argument('--no-auto-game-dir',action='store_true',help='store directly under --output-dir without per-process subfolders')
     parser.add_argument('--demo-hud',action='store_true');parser.add_argument('--export-preview',type=Path)
     parser.add_argument('--game-name',help='session-only manual game folder name; never automatically remembers an exe alias')
-    parser.add_argument('--action-format',choices=['action-v1','action-v2'],default='action-v1')
+    parser.add_argument('--action-format',choices=[ACTION_WIRE_FORMAT],default=ACTION_WIRE_FORMAT,help=argparse.SUPPRESS)
     parser.add_argument('--motion-profile',choices=['UI_PIXEL','GAME_RAW_COUNTS'],default='UI_PIXEL')
     parser.add_argument('--motion-range',type=float,default=8192.,help='explicit physical pixels or raw counts per axis, stored in v2 recipe')
     parser.add_argument('--no-input-capture',action='store_true',help='screen-only recording; disable supervised keyboard/mouse labels')
@@ -28,12 +29,11 @@ def main():
     if args.profile_recording:
         import os
         os.environ["LEGAMER_CAPTURE_PROFILE"]="1"
-    if args.action_format=='action-v2' and args.no_input_capture:parser.error('v2 requires input capture')
-    if args.action_format=='action-v1' and args.motion_profile!='UI_PIXEL':parser.error('raw counts require v2')
+    if args.no_input_capture and args.motion_profile!='UI_PIXEL':parser.error('raw counts require input capture')
     from legamer.core.vision_geometry import CANVAS_HW
     if args.max_long_side is None:args.max_long_side=max(CANVAS_HW)
-    from legamer.core.action_v2 import MotionSpec
-    motion=MotionSpec(args.motion_profile,'physical_px' if args.motion_profile=='UI_PIXEL' else 'raw_count',(args.motion_range,args.motion_range),'client-physical:identity-v1' if args.motion_profile=='UI_PIXEL' else 'raw-counts:identity-v1') if args.action_format=='action-v2' else None
+    from legamer.core.action import MotionSpec
+    motion=MotionSpec(args.motion_profile,'physical_px' if args.motion_profile=='UI_PIXEL' else 'raw_count',(args.motion_range,args.motion_range),'client-physical:identity-v1' if args.motion_profile=='UI_PIXEL' else 'raw-counts:identity-v1')
     if (args.export_preview or args.quit_after is not None) and not args.demo_hud:parser.error('preview export/timed exit require --demo-hud')
     if args.preview_empty_subtitle and not args.export_preview:parser.error('--preview-empty-subtitle requires --export-preview')
     if not args.demo_hud:   # one tray recorder per desktop session; the demo preview is exempt

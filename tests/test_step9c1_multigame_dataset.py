@@ -10,10 +10,10 @@ import pytest
 
 from legamer.capture.backend import WindowState
 from legamer.capture.session import CaptureSession, ObservedInput
-from legamer.core.codec import ActionStep
+from legamer.core.action import ActionStep, MotionSpec, encode_label
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from legamer.dataset.mixed import (
     MixedGameDataset,
-    NEUTRAL_MOTION_BIN,
     aspect_fit_even,
     discover_game_roots,
     filter_idle_ticks,
@@ -64,7 +64,7 @@ def _write_dummy_supervised_game(root, *, num_active, num_idle, profile='ui_clie
     root = Path(root)
     (root / 'meta' / 'episodes').mkdir(parents=True, exist_ok=True)
     (root / 'signals').mkdir(parents=True, exist_ok=True)
-    (root / 'meta' / 'info.json').write_text(json.dumps(dict(profile=profile)), encoding='utf-8')
+    (root / 'meta' / 'info.json').write_text(json.dumps(dict(profile=profile,action_format=ACTION_WIRE_FORMAT)), encoding='utf-8')
     eid = 'ep001'
     pq.write_table(
         pa.Table.from_pylist([dict(episode_id=eid, finalized=True)]),
@@ -72,22 +72,24 @@ def _write_dummy_supervised_game(root, *, num_active, num_idle, profile='ui_clie
     )
     rows = []
     for i in range(num_active):
-        step = ActionStep(f'a{i}', i * 50, dx=NEUTRAL_MOTION_BIN + 2, dy=NEUTRAL_MOTION_BIN)
+        step = ActionStep(f'a{i}', i * 50, dx=0 + 2, dy=0)
         rows.append(dict(
             episode_id=eid, tick_index=i, decision_ns=i * 50_000_000, frame_id=f'{eid}:f{i}',
-            loss_mask=True, action_json=json.dumps(step.__dict__),
+            loss_mask=True, action_format=ACTION_WIRE_FORMAT,
+            action_json=encode_label(step,motion=MotionSpec(),observed_label_mask=(True,)*112),
         ))
     for j in range(num_idle):
         idx = num_active + j
-        step = ActionStep(f'i{j}', idx * 50, dx=NEUTRAL_MOTION_BIN, dy=NEUTRAL_MOTION_BIN)
+        step = ActionStep(f'i{j}', idx * 50, dx=0, dy=0)
         rows.append(dict(
             episode_id=eid, tick_index=idx, decision_ns=idx * 50_000_000, frame_id=f'{eid}:f{idx}',
-            loss_mask=True, action_json=json.dumps(step.__dict__),
+            loss_mask=True, action_format=ACTION_WIRE_FORMAT,
+            action_json=encode_label(step,motion=MotionSpec(),observed_label_mask=(True,)*112),
         ))
     # Also include an unlabeled row that must be excluded.
     rows.append(dict(
         episode_id=eid, tick_index=num_active + num_idle, decision_ns=(num_active + num_idle) * 50_000_000,
-        frame_id=None, loss_mask=False, action_json=json.dumps(ActionStep('bad', 0).__dict__),
+        frame_id=None, loss_mask=False, action_format=ACTION_WIRE_FORMAT, action_json=None,
     ))
     pq.write_table(pa.Table.from_pylist(rows), root / 'signals' / f'{eid}.parquet')
     return root

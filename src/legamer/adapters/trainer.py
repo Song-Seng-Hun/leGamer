@@ -3,6 +3,7 @@
 Reuses LeGamerWindowDataset and MixedGameDataset directly without duplicating
 video decoding or observation assembly. Keeps the central H-nets LM frozen in FP32/eval.
 """
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from collections import Counter
 from itertools import compress, groupby
 from pathlib import Path
@@ -43,14 +44,14 @@ def apply_condition_dropout(goal_text, *, stage='instruct', drop_prob=0.25, sour
     return format_goal(text, 'self' if stage=='thinking' else source)[0]
 
 
-def compute_joint_step_loss(policy, sample, *, recon_weight=0.1, quality_weight=1.0):
+def compute_joint_step_loss(policy, sample, *, recon_weight=0.1, quality_weight=1.0, actor_score=False):
     """Compute ActionHNet loss + training-only HiT U-Net RGB reconstruction loss.
 
     Never enables gradients on the frozen central LM. Reconstruction runs only when
     policy.vision exposes `reconstruction_loss` and recon_weight > 0.
     """
     import torch
-    action_out = policy.loss(sample)
+    action_out = policy.loss(sample, actor_score=True) if actor_score else policy.loss(sample)
     policy_loss=action_out['loss']
     action_loss = action_out.get('action_loss',policy_loss)
     recon_loss = action_loss.new_zeros(())
@@ -187,11 +188,14 @@ class MixedGameTrainer:
         actual_architecture=getattr(policy,'architecture','legacy')
         if architecture is not None and architecture!=actual_architecture:raise ValueError('trainer/policy architecture mismatch')
         self.architecture=actual_architecture
-        self.action_format=getattr(policy,'action_format','action-v1')
-        if self.action_format=='action-v2' and (not isinstance(training_capabilities,tuple) or len(training_capabilities)!=112 or any(type(v) is not bool for v in training_capabilities)):
-            raise ValueError('v2 trainer requires112 explicit training-deployment capability booleans')
+        self.action_format=getattr(policy,'action_format',None)
+        if self.action_format!=ACTION_WIRE_FORMAT:raise ValueError('trainer requires an Action policy')
+        if training_capabilities is None:
+            training_capabilities=getattr(policy,'training_capabilities',None)
+        if (not isinstance(training_capabilities,tuple) or len(training_capabilities)!=112 or any(type(v) is not bool for v in training_capabilities)):
+            raise ValueError('Action trainer requires112 explicit training-deployment capability booleans')
         self.training_capabilities=training_capabilities
-        if self.action_format=='action-v2':self.policy.training_capabilities=training_capabilities
+        if self.action_format==ACTION_WIRE_FORMAT:self.policy.training_capabilities=training_capabilities
         self.policy.lm.requires_grad_(False).eval()
         self.stage = stage
         self.drop_prob = drop_prob
@@ -233,7 +237,7 @@ class MixedGameTrainer:
             action_format=self.action_format,
             _training_index=True,
             _window_split=split,
-            _window_factory=load_window if self.action_format == 'action-v2' and frame_stack == 4 else None,
+            _window_factory=load_window if self.action_format == ACTION_WIRE_FORMAT and frame_stack == 4 else None,
         )
         self.datasets = {}
         self.lookup = {}
@@ -252,11 +256,11 @@ class MixedGameTrainer:
                 self.speech_fill[game] = SpeechFillIndex(fill_plan)
             del fill_plan
             recipe=ds.deployment_contract
-            if self.action_format=='action-v2' and recipe is not None:
+            if self.action_format==ACTION_WIRE_FORMAT and recipe is not None:
                 if policy.deployment_contract is None:policy.bind_deployment_contract(recipe)
                 else:policy.deployment_contract.match(recipe)
             elif policy.deployment_contract is not None:raise ValueError('unverified dataset cannot train verified deployment artifact')
-            if self.action_format=='action-v2' and vars(ds.motion)!=vars(policy.motion):
+            if self.action_format==ACTION_WIRE_FORMAT and vars(ds.motion)!=vars(policy.motion):
                 raise ValueError('dataset/policy MotionSpec mismatch')
             if self.use_voice_goals:
                 from ..dataset.voice_goals import load_episode_dialogue
@@ -354,7 +358,7 @@ class MixedGameTrainer:
         if fill_index is not None:
             # Supervision metadata only; never an observation/goal feature.
             sample['speech_fill_pending'] = fill_index.pending_at(ref.episode_id, sample['decision_ns'])
-        if self.action_format=='action-v2':sample['training_capabilities']=self.training_capabilities
+        if self.action_format==ACTION_WIRE_FORMAT:sample['training_capabilities']=self.training_capabilities
         if any(any(m) for m in sample.get('pen_label_mask',())) and not getattr(self.policy,'pen_enabled',False):raise ValueError('pen labels require a pen-enabled adapter')
         if self.use_quality_weights:
             mask=sample['action_loss_mask'].copy()

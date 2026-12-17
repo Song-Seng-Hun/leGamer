@@ -1,4 +1,5 @@
 """PySide6 shell. Capture/encoding runs on a separate single I/O owner thread."""
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 import ctypes as C,os,math,sys,threading,time
 from ctypes import wintypes as W
 from PySide6.QtCore import Qt,QObject,QThread,QTimer,Signal,Slot,QAbstractNativeEventFilter,QUrl,QMetaObject
@@ -164,7 +165,7 @@ class HotkeyFilter(QAbstractNativeEventFilter):
 class TrayApp(QObject):
     command=Signal(str,object);ffmpeg_found=Signal(bool,str)
     phone_toggle=Signal()   # emitted from phone-remote handler threads; queued onto the GUI thread's toggle_record
-    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=max(CANVAS_HW),auto_game_dir=True,auto_game_delay_s=None,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,feedback_bridge_port=None,record_audio=False,audio_source_factory=None,capture_input=True,observer_factory=None,game_name=None,action_format='action-v1',motion=None,live_subtitles=True,live_subtitle_model=None):
+    def __init__(self,output_dir,*,demo=False,prefs_path=None,max_long_side=max(CANVAS_HW),auto_game_dir=True,auto_game_delay_s=None,good_hotkey='Ctrl+Alt+F9',mistake_hotkey='Ctrl+Alt+F10',feedback_bridge=None,feedback_bridge_port=None,record_audio=False,audio_source_factory=None,capture_input=True,observer_factory=None,game_name=None,action_format=ACTION_WIRE_FORMAT,motion=None,live_subtitles=True,live_subtitle_model=None):
         super().__init__();self.application=QApplication.instance();self.application.setQuitOnLastWindowClosed(False)
         # The Windows offscreen plugin has no system font database. Register
         # installed fonts so exported verification images include real text.
@@ -195,14 +196,14 @@ class TrayApp(QObject):
         # Demo never writes preferences to disk; normal mode keeps them outside the dataset root.
         self.prefs_path=None if demo else (prefs_path or default_prefs_path());self.prefs_error=''
         demo_prefs=RecordingPrefs(SystemAudioMode.ON,MicMode.TEXT_ONLY,WebcamMode.FACE_RIG_ONLY)  # shows every badge kind
-        default_target='active_window' if action_format=='action-v2' else 'monitor'
+        default_target='active_window'
         try:self.prefs=RecordingPrefs.load(self.prefs_path,default_capture_target=default_target) if self.prefs_path else demo_prefs
         except (OSError,ValueError) as error:self.prefs=RecordingPrefs(capture_target=default_target);self.prefs_error=f'기록 설정 파일을 읽지 못해 기본값 사용: {error}'
         if self.game_name_override:
             self.prefs.remember_game_name(self.game_name_override);self.save_prefs()
-        self.state['target_kind']=self.prefs.capture_target if action_format=='action-v2' else 'monitor';self.state['tracking_mode']=self.prefs.capture_target
+        self.state['target_kind']=self.prefs.capture_target;self.state['tracking_mode']=self.prefs.capture_target
         actions={name:(lambda checked=False,n=name:self.action(n)) for name in ('record','pick','monitor','active_window','folder','power')}
-        self.menu=TrayMenu({**actions,'toggle':self.toggle_record,'settings':self.open_settings},window_capture=action_format=='action-v2')
+        self.menu=TrayMenu({**actions,'toggle':self.toggle_record,'settings':self.open_settings},window_capture=action_format==ACTION_WIRE_FORMAT)
         self.menu.selected.connect(lambda hwnd:self.action('select',hwnd));self.menu.aboutToShow.connect(self.refresh_menu_qr)
         # Left click toggles recording/save; right click opens the native context menu.
         self.tray=QSystemTrayIcon(tray_icon('idle'),self);self.tray.setContextMenu(self.menu)
@@ -290,7 +291,7 @@ class TrayApp(QObject):
         ok,ffmpeg=self.ffmpeg_status or (None,'확인 중…')
         motion='' if self.motion is None else f'{self.motion.motion_profile} · ±{self.motion.axis_range[0]:g} {self.motion.motion_unit}'
         return SettingsInfo(prefs_path=str(self.prefs_path) if self.prefs_path else None,prefs_error=self.prefs_error,output_dir=str(self.output_dir),
-            ffmpeg=ffmpeg,ffmpeg_ok=ok,ffmpeg_from_env='LEGAMER_FFMPEG' in os.environ,action_format=self.action_format,
+            ffmpeg=ffmpeg,ffmpeg_ok=ok,ffmpeg_from_env='LEGAMER_FFMPEG' in os.environ,
             capture=f'긴 변 {self.max_long_side} px' if self.max_long_side else '원본 크기',motion=motion,record_key_failed=self.record_key_failed(),
             cli_record_audio=self.cli_record_audio,auto_game_dir=self.state.get('auto_game_dir',True),game_name_override=self.game_name_override,feedback_keys=self.feedback_keys,
             failed_hotkeys=frozenset(self.hotkeys.errors if self.hotkeys else ()),
@@ -386,9 +387,9 @@ class TrayApp(QObject):
         if name in ('monitor','active_window','select') and self.state.get('active'):return
         if self.demo:
             if name=='pick':self.menu.set_windows([dict(hwnd=1,title='데모 창 · 실제 녹화 없음',pid=0)],self.state['target'])
-            elif name=='select':self.state.update(target=value,target_kind='window' if self.action_format=='action-v2' else 'monitor',tracking_mode='window',tracking_target=value,tracked_target_label=None)
+            elif name=='select':self.state.update(target=value,target_kind='window',tracking_mode='window',tracking_target=value,tracked_target_label=None)
             elif name=='monitor':self.state.update(target=None,target_kind='monitor',tracking_mode='monitor',tracking_target=None,tracked_target_label=None)
-            elif name=='active_window':self.state.update(target=None,target_kind='active_window' if self.action_format=='action-v2' else 'monitor',tracking_mode='active_window',tracking_target=None,tracked_target_label=None if self.action_format=='action-v2' else '추적 창 없음')
+            elif name=='active_window':self.state.update(target=None,target_kind='active_window',tracking_mode='active_window',tracking_target=None,tracked_target_label=None)
             elif name=='record':self.state.update(status='recording',active=True,emergency=False)
             elif name in ('save','cancel'):self.state.update(status='idle',active=False,emergency=False);self.inputs.clear();self.subtitle.clear()
             elif name=='stop':self.state.update(status='paused_focus',active=True,emergency=True);self.inputs.clear()

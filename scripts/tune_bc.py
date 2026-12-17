@@ -10,6 +10,7 @@ from legamer.dataset import EpisodeRecorder
 from legamer.dataset.window import LeGamerWindowDataset
 from legamer.envs.synthetic_ui import SyntheticUIEnv,OracleRelativePolicy
 from legamer.runtime.synthetic_rollout import rollout
+from eval_memory_ablation import first_action_loss
 
 
 def record(root,split,task,seed):
@@ -72,12 +73,12 @@ def main():
             for group in opt.param_groups:group['lr']=.001*min(1.,attempts/20)
             opt.zero_grad(set_to_none=True);torch.cuda.synchronize();start=time.perf_counter()
             with torch.amp.autocast('cuda',dtype=torch.float16):
+                sample['training_capabilities']=(True,)+(False,)*111
                 result=model.loss(sample);loss=result['loss']
                 if sample['action_loss_mask'][0]:
                     step=sample['target_steps'][0]
-                    aux=(F.cross_entropy(result['dx_logits'][:,0].float(),torch.tensor([step.dx],device='cuda'))+
-                         F.cross_entropy(result['dy_logits'][:,0].float(),torch.tensor([step.dy],device='cuda')))/2
-                    aux=aux+F.cross_entropy(result['channel_logits'][:,0,0].float(),torch.tensor([step.commands[0]],device='cuda'))
+                    state=model._state(sample['state'])
+                    aux=first_action_loss(model.action,result['central_hidden'],[state],[[step.dx,step.dy,step.commands[0]]])
                     loss=loss+aux
             if not torch.isfinite(loss):raise RuntimeError('nonfinite tune loss')
             scaler.scale(loss).backward();scaler.unscale_(opt)

@@ -5,12 +5,19 @@ from dataclasses import replace
 import json,os,subprocess,sys,threading,time
 from pathlib import Path
 import pytest
-from legamer.core.codec import ActionChunk,ActionStep,ActionState,CHANNELS,MOTION
+from legamer.core.action import ActionChunk, ActionStep, ActionState
+from legamer.core.action_registry import PHYSICAL_CHANNELS as CHANNELS
 from legamer.core.schema import ExecutionReceipt
 from legamer.capture.backend import WindowState
 from legamer.exec.driver import Win32SendInputDriver,RecordingFakeDriver,DryRunDriver,INPUT,MOUSEINPUT,KEYBDINPUT,TAG,client_to_absolute
 from legamer.exec.controller import SafeExecutionController,IntentBinding
 from legamer.exec.ledger import ReceiptLedger
+
+
+def _fixture_action_chunk(*args, **kwargs):
+    from legamer.core.action import ActionChunk as Chunk
+    kwargs.setdefault('capabilities', (True,) * 112)
+    return Chunk(*args, **kwargs)
 
 class Clock:
     ms=0
@@ -45,9 +52,9 @@ def setup_controller(*,driver=None,state=None,effect=None,lease=1000,ledger=None
     return controller,b,c,d
 
 def step(name='hold',channel='A',command=1,offset=0):
-    commands=[0]*63;commands[CHANNELS.index(channel)]=command
+    commands=[0]*112;commands[CHANNELS.index(channel)]=command
     return ActionStep(name,offset,commands=tuple(commands))
-def chunk(*steps,**kw):return ActionChunk(kw.pop('chunk_id','p'),tuple(steps),len(steps),**kw)
+def chunk(*steps,**kw):return _fixture_action_chunk(kw.pop('chunk_id','p'),tuple(steps),len(steps),**kw)
 
 
 def test_priority_stop_not_blocked_by_effect_or_encoder(tmp_path):
@@ -96,7 +103,7 @@ def test_forecast_skips_past_effects_but_preserves_pending_cleanup():
 
 
 def test_foreign_takeover_and_own_tag():
-    held=[False]*63;held[CHANNELS.index('B')]=True
+    held=[False]*112;held[CHANNELS.index('B')]=True
     ctl,b,c,d=setup_controller(state=ActionState(held=tuple(held),cursor_uv=(.25,.25)))
     try:
         assert ctl.submit(chunk(step(),step('later','C',1,100)));ctl.tick()
@@ -137,9 +144,11 @@ def test_lease_stale_and_preflight_zero_dispatch(kind):
         if kind=='expired':c.ms=1000
         elif kind=='extension':p=replace(p,lease_until_ms=1001)
         elif kind=='stale':p=replace(p,obs_id='old')
-        elif kind=='channel':ctl.core.allowed=(False,)*63
-        elif kind=='bounds':p=chunk(ActionStep('outside',0,dx=MOTION.quantize(256)))
-        elif kind=='profile':p=replace(p,profile='game_raw_counts')
+        elif kind=='channel':ctl.core.allowed=(False,)*112
+        elif kind=='bounds':p=chunk(ActionStep('outside',0,dx=(256)))
+        elif kind=='profile':
+            from legamer.core.action import MotionSpec
+            p=replace(p,profile='game_raw_counts',motion=MotionSpec('GAME_RAW_COUNTS','raw_count',coordinate_transform_id='raw-counts:test'))
         assert not ctl.submit(p) and not d.calls
         assert not any(r['status']=='executed' for r in ctl.ledger.rows)
         assert ctl.ledger.rows[-1]['accepted'] is False
@@ -157,7 +166,7 @@ def test_lease_expiry_releases_only_owned():
 def test_exception_and_close_cleanup():
     ctl,b,c,d=setup_controller(driver=RecordingFakeDriver(fail_once='move'))
     try:
-        s=step();s=replace(s,dx=MOTION.quantize(4));ctl.submit(chunk(s));assert not ctl.tick()
+        s=step();s=replace(s,dx=(4));ctl.submit(chunk(s));assert not ctl.tick()
         assert [x['kind'] for x in d.calls]==['down','up'] and not ctl.pending_cleanup
     finally:ctl.close()
     ctl,b,c,d=setup_controller();ctl.submit(chunk(step()));ctl.tick();ctl.close();assert not d.owned

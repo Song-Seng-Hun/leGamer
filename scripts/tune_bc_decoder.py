@@ -3,7 +3,7 @@ import os,sys,json,time
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-os.environ['LEGAMER_HNETS_SOURCE']=r'E:\dev\H-nets'
+os.environ.setdefault('LEGAMER_HNETS_SOURCE',r'E:\dev\H-nets')
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -11,6 +11,7 @@ from tune_bc import record,score
 from run_bc_pilot import emit,checkpoint_hash,evaluate
 from legamer.adapters.hnets import HNetBCPolicy,VisionHiTConfig
 from legamer.dataset.window import LeGamerWindowDataset
+from eval_memory_ablation import first_action_loss
 
 def main():
  out=Path(r'E:\dev\ml_proj\runs\legamer_step2_bc_tune\candidate_02');out.mkdir(exist_ok=False)
@@ -40,7 +41,7 @@ def main():
    selected=rows if all_rows else [rows[int(i)] for i in rng.choice(len(rows),size=min(16,len(rows)),replace=False)]
    hidden=torch.cat([r[0] for r in selected]);states=[r[1] for r in selected];target=torch.tensor([r[2] for r in selected],device='cuda')
    opt.zero_grad(set_to_none=True);z=m.action(hidden,states)
-   loss=(F.cross_entropy(z['dx_logits'][:,0],target[:,0])+F.cross_entropy(z['dy_logits'][:,0],target[:,1]))/2+F.cross_entropy(z['channel_logits'][:,0,0],target[:,2])
+   loss=first_action_loss(m.action,hidden,states,target)
    if not torch.isfinite(loss):raise RuntimeError('nonfinite decoder loss')
    loss.backward();grad=torch.nn.utils.clip_grad_norm_(m.action.decoder.parameters(),1.);opt.step();updates+=1
    if updates%40==0:emit(log,dict(event='train',updates=updates,loss=float(loss.detach()),grad=float(grad)))

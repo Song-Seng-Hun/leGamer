@@ -4,13 +4,20 @@ from dataclasses import replace
 import subprocess,sys
 import numpy as np
 import pytest
-from legamer.core.codec import ActionChunk,ActionStep,MOTION
+from legamer.core.action import ActionChunk, ActionStep
+from legamer.core.action_registry import PHYSICAL_CHANNELS as CHANNELS
 from legamer.runtime.chunk_runner import ChunkExecutionController,rollout_chunked,frame_mean_abs_diff
 from legamer.envs.synthetic_ui import SyntheticUIEnv
 
 
+def _fixture_action_chunk(*args, **kwargs):
+    from legamer.core.action import ActionChunk as Chunk
+    kwargs.setdefault('capabilities', (True,) * 112)
+    return Chunk(*args, **kwargs)
+
+
 def proposal(sample,*,commit_prefix=4,commands=None):
-    return ActionChunk('test',tuple(ActionStep(str(i),i*50,commands=commands or (0,)*63) for i in range(commit_prefix)),commit_prefix)
+    return _fixture_action_chunk('test',tuple(ActionStep(str(i),i*50,commands=commands or (0,) * len(CHANNELS)) for i in range(commit_prefix)),commit_prefix)
 
 
 def test_layer_isolation_and_normalized_image_difference():
@@ -95,9 +102,9 @@ def test_boundary_hook_reads_post_execution_state_and_manual_reset():
 
 def test_conflict_drops_tail_counts_only_executed_steps_and_releases_owned_hold():
     def predict(sample,*,commit_prefix):
-        commands=(1,)+(0,)*62
-        steps=tuple(ActionStep(str(i),i*50,commands=commands if i==0 else (3,)+(0,)*62) for i in range(commit_prefix))
-        return ActionChunk('conflict',steps,commit_prefix)
+        commands=(1,)+(0,) * (len(CHANNELS) - 1)
+        steps=tuple(ActionStep(str(i),i*50,commands=commands if i==0 else (3,)+(0,) * (len(CHANNELS) - 1)) for i in range(commit_prefix))
+        return _fixture_action_chunk('conflict',steps,commit_prefix)
     env=SyntheticUIEnv();result=rollout_chunked(env,predict,max_steps=4)
     assert result['rejected']>0 and result['stuck_holds']==0 and not env._left_down
     assert result['executed_steps']==4-result['rejected'] and result['brain_calls']>1
@@ -109,19 +116,19 @@ def test_exception_after_down_also_applies_final_cleanup():
     def bad(sample,**kw):
         calls.append(1)
         if len(calls)>1:raise RuntimeError('brain unavailable')
-        return proposal(sample,commit_prefix=1,commands=(1,)+(0,)*62)
+        return proposal(sample,commit_prefix=1,commands=(1,)+(0,) * (len(CHANNELS) - 1))
     with pytest.raises(RuntimeError,match='unavailable'):rollout_chunked(env,bad,max_steps=3,commit_prefix=1)
     assert not env._left_down
 
 
 def test_success_discards_tail_and_profile_clock_budgets():
     env=SyntheticUIEnv();target=env._target();env.cursor=target.center
-    def click(sample,**kw):return proposal(sample,commands=(3,)+(0,)*62,**kw)
+    def click(sample,**kw):return proposal(sample,commands=(3,)+(0,) * (len(CHANNELS) - 1),**kw)
     result=rollout_chunked(env,click,max_steps=12)
     assert result['success'] and result['executed_steps']==1 and result['brain_calls']==1 and result['stuck_holds']==0
     for k in (0,9,True):
         with pytest.raises(ValueError):ChunkExecutionController(proposal,commit_prefix=k)
-    def wrong_clock(sample,**kw):return ActionChunk('late',(ActionStep('0',0),ActionStep('1',100)),2)
+    def wrong_clock(sample,**kw):return _fixture_action_chunk('late',(ActionStep('0',0),ActionStep('1',100)),2)
     with pytest.raises(ValueError,match='offsets'):ChunkExecutionController(wrong_clock).next_step({})
     def wrong_profile(sample,**kw):return replace(proposal(sample,**kw),profile='game_raw_counts')
     with pytest.raises(ValueError,match='profile'):ChunkExecutionController(wrong_profile).next_step({})
@@ -131,10 +138,10 @@ def test_real_cpu_policy_chunk_prefix_compatibility_and_synthetic_rollout():
     import torch
     from legamer.adapters.rest import synthetic_demo_components
     from legamer.core.schema import FrameRecord
-    from legamer.core.codec import ActionState
+    from legamer.core.action import ActionState
     from legamer.dataset.window import ObservationAssembler
     actor=synthetic_demo_components()[0];actor.eval();env=SyntheticUIEnv();obs=env.observe();record=FrameRecord('frame','test','screen',0,0,0,obs.target_version)
-    sample=ObservationAssembler().assemble('test',0,[record],lambda fid:obs.image,goal_text=obs.goal_text,state=ActionState(supported=(True,)+(False,)*62,cursor_uv=obs.cursor_uv))
+    sample=ObservationAssembler().assemble('test',0,[record],lambda fid:obs.image,goal_text=obs.goal_text,state=ActionState(supported=(True,)+(False,)*111,cursor_uv=obs.cursor_uv))
     chunk=actor.predict_chunk(sample);assert chunk.profile==sample['state'].profile and len(chunk.steps)==chunk.commit_prefix==4 and all(s.offset_ms==i*50 for i,s in enumerate(chunk.steps))
     assert actor.last_timings['total']>=actor.last_timings['action']>=0
     actor.reset_memory('discontinuity');short=actor.predict_chunk(sample,commit_prefix=2);assert len(short.steps)==short.commit_prefix==2

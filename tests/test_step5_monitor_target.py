@@ -78,10 +78,10 @@ def test_target_label_follows_selection(app,tmp_path):
     from legamer.ui.app import TrayApp
     shell=TrayApp(tmp_path/'out',demo=True);shell.demo_timer.stop()
     try:
-        shell.action('save');assert shell.menu.windows.title()=='게임·오디오 창 추적: 최상단 창 (자동)'
+        shell.action('save');assert shell.menu.windows.title()=='녹화 대상: 왼쪽 모니터 전체'
         shell.action('pick');shell.menu.windows.actions()[3].trigger()
-        assert shell.state['target_kind']=='monitor' and shell.state['tracking_mode']=='window' and shell.menu.windows.title()=='게임·오디오 창 추적: 데모 창 · 실제 녹화 없음'
-        shell.menu.windows.actions()[0].trigger();assert shell.state['target_kind']=='monitor' and shell.menu.windows.title()=='게임·오디오 창 추적: 최상단 창 (자동)'
+        assert shell.state['target_kind']=='window' and shell.state['tracking_mode']=='window' and shell.menu.windows.title()=='녹화 대상: 데모 창 · 실제 녹화 없음'
+        shell.menu.windows.actions()[0].trigger();assert shell.state['target_kind']=='active_window' and shell.menu.windows.title()=='녹화 대상: 최상단 창 (자동)'
     finally:shell.cleanup()
 
 
@@ -103,14 +103,14 @@ def test_controller_records_leftmost_monitor_without_a_window(tmp_path):
     assert '"capture_target": "monitor"' in journal
 
 
-def test_monitor_removed_drops_and_selected_window_remains_metadata_only(tmp_path):
+def test_monitor_removed_drops_and_selected_window_records_client(tmp_path):
     from test_step3 import FakeBackend
     c=FakeClock();monitors=FakeMonitors(c);ctrl=SessionController(tmp_path,backend=FakeBackend(c),monitor_backend=monitors,clock_factory=lambda:c)
     ctrl.start();ctrl.poll();monitors.rows=[PRIMARY];c.t+=50_000_000;ctrl.poll()
     assert ctrl.status==TrayStatus.PAUSED_FOCUS and ctrl.session.drop_count==1
     ctrl.stop()
     ctrl.select_target(123);assert ctrl.target_kind=='window';c.t+=50_000_000;ctrl.start();ctrl.poll()
-    assert ctrl.session.hwnd==PRIMARY.handle and ctrl.snapshot()['tracking_pid']==42 and ctrl.status==TrayStatus.RECORDING
+    assert ctrl.session.hwnd==123 and ctrl.snapshot()['target_kind']=='window' and ctrl.status==TrayStatus.RECORDING
     with pytest.raises(RuntimeError):ctrl.select_monitor()
     ctrl.stop();ctrl.select_monitor();assert ctrl.target_kind=='monitor' and ctrl.target is None
 

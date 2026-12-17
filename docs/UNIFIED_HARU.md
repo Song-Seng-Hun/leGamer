@@ -1,6 +1,6 @@
 # Unified Haru policy
 
-New training CLI and HNetPolicyBackend default to architecture="unified_haru".
+The training CLI defaults to unified Platon. Select `--architecture unified_haru` for this policy.
 The HNetBCPolicy constructor/from_checkpoint retain architecture="legacy" by
 default for existing flat checkpoints and tests. This is explicit compatibility,
 not fallback after a failed unified load. Legacy consumers are existing learned
@@ -41,11 +41,11 @@ No text labels are fabricated from goals. Check loss.backward without stepping
 an optimizer when validating integration. All LM parameters remain frozen;
 Vision/prefix/action/goal/text adapters receive gradients through its operations.
 
-The training CLI exposes --architecture unified_haru (default) and --frame-stack
-1/4 (default4 in unified), plus independent --tick-stride-range. Old portable
-precision vision checkpoints require --architecture legacy; unified checkpoint
-keys/shapes differ. LM loading remains strict596/596; learned policy weights are
-loaded only against the explicitly selected architecture's exact non-LM keys.
+The training CLI offers `--architecture unified_platon` (default) and
+`--architecture unified_haru`, with four frames by default and independent
+`--tick-stride-range`. The legacy architecture is available through the Python
+constructor for matching checkpoints. LM loading is strict. Learned policy weights
+must match the selected architecture's checkpoint metadata and non-LM keys.
 
 Async HNetPolicyBackend exposes architecture, generate_talk and max_talk_bytes.
 The model process alone constructs and prewarms it. predict_chunk returns ready action before optional speech. The worker publishes

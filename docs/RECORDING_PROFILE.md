@@ -1,9 +1,9 @@
 # 녹화 전체 비용 측정
 
-현재 로컬 UI 데이터는 action-v2 / motion-range 768 형식이다. 이 데이터 폴더에 이어 녹화하려면 녹화기 종료 후 다음처럼 실행하고, 평소처럼 움직이는 게임을 약1분 녹화한 뒤 저장한다.
+현재 로컬 UI 데이터는 Action / motion-range 768 형식이다. 이 데이터 폴더에 이어 녹화하려면 녹화기 종료 후 다음처럼 실행하고, 평소처럼 움직이는 게임을 약1분 녹화한 뒤 저장한다.
 
 ```powershell
-& 'E:\dev\leGamer\.venv\Scripts\pythonw.exe' 'E:\dev\leGamer\scripts\legamer_tray.py' --action-format action-v2 --motion-range 768 --profile-recording
+& 'E:\dev\leGamer\.venv\Scripts\pythonw.exe' 'E:\dev\leGamer\scripts\legamer_tray.py' --motion-range 768 --profile-recording
 ```
 
 기존 트레이가 실행 중이면 단일 인스턴스 보호로 새 실행이 거절된다. 먼저 현재 녹화를 저장하고 트레이 메뉴에서 종료한다. 측정 실행도 기존 설정의 마이크·입력 수집 선택을 따른다. 새 녹화를 자동 시작하지 않는다.

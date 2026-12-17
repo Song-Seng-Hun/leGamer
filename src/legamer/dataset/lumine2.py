@@ -17,7 +17,9 @@ import subprocess
 import tarfile
 
 import numpy as np
-from ..core.codec import CHANNELS, RawEvent, compile_raw_events, ActionStep
+from ..core.action import ActionStep, MotionSpec, compile_continuous, encode_label
+from ..core.action_registry import ACTION_WIRE_FORMAT, PHYSICAL_CHANNELS as CHANNELS
+from ..core.codec import RawEvent
 from ..core.schema import RawInputEvent
 from ..core.episode_id import validate_episode_id
 from ..core.atomic_json import write_json_atomic
@@ -34,7 +36,8 @@ from .video_import import (
 )
 
 PROFILE = 'game_raw_counts'
-LABELER = 'lumine2-raw-v1'
+LABELER = 'lumine2-action'
+IMPORT_MOTION = MotionSpec('GAME_RAW_COUNTS', 'raw_count', (256., 256.), 'raw-counts:identity-v1')
 TICK = 50_000_000
 # Windows VK identities, independent of the local keyboard layout/Win32 hooks.
 VK = {**{ord(c): c for c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'},
@@ -44,6 +47,8 @@ VK = {**{ord(c): c for c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'},
       0x24:'Home', 0x23:'End', 0x21:'PageUp', 0x22:'PageDown',
       0xA0:'LShift', 0xA1:'RShift', 0xA2:'LCtrl', 0xA3:'RCtrl', 0xA4:'LAlt', 0xA5:'RAlt'}
 BUTTONS = {'Left':'LMB', 'Right':'RMB', 'Middle':'MMB'}
+OBSERVED_CHANNELS = frozenset(VK.values()) | frozenset(BUTTONS.values())
+IMPORT_MASK = tuple(channel in OBSERVED_CHANNELS for channel in CHANNELS)
 
 
 def read_events(path, *, content=None):
@@ -227,11 +232,11 @@ class _LumineSegment(_VideoSegment):
         # Terminal boundary frame is context/coverage only, never a fabricated idle label.
         rows = self.labels + [dict(tick_index=len(self.labels), decision_ns=len(self.labels)*TICK,
                                    held_before=list(self.end_held), input_state_known=True,
-                                   supported=[True]*63, loss_mask=False,
+                                   supported=list(IMPORT_MASK), loss_mask=False,
                                    unsupported_reason='terminal_boundary', action_json=None,
                                    raw_begin=len(self.raw), raw_stop=len(self.raw))]
         for row in rows:
-            row.update(episode_id=self.episode_id, labeler_version=LABELER,
+            row.update(episode_id=self.episode_id, labeler_version=LABELER, action_format=ACTION_WIRE_FORMAT,
                        frame_id=self.frames[row['tick_index']]['frame_id'])
         return rows
 
@@ -355,7 +360,7 @@ def _convert_clip(video, event_path, root, exe, provenance, segment_ticks, max_s
     verified_events = event_key is not None and timestamp_cache.event_validated(event_key)
     iterator = _validated_events(event_path, root.parent, ticks * TICK,
                                  content=event_content, verified=verified_events)
-    held = [False]*63; unknown = set(); cursor = None
+    held = [False]*len(CHANNELS); unknown = set(); cursor = None
     labels = []; segment = None; episodes = []; stats = dict(ticks=0, active=0, idle=0, masked=0, unmapped_vk_count=0, video_reuse_hits=0, video_verification_hits=0)
     def start(index):
         nonlocal segment, labels
@@ -462,15 +467,15 @@ def _convert_clip(video, event_path, root, exe, provenance, segment_ticks, max_s
                     if emitted_wheel: continue
                     value = max(-1,min(1,round(wheel/120))); emitted_wheel = True
                 compact.append(RawEvent(0, kind, channel, value))
-            compiled = compile_raw_events(compact, initial_held=tuple(before))
+            compiled = compile_continuous(compact, motion=IMPORT_MOTION, initial_held=tuple(before), observed_label_mask=IMPORT_MASK)
             if compiled.unsupported: reason = compiled.unsupported[0][1]
             step = compiled.steps[0] if compiled.steps else ActionStep(str(tick), 0)
             local_tick = tick % segment_ticks
             step = ActionStep(str(local_tick), local_tick*50, step.dx, step.dy, step.commands, step.wheel_y)
             labels.append(dict(tick_index=local_tick, decision_ns=local_tick*TICK, held_before=before,
-                               input_state_known=True, supported=[True]*63, loss_mask=reason is None,
+                               input_state_known=True, supported=list(IMPORT_MASK), loss_mask=reason is None,
                                unsupported_reason=reason, raw_begin=raw_begin, raw_stop=len(segment.raw) if segment else 0,
-                               action_json=json.dumps(asdict(step)) if reason is None else None))
+                               action_json=encode_label(step,motion=IMPORT_MOTION,observed_label_mask=IMPORT_MASK) if reason is None else None))
             stats['ticks'] += 1
             stats['masked' if reason else 'active' if is_active_action(step) else 'idle'] += 1
         if segment is not None:

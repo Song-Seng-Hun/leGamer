@@ -5,7 +5,7 @@ import json,os,subprocess,sys
 import pytest
 from legamer.capture.raw_input import RawInputObserver,RawHeader,RawMouse,RawKeyboard
 from legamer.capture.rust_raw_input import RawInputEventC,_load_native,parse_packet_native,event_value
-from legamer.core.native_channels import SCANS_V2
+from legamer.core.native_channels import PHYSICAL_SCAN_CODES
 from test_step3 import FakeClock,FakeBackend
 
 def packet(kind,value):
@@ -30,7 +30,7 @@ def test_no_native_load_on_import():
     assert p.returncode==0,p.stderr
     assert 'no load' in p.stdout
 
-@pytest.mark.parametrize('scan',sorted(set(SCANS_V2.values())))
+@pytest.mark.parametrize('scan',sorted(set(PHYSICAL_SCAN_CODES.values())))
 @pytest.mark.parametrize('up',[False,True])
 def test_keyboard_all_registry(lib,scan,up):
     ob,b,c=observer()

@@ -3,7 +3,7 @@ from pathlib import Path
 import sys,json,time,math,hashlib
 import numpy as np
 import torch
-REPO=Path(r'E:\dev\leGamer');sys.path.insert(0,str(REPO/'scripts'))
+REPO=Path(__file__).resolve().parents[1];sys.path.insert(0,str(REPO/'scripts'))
 import train_step9b4_retention as s
 t=s.t;ROOT=s.ROOT
 def main():

@@ -182,7 +182,7 @@ def test_waiting_intent_then_valid_window_without_monitor_fallback(tmp_path):
         assert capture_area(state,backend,ForbiddenMonitor()) is None
         backend.current=123;frames(ctrl,clock);state=ctrl.snapshot()
         assert state['status']=='recording' and state['target']==123 and state['target_pid']==42
-        assert state['tracked_window_title']=='Game A' and 'game-a' in state['tracked_target_label'] and len(clocks)==1
+        assert state['tracked_window_title']=='Game A' and state['active_game_name']=='game-a' and len(clocks)==1
         assert cues==['start']
     finally:finish(ctrl)
     assert cues==['start','stop']
@@ -219,7 +219,7 @@ def test_switch_keeps_mic_clock_and_rebinds_observer_and_game_audio(tmp_path,mon
     from legamer.capture.input_observer import BufferedInputObserver
     class Observer(BufferedInputObserver):
         def __init__(self,hwnd,backend,clock,**kw):
-            super().__init__(hwnd,backend,clock,state_reader=lambda:([False]*63,[True]*63))
+            super().__init__(hwnd,backend,clock,state_reader=lambda:([False]*112,[True]*112))
         def start(self):order.append(('open',self.hwnd))
         def close(self):
             if not self.closed:order.append(('close',self.hwnd))
@@ -242,7 +242,8 @@ def test_switch_keeps_mic_clock_and_rebinds_observer_and_game_audio(tmp_path,mon
     from legamer.dataset import list_episodes
     for folder in ('game-a','game-b'):
         ids=list_episodes(tmp_path/folder);assert ids
-        for eid in ids:assert (tmp_path/folder/'audio'/f'{eid}.micref').is_file() and (tmp_path/folder/'game_audio'/f'{eid}.flac').is_file()
+        for eid in ids:
+            assert (tmp_path/folder/'audio'/f'{eid}.micref').is_file() and (tmp_path/folder/'game_audio'/f'{eid}.flac').is_file(), ctrl.audio_finalize_errors
 
 
 def test_emergency_does_not_auto_resume_waiting_and_pref_is_opt_in(tmp_path):
@@ -298,7 +299,7 @@ def test_tray_choice_persists_and_worker_command_routes(tmp_path,monkeypatch):
     tray.apply_state(dict(tray.state,active=False,status='idle'))
     try:
         tray.menu.windows.actions()[0].trigger()
-        assert tray.state['target_kind']=='monitor' and tray.state['tracking_mode']=='active_window'
+        assert tray.state['target_kind']=='active_window' and tray.state['tracking_mode']=='active_window'
         assert RecordingPrefs.load(tray.prefs_path).capture_target=='active_window'
         assert '최상단 창 (자동)' in tray.menu.windows.title()
         # Active waiting intent disables changes exactly like an open capture.
@@ -387,7 +388,7 @@ def test_rebind_constructor_failure_keeps_mic_and_cleans_partial_observer(tmp_pa
     from legamer.capture.input_observer import BufferedInputObserver
     observers=[]
     def observer(hwnd,backend,clock,**kw):
-        obj=BufferedInputObserver(hwnd,backend,clock,state_reader=lambda:([False]*63,[True]*63));observers.append(obj);return obj
+        obj=BufferedInputObserver(hwnd,backend,clock,state_reader=lambda:([False]*112,[True]*112));observers.append(obj);return obj
     ctrl,clock,backend,cues,clocks=setup(tmp_path,record_audio=True,audio_source_factory=FakeAudioSource,capture_input=True,observer_factory=observer)
     try:
         backend.current=123;ctrl.select_active_window();ctrl.start();mic=ctrl.audio_sidecar;mic.pump();frames(ctrl,clock)

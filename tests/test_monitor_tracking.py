@@ -14,10 +14,9 @@ def setup(root,**kw):
         clock_factory=lambda:clock,auto_game_dir=True,**kw)
     return ctrl,clock,windows,monitor
 
-@pytest.mark.parametrize('tracking',['active_window','monitor'])
-def test_null_tracking_records_monitor(tmp_path,tracking):
+def test_null_tracking_records_monitor(tmp_path):
     ctrl,clock,win,monitor=setup(tmp_path)
-    getattr(ctrl,'select_'+tracking)() if tracking=='active_window' else ctrl.select_monitor()
+    ctrl.select_monitor()
     try:
         ctrl.start();frames(ctrl,clock);state=ctrl.snapshot()
         assert state['active'] and state['status']=='recording'
@@ -28,13 +27,13 @@ def test_null_tracking_records_monitor(tmp_path,tracking):
 
 def test_selected_background_window_follows_foreground_metadata(tmp_path):
     ctrl,clock,win,monitor=setup(tmp_path)
-    win.current=456;ctrl.select_target(123)
+    win.current=456;ctrl.select_monitor()
     try:
         ctrl.start();frames(ctrl,clock)
         assert ctrl.snapshot()['tracking_pid']==84
         assert ctrl.session.backend is monitor and ctrl.session.hwnd==11
         assert ctrl.feedback_root==tmp_path/'game-b'
-        assert ctrl.target==123
+        assert ctrl.target is None
         win.current=123
         ctrl.poll();clock.t+=400_000_000;ctrl.poll()
         assert ctrl.snapshot()['tracking_pid']==42
@@ -104,20 +103,21 @@ def test_unavailable_selection_records_with_topmost_or_monitor(tmp_path, unavail
         ctrl.start();frames(ctrl,clock)
         state=ctrl.snapshot()
         assert state['status']=='recording' and not state['error']
+        assert '모니터 전체 녹화 중' in state['notice']
         assert state['tracking_pid']==(84 if fallback else None)
         assert ctrl.feedback_root.name==('game-b' if fallback else 'monitor_capture')
         assert ctrl.target==123 and ctrl.session.backend is monitor and monitor.captures==2
     finally:finish(ctrl)
 
 
-def test_window_closed_before_picker_selection_starts_monitor(tmp_path):
+def test_window_closed_before_picker_selection_waits_for_active_window(tmp_path):
     ctrl,clock,win,monitor=setup(tmp_path)
     win.rows[123]=replace(win.rows[123],valid=False)
     ctrl.select_target(123)
     try:
         ctrl.start();frames(ctrl,clock)
-        assert ctrl.snapshot()['status']=='recording' and ctrl.target is None
-        assert ctrl.session.backend is monitor and ctrl.feedback_root.name=='monitor_capture'
+        assert ctrl.snapshot()['status']=='paused_focus' and ctrl.target is None
+        assert ctrl.session is None and monitor.captures == 0
     finally:finish(ctrl)
 
 
@@ -286,7 +286,7 @@ def test_foreground_on_other_monitor_cannot_name_recording(tmp_path,captured_mon
     ctrl,clock,win,monitor=setup(tmp_path)
     win.rows[456]=replace(win.rows[456],origin_x=50)
     win.current=456
-    ctrl.select_target(456)
+    ctrl.select_monitor()
     requested=[]
     def topmost(*,monitor_rect):
         requested.append(monitor_rect)

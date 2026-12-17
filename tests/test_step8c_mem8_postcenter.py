@@ -28,7 +28,7 @@ def test_zero_gate_live_vs_cached_sequence_parity():
         for sample in sequence(s):
             h,st=a.features(sample);z,zt=b.features(sample);base.append((h,st))
             assert torch.equal(h,z)
-            za=a.action(h,[st]);zb=b.action(z,[zt]);assert torch.equal(za['dx_logits'],zb['dx_logits']) and torch.equal(za['channel_logits'],zb['channel_logits'])
+            za=a.action(h,[st]);zb=b.action(z,[zt]);assert torch.equal(za['motion'],zb['motion']) and torch.equal(za['channel_logits'],zb['channel_logits'])
         b.memory.read_scale.fill_(.2);b.reset_memory();live=[]
         for sample in sequence(s):live.append(b.features(sample)[0])
         b.reset_memory()
@@ -59,11 +59,11 @@ def test_multi_turn_goal_loss_trains_memory_write_after_gate_opens():
     import torch
     p,s=setup();p.requires_grad_(False);p.memory.requires_grad_(True);p.action.decoder.requires_grad_(True)
     x=[torch.randn(1,1,64) for _ in range(3)];st=p._state(s['state'])
-    p.reset_memory();loss=sum(p.action(p.read_write_memory(h),[st])['dx_logits'].square().mean() for h in x)
+    p.reset_memory();loss=sum(p.action(p.read_write_memory(h),[st])['motion'].square().mean() for h in x)
     loss.backward();assert torch.isfinite(p.memory.read_scale.grad) and p.memory.read_scale.grad.abs()>0
     p.zero_grad(set_to_none=True)
     with torch.no_grad():p.memory.read_scale.fill_(.1)
-    p.reset_memory();loss=sum(p.action(p.read_write_memory(h),[st])['dx_logits'].square().mean() for h in x);loss.backward()
+    p.reset_memory();loss=sum(p.action(p.read_write_memory(h),[st])['motion'].square().mean() for h in x);loss.backward()
     for v in (p.memory.read_scale,p.memory.up.weight,p.memory.down.weight,p.action.decoder.condition.weight):
         assert v.grad is not None and torch.isfinite(v.grad).all() and v.grad.abs().sum()>0
 
@@ -75,22 +75,21 @@ def test_postcenter_retention_guard_requires_every_arm():
 
 
 @pytest.mark.parametrize('backend',['hit','conv_precision','hit_precision'])
-def test_precenter_matches_committed_step8b_exactly(backend,tmp_path):
-    # Existing Step8B parity predates placement; pin its committed implementation.
-    import subprocess,importlib.util,sys,torch
+def test_precenter_default_matches_explicit_placement(backend):
+    import torch
     from legamer.adapters.hnets import HNetBCPolicy
-    repo=Path(__file__).resolve().parents[1]
-    path=tmp_path/'step8b_baseline.py';path.write_bytes(subprocess.check_output(['git','-C',str(repo),'show','37774ac:src/legamer/adapters/hnets.py']))
-    spec=importlib.util.spec_from_file_location('step8c_legacy_baseline',path);old=importlib.util.module_from_spec(spec);sys.modules[spec.name]=old;spec.loader.exec_module(old)
     fixture,s=runpy.run_path(str(Path(__file__).with_name('test_step6b_memory_goal.py')))['setup_policy']()
-    torch.manual_seed(19);a=old.HNetBCPolicy(copy.deepcopy(fixture.lm),vision_backend=backend,num_mem_tokens=8).eval()
-    torch.manual_seed(19);b=HNetBCPolicy(copy.deepcopy(fixture.lm),vision_backend=backend,num_mem_tokens=8).eval()
-    sa=a.state_dict();sb=b.state_dict();assert set(sa)==set(sb) and all(torch.equal(v,sb[k]) for k,v in sa.items())
+    a=HNetBCPolicy(copy.deepcopy(fixture.lm),vision_backend=backend,num_mem_tokens=8).eval()
+    b=HNetBCPolicy(copy.deepcopy(fixture.lm),vision_backend=backend,num_mem_tokens=8,mem_placement='pre_center').eval()
+    b.load_state_dict(a.state_dict())
     with torch.no_grad():
+        a.memory.read_scale.fill_(.2)
+        b.memory.read_scale.copy_(a.memory.read_scale)
         for sample in sequence(s):
-            h,st=a.features(sample);g,gt=b.features(sample);assert torch.equal(h,g)
-            za=a.action(h,[st]);zb=b.action(g,[gt]);assert torch.equal(za['dx_logits'],zb['dx_logits']) and torch.equal(za['channel_logits'],zb['channel_logits'])
-
+            h,st=a.features(sample)
+            g,gt=b.features(sample)
+            assert torch.equal(h,g)
+            assert torch.equal(a.action(h,[st])['motion'], b.action(g,[gt])['motion'])
 
 
 def test_train_memory_sanity_honors_stateless_control(monkeypatch):

@@ -62,8 +62,25 @@ def test_gated_rollout_replay_and_rejected_cleanup(tmp_path):
     for eid in result['episode_ids']:
         replay=ReplayEnv(accepted,eid);assert replay.validate()['frames_valid'] and replay.source_kind=='teacher_adapter'
         provenance=json.loads(replay.marker['teacher_json']);assert provenance['episode_return']>=1
-        rows=pq.read_table(accepted/'signals'/f'{eid}.parquet').to_pylist();assert all(r['labeler_version']=='teacher-adapter-v1' for r in rows)
+        rows=pq.read_table(accepted/'signals'/f'{eid}.parquet').to_pylist();assert all(r['labeler_version']=='teacher-action' for r in rows)
         moves=[r for r in replay.raw if r.kind=='move'];assert len(moves)>1 and all(np.hypot(*r.value)<=32+1e-9 for r in moves)
+    from legamer.dataset.recorder import digest, write_table
+    from legamer.dataset.window import LeGamerWindowDataset
+
+    eid = result['episode_ids'][0]
+    signals = accepted/'signals'/f'{eid}.parquet'
+    rows = pq.read_table(signals).to_pylist()
+    rows[0]['labeler_version'] = 'foreign-labeler'
+    write_table(signals, rows)
+    marker_path = accepted/'meta/episodes'/f'{eid}.parquet'
+    marker, = pq.read_table(marker_path).to_pylist()
+    checksums = json.loads(marker['assets_json'])
+    checksums[f'signals/{eid}.parquet'] = digest(signals)
+    marker['assets_json'] = json.dumps(checksums)
+    write_table(marker_path, [marker])
+    with pytest.raises(ValueError, match='invalid teacher label contract'):
+        LeGamerWindowDataset(accepted, split='train')
+
     rejected=tmp_path/'rejected'
     failed=rollout_teacher_to_dataset(SyntheticUIEnv,visible_teacher,adapter,rejected,episodes=2,min_return=2.,max_actions=4,seed=11)
     assert failed['committed']==0 and failed['rejected']==2 and not list_episodes(rejected)
@@ -154,7 +171,7 @@ def test_specialist_rl_checkpoint_distill_and_universal_bc(tmp_path, monkeypatch
     result=rollout_teacher_to_dataset(lambda:SyntheticUIDiscreteEnv(max_actions=2),lambda obs,space:loaded.act(obs.image,deterministic=True)[0],adapter,dataset,episodes=1,min_return=None,max_actions=2,teacher_name='trained-smoke')
     assert result['committed']==1 and ReplayEnv(dataset,result['episode_ids'][0]).validate()['frames_valid']
     setup=runpy.run_path(str(Path(__file__).with_name('test_step6b_memory_goal.py')))['setup_policy'];base,_=setup();universal=HNetBCPolicy(base.lm,max_center_tokens=32)
-    mix=MixedGameTrainer(universal,{'teacher':dataset},keep_idle_ratio=1.,drop_prob=0.,recon_weight=.1)
+    mix=MixedGameTrainer(universal,{'teacher':dataset},keep_idle_ratio=1.,drop_prob=0.,recon_weight=.1,training_capabilities=(True,)*112)
     assert np.isfinite(mix.train_step()['loss'])
     assert not hasattr(universal,'action_space') and not any('specialist' in n for n,_ in universal.named_parameters())
 

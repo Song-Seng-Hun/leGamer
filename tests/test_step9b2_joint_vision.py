@@ -46,5 +46,11 @@ def test_wide_training_factory_covers_reference_combinations_and_excludes_labels
         assert sample['images'].shape==(4,3,432,768)
         assert all(0<=float(v)<=1 for v in uv)
         assert not {'target_uv','bbox','labels','target'} & sample.keys()
-        assert 0<=target.dx<=32 and 0<=target.dy<=32
+        import numpy as np
+        extent = np.array([767,431])
+        delta = (uv - sample['state'].cursor_uv) * extent
+        if target.commands[0] == 3:
+            assert (target.dx, target.dy) == (0., 0.)
+        else:
+            np.testing.assert_allclose((target.dx,target.dy),delta,atol=4e-5,rtol=0)
     with pytest.raises(ValueError,match='never opens heldout'):wide_case(0,split='dev')

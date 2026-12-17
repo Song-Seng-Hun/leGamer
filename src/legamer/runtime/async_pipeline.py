@@ -3,6 +3,7 @@
 No model, torch, capture API or input driver is loaded by importing this module.
 Factories are constructed inside their owning child. CLI config is host-owned.
 """
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from collections import deque
 from dataclasses import dataclass,field,asdict,replace
 import ctypes as C,os
@@ -14,8 +15,8 @@ import numpy as np
 from ..core.frame_stack import RecentFrameStack,FRAME_PERIOD_NS,resize_frame
 from ..core.action_timing import LatencyReplay, OBSERVATION_DEADMAN_MS, resolve_plan_lead_ms
 from ..core.runtime_tuning import runtime_tuning
-from ..core.action_v2 import button_state_stamp, client_pixel_position
-from ..core.codec import ActionState,ActionChunk,chunk_json_value,chunk_from_json_value,decode_chunk
+from ..core.action import button_state_stamp, client_pixel_position
+from ..core.codec import _ActionChunkFields,chunk_json_value,chunk_from_json_value,decode_chunk
 from .chunk_runner import plan_phase
 from ..core.vision_geometry import CANVAS_HW
 
@@ -305,11 +306,10 @@ def _actuator_snapshot(backend):
     from ..core.deployment import ActuatorSnapshot
     read_motion = getattr(backend, 'state_and_motion_carry', None)
     state, carry = read_motion() if read_motion is not None else (backend.state(), None)
-    now=time.monotonic_ns();step=None
-    if getattr(state,'action_format','action-v1')=='action-v2':
-        read=getattr(backend,'confirmed_step',None)
-        step=read(now) if read is not None else None
-        state=replace(state,last_executed=(step.dx,step.dy,step.wheel_y) if step is not None else (0.,0.,0.))
+    now=time.monotonic_ns()
+    read=getattr(backend,'confirmed_step',None)
+    step=read(now) if read is not None else None
+    state=replace(state,last_executed=(step.dx,step.dy,step.wheel_y) if step is not None else (0.,0.,0.))
     return ActuatorSnapshot(state,now,state.cursor_position_valid or state.profile=='game_raw_counts',step,carry)
 
 def _publish_state(slot,snapshot):
@@ -336,7 +336,7 @@ def _validate_actuator_state(snapshot, deployment, *, expected_format=None, max_
         raise ValueError('initial actuator state invalid' if warming_up else 'actuator state invalid')
     started = None if warming_up else time.monotonic_ns()
     state = snapshot.state
-    action_format = getattr(state, 'action_format', 'action-v1')
+    action_format = getattr(state, 'action_format', None)
     if expected_format is not None and action_format != expected_format:
         raise ValueError('initial actuator typed format mismatch')
     if deployment is not None:
@@ -461,7 +461,7 @@ def _model_loop(backend,config,slots,stop,ready,events,counters):
                   started_ns=started, produced_ns=produced,
                   previous_frame_seq=previous_frame_seq, previous_busy_ns=previous_busy_ns)
         else:
-            if not isinstance(proposal, ActionChunk):
+            if not isinstance(proposal, _ActionChunkFields):
                 raise ValueError('policy must return ActionChunk')
             observed_buttons = None
             observed_motion = None
@@ -576,7 +576,7 @@ def _actuator_loop(backend,config,slots,stop,ready,events,counters):
         snapshot=_actuator_snapshot(backend)
         if now>=next_hud_ns:
             state=snapshot.state
-            _emit(events,'actuator','snapshot',held=list(state.held),motion=list(state.last_executed[:2]),sampled_ns=snapshot.sampled_ns,action_format=getattr(state,'action_format','action-v1'))
+            _emit(events,'actuator','snapshot',held=list(state.held),motion=list(state.last_executed[:2]),sampled_ns=snapshot.sampled_ns,action_format=state.action_format)
             next_hud_ns=now+config.period_ns
         _publish_state(states,snapshot)
         stop.wait(.003)
@@ -652,8 +652,8 @@ class AsyncPipeline:
             artifact=policy.kwargs.get('policy_checkpoint')
             if not artifact or not Path(artifact).is_file():raise ValueError('armed runtime requires learned policy_checkpoint')
         if contract is not None:
-            if policy.kwargs.get('action_format','action-v1')!=contract.action_format or policy.kwargs.get('action_profile','ui_client_px')!=contract.action_profile:raise ValueError('policy/deployment format/profile mismatch')
-            from ..core.action_v2 import MotionSpec, motion_config_kwargs
+            if policy.kwargs.get('action_format',ACTION_WIRE_FORMAT)!=contract.action_format or policy.kwargs.get('action_profile','ui_client_px')!=contract.action_profile:raise ValueError('policy/deployment format/profile mismatch')
+            from ..core.action import MotionSpec, motion_config_kwargs
             motion = policy.kwargs.get('motion')
             if motion is not None and MotionSpec(**motion_config_kwargs(motion)) != contract.motion:
                 raise ValueError('policy/deployment MotionSpec mismatch')

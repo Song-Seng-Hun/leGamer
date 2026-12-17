@@ -17,7 +17,7 @@ def setup(mem=0):
 def test_hit_packet_grid_gradient_and_goal_image_sensitivity():
     import torch
     p,s=setup();packets=[];hook=p.vision.register_forward_hook(lambda m,a,z:packets.append(z))
-    p.train();h,st=p.features(s);z=p.action(h,[st])['dx_logits'][:,0];z.square().mean().backward()
+    p.train();h,st=p.features(s);z=p.action(h,[st])['motion'][:,0];z.square().mean().backward()
     assert packets[0].tokens.shape==(1,4,64) and packets[0].attn_weights.shape[-1]==256
     assert sum(v.numel() for v in p.vision.priors.parameters())==57
     for v in [p.vision.encoder.patch_embed.proj.weight,next(p.vision.encoder.lv1_stage.parameters()),p.vision.priors.project.weight,p.vision.priors.sobel.weight,p.vision.film.affine.weight]:
@@ -25,9 +25,9 @@ def test_hit_packet_grid_gradient_and_goal_image_sensitivity():
     assert not any(v.grad is not None for v in p.lm.parameters())
     hook.remove();p.eval()
     with torch.no_grad():
-        p.reset_memory();a=p.action(*_features(p,s))['dx_logits'][:,0]
-        p.reset_memory();b=p.action(*_features(p,dict(s,images=np.zeros_like(s['images']))))['dx_logits'][:,0]
-        p.reset_memory();c=p.action(*_features(p,dict(s,goal_text='Click blue.')))['dx_logits'][:,0]
+        p.reset_memory();a=p.action(*_features(p,s))['motion'][:,0]
+        p.reset_memory();b=p.action(*_features(p,dict(s,images=np.zeros_like(s['images']))))['motion'][:,0]
+        p.reset_memory();c=p.action(*_features(p,dict(s,goal_text='Click blue.')))['motion'][:,0]
     assert (a-b).abs().max()>1e-6 and (a-c).abs().max()>1e-6
 
 

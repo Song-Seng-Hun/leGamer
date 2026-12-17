@@ -22,10 +22,10 @@ def make_policy():
 
 def sample():
     from test_unified_haru import sample as old
-    from legamer.core.action_v2 import ActionStateV2,ActionStepV2,MotionSpec
-    s=old();s['state']=ActionStateV2()
+    from legamer.core.action import ActionState,ActionStep,MotionSpec
+    s=old();s['state']=ActionState()
     s.update(action_format='action-v2',ownership_observed=False,motion=MotionSpec(),
-        target_steps=tuple(ActionStepV2(str(i),i*50,5.,.3) for i in range(4)),
+        target_steps=tuple(ActionStep(str(i),i*50,5.,.3) for i in range(4)),
         action_loss_mask=np.ones(4,dtype=bool),channel_label_mask=((True,)*112,)*4)
     s['training_capabilities']=(True,)*112 # declared fake deployment, not recorder capabilities
     return s
@@ -35,7 +35,7 @@ def test_real_unified_v2_one_center_shared_context_and_observation_loss():
     import torch
     p=make_policy();s=sample()
     import hnets.multimodal_session as owned
-    from legamer.core.action_v2 import ActionStateV2
+    from legamer.core.action import ActionState
     with patch.object(owned,'_stream_center',wraps=owned._stream_center) as center:
         out=p.loss(s)
     out['loss'].backward()
@@ -44,10 +44,9 @@ def test_real_unified_v2_one_center_shared_context_and_observation_loss():
     assert p.action.decoder.residual_head.weight.grad.abs().sum()>0
     assert p.vision.patch_embed.proj.weight.grad.abs().sum()>0 and p.goal_projection.weight.grad.abs().sum()>0
     assert all(x.grad is None for x in p.lm.parameters())
-    from legamer.core.codec import ActionState
-    with pytest.raises(ValueError,match='format mismatch'):p._state(ActionState())
-    from test_unified_haru import policy
-    with pytest.raises(ValueError,match='format mismatch'):policy()._state(ActionStateV2())
+    with pytest.raises(ValueError,match='requires Action state'):
+        p._state(object())
+
 
 
 def test_production_backend_v2_typed_ipc_and_actual_carry(monkeypatch):
@@ -55,8 +54,8 @@ def test_production_backend_v2_typed_ipc_and_actual_carry(monkeypatch):
     from legamer.adapters.hnets import HNetBCPolicy
     from legamer.runtime.async_backends import HNetPolicyBackend,SafeActuatorBackend
     from legamer.core.codec import encode_chunk,decode_chunk
-    from legamer.core.action_v2 import ActionChunkV2,ActionStepV2
-    from test_action_v2_execution import setup
+    from legamer.core.action import ActionChunk,ActionStep
+    from test_action_execution import setup
     p=make_policy().eval();s=sample()
     with torch.no_grad():
         d=p.action.decoder;d.xy_head.weight.zero_();d.xy_head.bias.fill_(-20);d.xy_head.bias[40]=20
@@ -67,8 +66,8 @@ def test_production_backend_v2_typed_ipc_and_actual_carry(monkeypatch):
     monkeypatch.setattr(HNetBCPolicy,'from_checkpoint',classmethod(load))
     backend=HNetPolicyBackend('read-only-boundary',device='cpu',action_format='action-v2')
     backend.prewarm(s);chunk=backend.predict_chunk(s,commit_prefix=1)
-    assert calls[0]['action_format']=='action-v2' and type(chunk) is ActionChunkV2
-    assert type(chunk.steps[0]) is ActionStepV2 and chunk.steps[0].dx==5. and chunk.steps[0].dy==pytest.approx(.3)
+    assert calls[0]['action_format']=='action-v2' and type(chunk) is ActionChunk
+    assert type(chunk.steps[0]) is ActionStep and chunk.steps[0].dx==5. and chunk.steps[0].dy==pytest.approx(.3)
     decoded=decode_chunk(encode_chunk(chunk));assert decoded==chunk
     c,b,t,d,m=setup()
     try:
@@ -81,12 +80,12 @@ def test_production_backend_v2_typed_ipc_and_actual_carry(monkeypatch):
 
 def test_explicit_fps_policy_preserves_signed_profile_and_requires_manifest():
     from legamer.adapters.hnets import HNetBCPolicy
-    from legamer.core.action_v2 import ActionStateV2,MotionSpec
+    from legamer.core.action import ActionState,MotionSpec
     p=make_policy()
-    with pytest.raises(ValueError,match='explicit raw-count'):HNetBCPolicy(p.lm,architecture='unified_haru',vision_cfg=p.vision.cfg,action_format='action-v2',action_profile='game_raw_counts')
+    with pytest.raises(ValueError,match='explicit MotionSpec'):HNetBCPolicy(p.lm,architecture='unified_haru',vision_cfg=p.vision.cfg,action_format='action-v2',action_profile='game_raw_counts')
     motion=MotionSpec('GAME_RAW_COUNTS','raw_count',coordinate_transform_id='raw-counts:fake')
     fps=HNetBCPolicy(p.lm,architecture='unified_haru',vision_cfg=p.vision.cfg,action_format='action-v2',action_profile='game_raw_counts',motion=motion)
-    state=fps._state(ActionStateV2(profile='game_raw_counts',cursor_position_valid=False))
+    state=fps._state(ActionState(profile='game_raw_counts',cursor_position_valid=False))
     assert state.profile=='game_raw_counts' and not state.cursor_position_valid
     import torch
     fps.eval()
@@ -96,7 +95,7 @@ def test_explicit_fps_policy_preserves_signed_profile_and_requires_manifest():
         decoded=fps.session.step_parallel(packet,state,fps.session.stamp(0),action_motion=fps.motion)
     assert decoded['hidden'].shape==(1,33,64)
     assert decoded['action']['chunks'][0].motion.motion_profile=='GAME_RAW_COUNTS'
-    s=sample();s['state']=ActionStateV2()
+    s=sample();s['state']=ActionState()
     del s['training_capabilities']
     with pytest.raises(ValueError,match='independent deployment'):p.loss(s)
 
@@ -107,7 +106,7 @@ def test_explicit_fps_policy_preserves_signed_profile_and_requires_manifest():
     {'motion_profile':'GAME_RAW_COUNTS','motion_unit':'raw_count','coordinate_transform_id':'raw-counts:test'},
 ])
 def test_motion_rejected_before_session_mutation(motion_change):
-    from legamer.core.action_v2 import MotionSpec
+    from legamer.core.action import MotionSpec
     p=make_policy();s=sample();before=(p.session.revision,p.session.center_state,p.reset_count)
     s['motion']=replace(MotionSpec(),**motion_change)
     with pytest.raises(ValueError,match='MotionSpec mismatch'):p.loss(s)
@@ -123,9 +122,9 @@ def test_v2_checkpoint_envelope_roundtrip_cross_format_and_motion(tmp_path):
     restored=make_policy();restored.load_policy_checkpoint(torch.load(file,weights_only=True))
     assert restored.training_capabilities==p.training_capabilities
     assert all(torch.equal(v,restored.learned_state_dict()[k]) for k,v in p.learned_state_dict().items())
-    old=policy();raw=old.checkpoint_payload();old.load_policy_checkpoint(raw)
-    with pytest.raises(ValueError,match='v1 raw'):old.load_policy_checkpoint(payload)
-    with pytest.raises(ValueError,match='v2 policy checkpoint envelope'):p.load_policy_checkpoint(raw)
+    raw=p.learned_state_dict()
+    with pytest.raises(ValueError,match='policy checkpoint envelope'):
+        p.load_policy_checkpoint(raw)
     changed=dict(payload,metadata=dict(payload['metadata'],motion=dict(payload['metadata']['motion'],coordinate_transform_id='client-physical:wrong')))
     before=p.session.revision
     with pytest.raises(ValueError,match='MotionSpec'):p.load_policy_checkpoint(changed)
@@ -133,15 +132,13 @@ def test_v2_checkpoint_envelope_roundtrip_cross_format_and_motion(tmp_path):
     from legamer.adapters.dialogue_trainer import load_joint_checkpoint
     joint=tmp_path/'joint.pt';torch.save(dict(format='legamer-joint-dialogue-v1',learned=raw),joint)
     with pytest.raises(ValueError,match='action format'):load_joint_checkpoint(p,joint)
-    from legamer.adapters.rl_finetune import finetune_bc_policy_rl
-    with pytest.raises(ValueError,match='v2 RL actor score'):finetune_bc_policy_rl(p,tmp_path,out_dir=tmp_path/'unsupported')
 
 
-@pytest.mark.parametrize('mode',['v1','haru-v2','platon'])
+@pytest.mark.parametrize('mode',['haru-default','haru-explicit','platon'])
 def test_checkpoint_tensors_are_validated_before_any_weights_are_loaded(mode):
     import torch
 
-    if mode=='v1':
+    if mode=='haru-default':
         from test_unified_haru import policy as factory
     elif mode=='platon':
         from test_align3 import make_policy as factory
@@ -165,8 +162,7 @@ def test_checkpoint_tensors_are_validated_before_any_weights_are_loaded(mode):
         dict(changed,**{target:torch.full_like(tensors[target],float('nan'))}),
     ]
     wrong_dtype=dict(changed,**{target:tensors[target].double()})
-    if mode!='v1':
-        bad.append(wrong_dtype)
+    bad.append(wrong_dtype)
     for weights in bad:
         with pytest.raises(ValueError,match='checkpoint .*mismatch'):
             policy.load_policy_checkpoint(policy.checkpoint_payload(weights))
@@ -174,7 +170,7 @@ def test_checkpoint_tensors_are_validated_before_any_weights_are_loaded(mode):
         assert torch.equal(next(policy.lm.parameters()),old_lm)
         assert policy.reset_count==reset_count
 
-    policy.load_policy_checkpoint(policy.checkpoint_payload(wrong_dtype if mode=='v1' else changed))
+    policy.load_policy_checkpoint(policy.checkpoint_payload(changed))
     assert torch.equal(policy.state_dict()[first],old_first+1)
     assert torch.equal(next(policy.lm.parameters()),old_lm)
     assert policy.reset_count>reset_count
@@ -185,7 +181,7 @@ def test_record_to_mixed_trainer_v2_observation_caps_stay_separate(tmp_path):
     from legamer.capture.input_observer import BufferedInputObserver
     from legamer.adapters.trainer import MixedGameTrainer
     from legamer.dataset.mixed import filter_idle_ticks,is_active_action
-    from legamer.core.action_v2 import ActionStepV2
+    from legamer.core.action import ActionStep
     from test_step3 import FakeClock,FakeBackend
     clock=FakeClock();backend=FakeBackend(clock)
     observer=BufferedInputObserver(123,backend,clock,state_reader=lambda:([False]*112,[True]*112),action_format='action-v2')
@@ -203,12 +199,12 @@ def test_record_to_mixed_trainer_v2_observation_caps_stay_separate(tmp_path):
     s['training_capabilities']=trainer.training_capabilities
     out=p.loss(s);out['loss'].backward()
     assert out['observed_targets']>0 and p.action.decoder.channel_head.weight.grad.abs().sum()>0
-    assert not is_active_action(ActionStepV2('idle',0))
+    assert not is_active_action(ActionStep('idle',0))
     import torch
     checkpoint=trainer.save_checkpoint(tmp_path/'v2-policy.pt')
     assert torch.load(checkpoint,weights_only=True)['format']=='legamer-policy-v2'
     from legamer.adapters.hnets import HNetBCPolicy
-    from legamer.core.action_v2 import MotionSpec
+    from legamer.core.action import MotionSpec
     other=HNetBCPolicy(p.lm,architecture='unified_haru',vision_cfg=p.vision.cfg,action_format='action-v2',motion=MotionSpec(coordinate_transform_id='client-physical:other'))
     with pytest.raises(ValueError,match='dataset/policy MotionSpec'):MixedGameTrainer(other,tmp_path,training_capabilities=(True,)*112)
     with pytest.raises(ValueError,match='fixed.*axis range'):HNetBCPolicy(p.lm,architecture='unified_haru',vision_cfg=p.vision.cfg,action_format='action-v2',motion=MotionSpec(axis_range=(128.,256.)))

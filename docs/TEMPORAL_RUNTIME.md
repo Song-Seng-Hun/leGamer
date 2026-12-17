@@ -30,7 +30,7 @@ samples model decision intervals50-150ms while clip positions stay50ms apart.
 state.dt measures the selected decision interval. Action labels remain
 consecutive50ms horizon steps. Existing mixed-game weighting is retained. The
 trainer forwards these options to every game dataset and rejects policy/stack
-mismatch. For temporal Action V2 live recordings, training reconstructs the
+mismatch. For temporal Action live recordings, training reconstructs the
 last clip the capture process could have published at the label time. The
 50 ms label grid and target actions retain their original timestamps.
 

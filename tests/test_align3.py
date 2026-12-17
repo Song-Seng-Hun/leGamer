@@ -3,12 +3,12 @@ from dataclasses import replace
 import copy,json,time
 import numpy as np
 import pytest
-from legamer.core.action_v2 import ActionStateV2,ActionStepV2,ActionChunkV2,MotionSpec
+from legamer.core.action import ActionState,ActionStep,ActionChunk,MotionSpec
 from legamer.core.deployment import DeploymentContract,ActuatorSnapshot,format_goal
 from legamer.runtime.chunk_runner import plan_phase
 
 def test_observation_phase_skips_motion_only_and_refuses_lost_edges():
-    p=ActionChunkV2('p',tuple(ActionStepV2(str(i),50*i,dx=1.) for i in range(4)),4)
+    p=ActionChunk('p',tuple(ActionStep(str(i),50*i,dx=1.) for i in range(4)),4)
     assert plan_phase(p,100_000_000,160_000_000)==(2,200_000_000)
     assert plan_phase(p,100_000_000,100_000_000,lead_ns=0)==(0,100_000_000)
     with pytest.raises(ValueError,match='expired_horizon'):plan_phase(p,0,199_000_000)
@@ -18,7 +18,7 @@ def test_observation_phase_skips_motion_only_and_refuses_lost_edges():
 
 
 def test_phase_uses_observation_decision_without_refreshing_capture_deadman():
-    plan=ActionChunkV2('aligned',tuple(ActionStepV2(str(i),50*i) for i in range(4)),4)
+    plan=ActionChunk('aligned',tuple(ActionStep(str(i),50*i) for i in range(4)),4)
     assert plan_phase(plan,10_000_000,115_000_000,timing_policy='live_suffix')==(3,160_000_000)
     assert plan_phase(plan,10_000_000,115_000_000,timing_policy='live_suffix',action_anchor_ns=60_000_000)==(2,160_000_000)
     with pytest.raises(ValueError,match='stale_observation'):
@@ -28,7 +28,7 @@ def test_phase_uses_observation_decision_without_refreshing_capture_deadman():
 
 def test_timestamped_confirmed_state_and_instruction_snapshot():
     from legamer.runtime.instruction_slot import InstructionSlot
-    s=ActuatorSnapshot(ActionStateV2(last_executed=(3.,1.,0.)),123,True,ActionStepV2('done',0,3.,1.))
+    s=ActuatorSnapshot(ActionState(last_executed=(3.,1.,0.)),123,True,ActionStep('done',0,3.,1.))
     assert ActuatorSnapshot.from_dict(s.to_dict())==s
     slot=InstructionSlot(default_ttl_ns=10)
     slot.inject('[SYS2] move',source='sys2',now_ns=100)
@@ -63,8 +63,8 @@ def make_policy(size=(32,32),contract=None,with_audio=False):
 
 def sample(size=(32,32),contract=None):
     return dict(images=np.full((4,3,*size),55,np.uint8),frame_available_ns=(0,)*4,frame_capture_ns=(0,)*4,frame_ids=('a',)*4,frame_stack=4,
-        decision_ns=100_000_000,episode_id='ep',target_version='t',input_epoch=1,control_source='demo',goal_text='go',goal_source='sys2',state=ActionStateV2(supported=(True,)*112),
-        target_steps=tuple(ActionStepV2(str(i),i*50) for i in range(4)),action_loss_mask=np.ones(4,dtype=bool),channel_label_mask=((True,)*112,)*4,training_capabilities=(True,)*112,motion=MotionSpec(),
+        decision_ns=100_000_000,episode_id='ep',target_version='t',input_epoch=1,control_source='demo',goal_text='go',goal_source='sys2',state=ActionState(supported=(True,)*112),
+        target_steps=tuple(ActionStep(str(i),i*50) for i in range(4)),action_loss_mask=np.ones(4,dtype=bool),channel_label_mask=((True,)*112,)*4,training_capabilities=(True,)*112,motion=MotionSpec(),
         **({'deployment_contract':contract.to_dict()} if contract else {}))
 
 def test_gpu_clip_cache_reuses_normalized_frames_and_checks_capture_binding():
@@ -103,7 +103,7 @@ def test_gpu_clip_cache_reuses_normalized_frames_and_checks_capture_binding():
 def test_platon_preview_uses_integer_pixels_and_motion_carry(monkeypatch, x, carry, delta, predicted):
     from types import SimpleNamespace
     import torch
-    from legamer.core.action_registry import CHANNELS_V2
+    from legamer.core.action_registry import PHYSICAL_CHANNELS
 
     policy = make_policy().eval()
     policy.first_action_index = 1
@@ -111,10 +111,10 @@ def test_platon_preview_uses_integer_pixels_and_motion_carry(monkeypatch, x, car
     state = replace(item['state'], width=80, height=60, cursor_uv=(x/79, 20/59),
                     cursor_position_valid=True, cursor_visible=True)
     item.update(state=state, motion_carry=(carry, 0.))
-    button = CHANNELS_V2.index('LMB')
+    button = PHYSICAL_CHANNELS.index('LMB')
     commands = tuple(1 if x == 79 and i == button else 0 for i in range(112))
-    moves = (ActionStepV2('a', 0, dx=delta[0]), ActionStepV2('b', 0, dx=delta[1], commands=commands),
-             ActionStepV2('c', 0))
+    moves = (ActionStep('a', 0, dx=delta[0]), ActionStep('b', 0, dx=delta[1], commands=commands),
+             ActionStep('c', 0))
     forecast = policy._forecast
     checked = []
 
@@ -167,7 +167,7 @@ def test_platon_real_forward_backward_forecast_fork_reset_and_no_lm_copy():
     p.eval()
     with torch.no_grad():
         p.predict_chunk(s);tick=p._state_bundle['tick'];center=p._state_bundle['center'];hand=p._state_bundle['action']
-        p._forecast(__import__('hnets.action_v2',fromlist=['ActionStateV2']).ActionStateV2(**vars(s['state'])),4)
+        p._forecast(__import__('hnets.action',fromlist=['ActionState']).ActionState(**vars(s['state'])),4)
         assert p._state_bundle['tick']==tick and p._state_bundle['center'] is center and p._state_bundle['action'] is hand
         p.predict_chunk(dict(s,decision_ns=s['decision_ns']+50_000_000));assert p._state_bundle['tick']==2
         p.predict_chunk(dict(s,episode_id='other',decision_ns=s['decision_ns']+100_000_000));assert p._state_bundle['tick']==1
@@ -187,7 +187,7 @@ def test_timed_platon_restarts_from_observation_when_forecast_crosses_deadline(m
     forecast = policy._forecast
     calls = []
     monkeypatch.setattr(policy.action, 'materialize', lambda *a, **kw: [
-        SimpleNamespace(steps=[ActionStepV2('stationary', 0)])])
+        SimpleNamespace(steps=[ActionStep('stationary', 0)])])
 
     def trace(state, count, *, start_index, **kwargs):
         results = forecast(state, count, start_index=start_index, **kwargs)
@@ -204,7 +204,7 @@ def test_timed_platon_restarts_from_observation_when_forecast_crosses_deadline(m
     assert calls[1][1].cursor_uv == item['state'].cursor_uv
     assert policy.forecast_start_index == 2
     assert policy.forecast_checked_ns == 65_000_000
-    assert chunk.steps[:2] == (ActionStepV2('0', 0), ActionStepV2('1', 50))
+    assert chunk.steps[:2] == (ActionStep('0', 0), ActionStep('1', 50))
     assert chunk.steps[2:] == calls[1][2]
     assert policy._state_bundle['tick'] == 1
 
@@ -234,7 +234,7 @@ def test_timed_platon_keeps_only_the_in_bounds_prefix(monkeypatch, moves, reques
     def materialize(*args, **kwargs):
         dx = next(candidates)
         readouts.append(dx)
-        return [SimpleNamespace(steps=[ActionStepV2('candidate', 0, dx=dx)])]
+        return [SimpleNamespace(steps=[ActionStep('candidate', 0, dx=dx)])]
 
     monkeypatch.setattr(policy.action, 'materialize', materialize)
     with torch.no_grad():
@@ -253,8 +253,8 @@ def test_timed_platon_keeps_only_the_in_bounds_prefix(monkeypatch, moves, reques
 @pytest.mark.parametrize('first_action_index', (0, 1))
 def test_platon_training_forecast_matches_live_capabilities_without_changing_observations(monkeypatch, first_action_index):
     import torch
-    from legamer.core.action_registry import CHANNELS_V2
-    w,e=(CHANNELS_V2.index(key) for key in ('W','E'))
+    from legamer.core.action_registry import PHYSICAL_CHANNELS
+    w,e=(PHYSICAL_CHANNELS.index(key) for key in ('W','E'))
     caps=tuple(i==w for i in range(112))
     contract=replace(DeploymentContract(),capability_limits=caps)
     policy=make_policy(contract.frame_size,contract).eval()
@@ -299,7 +299,7 @@ def test_platon_training_forecast_matches_live_capabilities_without_changing_obs
         assert tuple(train_states)==tuple(live_states) and tuple(train_steps)==tuple(live_steps)==live.steps[first_action_index:]
         assert live.steps[first_action_index].offset_ms == first_action_index * 50
         if first_action_index:
-            assert live.steps[0] == ActionStepV2('0', 0)
+            assert live.steps[0] == ActionStep('0', 0)
             anchor = 10_000_000
             assert plan_phase(live, anchor, anchor + 35_000_000, timing_policy='live_suffix') == (1, anchor + 50_000_000)
             assert plan_phase(live, anchor, anchor + 35_000_001, timing_policy='live_suffix') == (2, anchor + 100_000_000)
@@ -313,9 +313,9 @@ def test_platon_training_forecast_matches_live_capabilities_without_changing_obs
 
 def test_platon_masks_only_release_of_foreign_hold(monkeypatch):
     import torch
-    from legamer.core.action_registry import CHANNELS_V2
+    from legamer.core.action_registry import PHYSICAL_CHANNELS
 
-    lmb, w, e = (CHANNELS_V2.index(key) for key in ('LMB', 'W', 'E'))
+    lmb, w, e = (PHYSICAL_CHANNELS.index(key) for key in ('LMB', 'W', 'E'))
     p = make_policy()
     p.first_action_index = 1
     item = sample()
@@ -378,9 +378,9 @@ def test_native_geometry_checkpoint_roundtrip_and_cadence_forgery_refusal(first_
 
 def test_platon_observed_state_does_not_depend_on_previous_receipt(monkeypatch):
     import torch
-    from legamer.core.action_registry import CHANNELS_V2
+    from legamer.core.action_registry import PHYSICAL_CHANNELS
 
-    w = CHANNELS_V2.index('W')
+    w = PHYSICAL_CHANNELS.index('W')
     p = make_policy().eval()
     p.state_recipe = 'observed-state-v2'
     p.first_action_index = 1
@@ -388,7 +388,7 @@ def test_platon_observed_state_does_not_depend_on_previous_receipt(monkeypatch):
     current = replace(base['state'], cursor_uv=(.3,.7), cursor_visible=True, cursor_position_valid=True,
                       held=tuple(i==w for i in range(112)))
     with_step = dict(base, state=replace(current,last_executed=(23.,-2.,1.)),
-                     committed_step=ActionStepV2('previous',0,dx=23.,dy=-2.,wheel_y=1))
+                     committed_step=ActionStep('previous',0,dx=23.,dy=-2.,wheel_y=1))
     without_step = dict(base, state=current, committed_step=None)
     conditioning = []
     pack = p.action.pack
@@ -861,10 +861,10 @@ def test_pending_tap_forecast_is_conservative_and_byte_zero_budget():
 
 
 def test_confirmed_interval_age_and_nonterminal_cleanup_never_reset_stop():
-    from test_action_v2_execution import setup
+    from test_action_execution import setup
     c,_,clock,*_=setup()
     try:
-        plan=ActionChunkV2('future',(ActionStepV2('s',0,1.,0.,commands=(1,)+(0,)*111),),1,start_ms=35,available_at_ms=0,obs_id=c.binding.obs_id,lease_until_ms=c.binding.lease_until_ms,capabilities=(True,)*112)
+        plan=ActionChunk('future',(ActionStep('s',0,1.,0.,commands=(1,)+(0,)*111),),1,start_ms=35,available_at_ms=0,obs_id=c.binding.obs_id,lease_until_ms=c.binding.lease_until_ms,capabilities=(True,)*112)
         assert c.submit(plan)
         clock.ms=35;assert c.tick()
         assert c.confirmed_step(84_999_999) is None
@@ -888,10 +888,10 @@ def test_real_spawn_instruction_expiry_returns_to_autonomous_and_keeps_running(t
 
 
 def test_production_suffix_enqueue_uses_original_phase_and_future_controller_queue():
-    from test_action_v2_execution import setup
+    from test_action_execution import setup
     from legamer.runtime.async_backends import SafeActuatorBackend
     c,_,clock,*_=setup();backend=object.__new__(SafeActuatorBackend);backend.controller=c
-    p=ActionChunkV2('p',tuple(ActionStepV2(str(i),i*50,dx=1.) for i in range(4)),4,capabilities=(True,)*112)
+    p=ActionChunk('p',tuple(ActionStep(str(i),i*50,dx=1.) for i in range(4)),4,capabilities=(True,)*112)
     try:
         assert backend.submit_plan(p,anchor_ms=0,start_index=1)
         assert [at for at,_,_ in c.core._queue]==[50,100,150]

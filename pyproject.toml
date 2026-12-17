@@ -33,5 +33,5 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 
 [tool.setuptools.package-data]
-"legamer.core" = ["action_channels_v2.json", "runtime_tuning.json"]
+"legamer.core" = ["action_channels.json", "runtime_tuning.json"]
 "legamer.runtime" = ["_native/legamer_game_audio.exe"]

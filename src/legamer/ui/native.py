@@ -3,14 +3,15 @@ import ctypes as C
 from ctypes import wintypes as W
 from dataclasses import dataclass
 import os,time
-from ..core.codec import CHANNELS,SCAN_CODES
+from ..core.action_registry import PHYSICAL_CHANNELS
+from ..core.native_channels import MOUSE_VKS, PHYSICAL_SCAN_CODES, SPECIAL_VKS
 
 WDA_EXCLUDEFROMCAPTURE=0x11
 WS_EX_NOACTIVATE=0x08000000
 WS_EX_TRANSPARENT=0x20
 WS_EX_LAYERED=0x80000
 WS_EX_TOPMOST=0x8
-# HUD-only keys outside the action codec's CHANNELS, polled by virtual-key code. Display only, never recorded.
+# Prefer explicit virtual-key values for these read-only HUD polls.
 # Wheel notches are not pollable (they would need a hook), so the HUD wheel flash has no live source yet.
 PREVIEW_VKS={'X1':0x05,'X2':0x06,'CapsLock':0x14,**{f'F{n}':0x6f+n for n in range(5,13)}}
 # prefs.SideButtonMode value -> polled button: upper = X2 (forward), lower = X1 (back).
@@ -149,11 +150,11 @@ class ReadOnlyInputPreview:
         state=self.backend.status(hwnd)
         if state.rejection(pid):self.last_cursor=None;return dict(pressed=set(),motion=(0,0),focused=False)
         pressed=set()
-        for name in CHANNELS:
-            vk={'LMB':1,'RMB':2,'MMB':4}.get(name)
-            if vk is None:vk=self.api.MapVirtualKeyW(SCAN_CODES[name],3)
+        for name in PHYSICAL_CHANNELS:
+            vk=PREVIEW_VKS.get(name) or MOUSE_VKS.get(name) or SPECIAL_VKS.get(name)
+            scan=PHYSICAL_SCAN_CODES.get(name)
+            if vk is None and scan is not None:vk=self.api.MapVirtualKeyW(scan,3)
             if vk and self.api.GetAsyncKeyState(vk)&0x8000:pressed.add(name)
-        pressed.update(name for name,vk in PREVIEW_VKS.items() if self.api.GetAsyncKeyState(vk)&0x8000)
         cursor=(state.cursor_x,state.cursor_y) if state.cursor_metadata()['cursor_valid'] else None
         motion=(cursor[0]-self.last_cursor[0],cursor[1]-self.last_cursor[1]) if cursor and self.last_cursor else (0,0)
         after=self.backend.status(hwnd)

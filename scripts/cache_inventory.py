@@ -18,7 +18,7 @@ _CACHE_DIRS = {
 }
 _CACHE_TABLES = {
     'context_receipts_v1', 'decode_rows', 'durations_v1', 'event_proofs_v1',
-    'idm_frozen_features_v1', 'japanese_scores', 'labels_v2', 'markers_v1',
+    'idm_frozen_features_v1', 'japanese_scores', 'action_labels', 'markers_v1',
     'responses_v1', 'rgb_blocks', 'rgb_v1', 'rl_episode_advantages_v1',
     'rl_frozen_scores_v1', 'scene_images_v1', 'scene_scores', 'scores_v1', 'sidecar_inventory_v1',
     'spans_v1', 'stage_object_v1', 'streams_v1', 'task_metadata_v1',

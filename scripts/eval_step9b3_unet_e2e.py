@@ -3,9 +3,9 @@ import os,sys,time,json,gc,copy
 from pathlib import Path
 from PIL import Image,ImageDraw,ImageFont
 import numpy as np
-os.environ['LEGAMER_HNETS_SOURCE']=r'E:\dev\H-nets'
+os.environ.setdefault('LEGAMER_HNETS_SOURCE',r'E:\dev\H-nets')
 os.environ['LEGAMER_FFMPEG']=r'E:\Apps\ffmpeg\ffmpeg-9.0.2-full_build\bin\ffmpeg.exe'
-repo=Path(r'E:\dev\leGamer');sys.path[:0]=[str(repo/'src'),str(repo/'scripts')]
+repo=Path(__file__).resolve().parents[1];sys.path[:0]=[str(repo/'src'),str(repo/'scripts')]
 import torch
 from torch.nn import functional as F
 import profile_step9a_center_latency as d

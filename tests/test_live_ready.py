@@ -7,11 +7,11 @@ import pytest
 from legamer.runtime.chunk_runner import plan_phase
 from legamer.runtime.async_pipeline import AsyncConfig
 from legamer.runtime.instruction_slot import InstructionSlot
-from legamer.core.action_v2 import ActionChunkV2,ActionStepV2,ActionStateV2,MotionSpec
-from test_action_v2_execution import setup,chunk,cmds
+from legamer.core.action import ActionChunk,ActionStep,ActionState,MotionSpec
+from test_action_execution import setup,chunk,cmds
 
 def test_policy_leads_edges_and_horizon():
-    p=ActionChunkV2('p',tuple(ActionStepV2(str(i),i*50,commands=cmds('F5',1) if i==0 else (0,)*112) for i in range(4)),4,capabilities=(True,)*112)
+    p=ActionChunk('p',tuple(ActionStep(str(i),i*50,commands=cmds('F5',1) if i==0 else (0,)*112) for i in range(4)),4,capabilities=(True,)*112)
     assert AsyncConfig().plan_lead_ms==35 and AsyncConfig(timing_policy='live_suffix').plan_lead_ms==15
     assert plan_phase(p,0,30_000_000,timing_policy='live_suffix')==(1,50_000_000)
     with pytest.raises(ValueError,match='expired_action_edge'):plan_phase(p,0,30_000_000)
@@ -24,14 +24,14 @@ def test_transient_late_preserves_previous_plan_and_hard_gates():
     for mode in ('strict','live_suffix'):
         c,b,t,d,m=setup();c.timing_policy=mode
         try:
-            assert c.submit(chunk(m,ActionStepV2('future',0),start=100))
+            assert c.submit(chunk(m,ActionStep('future',0),start=100))
             queued=list(c.core._queue);t.ms=10
-            assert not c.submit(chunk(m,ActionStepV2('late',0),name='late'))
+            assert not c.submit(chunk(m,ActionStep('late',0),name='late'))
             assert c.last_rejection=='late_chunk'
             assert c.stop_event.is_set()==(mode=='strict')
             if mode=='live_suffix':
                 assert c.core._queue==queued
-                bad=replace(chunk(m,ActionStepV2('bad',0),start=20),obs_id='wrong')
+                bad=replace(chunk(m,ActionStep('bad',0),start=20),obs_id='wrong')
                 assert not c.submit(bad) and c.stop_event.is_set() and c.reason=='stale_obs'
         finally:c.close()
 
@@ -39,10 +39,10 @@ def test_skip_legality_only_rejects_suffix_and_still_blocks_out_of_bounds():
     c,b,t,d,m=setup();c.timing_policy='live_suffix'
     try:
         c.core.held[0]=True;c.core.owned[0]=True
-        bad=chunk(m,ActionStepV2('click',0,commands=(3,)+(0,)*111),start=50)
+        bad=chunk(m,ActionStep('click',0,commands=(3,)+(0,)*111),start=50)
         assert not c.submit(bad,skipped_prefix=True)
         assert not c.stop_event.is_set() and c.last_rejection.startswith('click requires released')
-        assert not c.submit(chunk(m,ActionStepV2('outside',0,dx=-256.),start=50),skipped_prefix=True)
+        assert not c.submit(chunk(m,ActionStep('outside',0,dx=-256.),start=50),skipped_prefix=True)
         assert c.reason=='out_of_bounds' and c.stop_event.is_set()
     finally:c.close()
 
@@ -92,10 +92,10 @@ def test_actuator_drops_do_not_refresh_or_starve_deadman(monkeypatch,case):
     import queue,threading
     import legamer.runtime.async_pipeline as ap
     from legamer.core.codec import chunk_from_json_value, chunk_json_value
-    from legamer.core.action_v2 import ActionStateV2
+    from legamer.core.action import ActionState
     now=[190_000_000 if case=='expired' else 30_000_000]
     monkeypatch.setattr(ap.time,'monotonic_ns',lambda:now[0])
-    p=ActionChunkV2('p',tuple(ActionStepV2(str(i),i*50,commands=cmds('F5',1) if i==0 else (0,)*112) for i in range(4)),4,capabilities=(True,)*112)
+    p=ActionChunk('p',tuple(ActionStep(str(i),i*50,commands=cmds('F5',1) if i==0 else (0,)*112) for i in range(4)),4,capabilities=(True,)*112)
     payload=json.dumps(dict(chunk=chunk_json_value(p),instruction_version=0,goal_text='',produced_ns=10_000_000,state_sampled_ns=0,state_valid=True,deployment_contract=None,observation_capture_ns=0,action_anchor_ns=0,frame_seq=1,target_version='runtime')).encode()
     wire_chunk = json.loads(payload)["chunk"]
     assert isinstance(wire_chunk, dict)
@@ -112,7 +112,7 @@ def test_actuator_drops_do_not_refresh_or_starve_deadman(monkeypatch,case):
     class Backend:
         last_rejection=case if case!='hard' else 'out_of_bounds'
         last_rejection_transient=case!='hard'
-        def state(self):return ActionStateV2()
+        def state(self):return ActionState()
         def submit_plan(self,*a,**kw):
             assert case != 'forecast_phase_missed'
             return False
@@ -136,19 +136,19 @@ def test_actuator_drops_do_not_refresh_or_starve_deadman(monkeypatch,case):
         drop = next(v for v in events.queue if v['kind'] == 'plan_dropped')
         assert (drop['reason'], drop['forecast_start_index'], drop['eligible_index']) == (case, 0, 1)
 
-@pytest.mark.parametrize('v2', [False, True])
-def test_post_tick_state_observation_is_shared_between_hud_and_model(v2):
+@pytest.mark.parametrize('confirmed_motion', [False, True])
+def test_post_tick_state_observation_is_shared_between_hud_and_model(confirmed_motion):
     import queue
     import threading
     from dataclasses import replace
-    from legamer.core.codec import ActionState
+    from legamer.core.action import ActionState
     from legamer.core.deployment import ActuatorSnapshot
     from legamer.runtime.async_pipeline import _actuator_loop
 
     stop=threading.Event()
     events=queue.Queue()
-    state=ActionStateV2() if v2 else ActionState()
-    confirmed=ActionStepV2('confirmed',0,dx=7,dy=-2) if v2 else None
+    state=ActionState()
+    confirmed=ActionStep('confirmed',0,dx=7,dy=-2) if confirmed_motion else None
 
     class Backend:
         reads=0
@@ -180,7 +180,7 @@ def test_post_tick_state_observation_is_shared_between_hud_and_model(v2):
     hud=events.get_nowait()
     assert hud['sampled_ns']==post_tick.sampled_ns>=initial.sampled_ns
     assert hud['held']==list(post_tick.state.held)
-    assert hud['motion']==list(post_tick.state.last_executed[:2])==([7,-2] if v2 else [2.,0.])
+    assert hud['motion']==list(post_tick.state.last_executed[:2])==([7,-2] if confirmed_motion else [0.,0.])
     assert post_tick.committed_step==confirmed
 
 
@@ -191,7 +191,7 @@ def test_real_suffix_backend_only_drops_legality_when_edges_were_skipped(edge):
     try:
         c.core.held[0]=True;c.core.owned[0]=True
         backend=object.__new__(SafeActuatorBackend);backend.controller=c
-        p=chunk(m,ActionStepV2('skip',0,commands=cmds('F5',1) if edge else (0,)*112),ActionStepV2('illegal',50,commands=(3,)+(0,)*111))
+        p=chunk(m,ActionStep('skip',0,commands=cmds('F5',1) if edge else (0,)*112),ActionStep('illegal',50,commands=(3,)+(0,)*111))
         assert not backend.submit_plan(p,anchor_ms=0,start_index=1)
         assert backend.last_rejection_transient==edge
         assert c.stop_event.is_set()==(not edge)
@@ -227,7 +227,7 @@ def test_real_platon_middle_mask_keeps_gradient_burnin_and_tail_do_not(monkeypat
     p=make_policy();t=object.__new__(MixedGameTrainer);t.policy=p;t.optimizer=torch.optim.SGD([v for v in p.parameters() if v.requires_grad],lr=0.);t.use_cuda=False;t.scaler=None;t.grad_clip=100.;t.use_quality_weights=False;t.recon_weight=0.
     rows=[]
     for i in range(5):
-        s=sample();s['decision_ns']+=i*50_000_000;s['committed_step']=ActionStepV2('observed',0);s['action_loss_mask']=np.full(4,i in (1,3),dtype=bool);rows.append(('g',s))
+        s=sample();s['decision_ns']+=i*50_000_000;s['committed_step']=ActionStep('observed',0);s['action_loss_mask']=np.full(4,i in (1,3),dtype=bool);rows.append(('g',s))
     t._ordered_samples=lambda:(rows,1)
     original=p.features;visits=[];middle=[]
     def observe(s):
@@ -259,18 +259,18 @@ def test_same_instruction_replacement_services_only_due_legal_edges(monkeypatch,
     ready=threading.Event()
     ready.set()
     instruction=InstructionSlot()
-    first=chunk(motion,ActionStepV2('skip',0),ActionStepV2('key-down',50,commands=cmds('F5',1)),name='first')
-    second=chunk(motion,ActionStepV2('skip',0),ActionStepV2('key-up',50,commands=cmds('F5',2)),name='second')
+    first=chunk(motion,ActionStep('skip',0),ActionStep('key-down',50,commands=cmds('F5',1)),name='first')
+    second=chunk(motion,ActionStep('skip',0),ActionStep('key-up',50,commands=cmds('F5',2)),name='second')
     if case == 'stale_buttons':
-        first = replace(first, steps=first.steps + (ActionStepV2('old-release', 100, commands=cmds('F5', 2)),), commit_prefix=3)
-        second = replace(second, steps=(second.steps[0], ActionStepV2('new-tap', 50, commands=cmds('F5', 3))))
+        first = replace(first, steps=first.steps + (ActionStep('old-release', 100, commands=cmds('F5', 2)),), commit_prefix=3)
+        second = replace(second, steps=(second.steps[0], ActionStep('new-tap', 50, commands=cmds('F5', 3))))
     motion_case = case in ('stale_cursor', 'stale_carry', 'stale_motion_idle')
     observed_motion = (*controller.cursor, *controller.carry)
     if motion_case:
         first_move = .3 if case == 'stale_carry' else 1.
-        first = replace(first, steps=(first.steps[0], ActionStepV2('old-move', 50, dx=first_move),
-                                      ActionStepV2('old-rest', 100, dx=2.)), commit_prefix=3)
-        second = replace(second, steps=(second.steps[0], ActionStepV2('new-move', 50, dx=0. if case == 'stale_motion_idle' else .3)))
+        first = replace(first, steps=(first.steps[0], ActionStep('old-move', 50, dx=first_move),
+                                      ActionStep('old-rest', 100, dx=2.)), commit_prefix=3)
+        second = replace(second, steps=(second.steps[0], ActionStep('new-move', 50, dx=0. if case == 'stale_motion_idle' else .3)))
     gate_time={'30ms':80,'31ms':81,'deadman':400}.get(case, 56)
     class Mailbox:
         reads=0

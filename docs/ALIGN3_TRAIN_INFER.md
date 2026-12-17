@@ -2,11 +2,10 @@
 
 ## Entry points
 
-`scripts/train_step9c_multigame.py --architecture unified_platon --action-format action-v2`
+`scripts/train_step9c_multigame.py --architecture unified_platon`
 uses `hnets.platon_unified.UnifiedPlatonModel`, not the legacy precision bridge.
 Its default new eye is 384/768/1024, temporal4, fixed grouping, 32 slots,
-448x768 letterbox, central_every_n_ticks=2. The hand is model action-v3;
-the stable wire carrier remains action-v2/112 channels. Existing `legacy`
+448x768 letterbox, central_every_n_ticks=2. Its Action carrier has 112 channels. Existing `legacy`
 and `unified_haru` backends remain separate current consumers.
 
 The default trainer samples ordered episode chunks (4 supervised observations).

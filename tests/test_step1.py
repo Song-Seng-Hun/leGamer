@@ -7,11 +7,18 @@ import sys
 from dataclasses import replace, fields
 import numpy as np
 import pytest
-from legamer.core.codec import ActionChunk, ActionStep, VirtualExecutor, MOTION, Event, encode_chunk, decode_chunk
+from legamer.core.codec import VirtualExecutor, Event, encode_chunk, decode_chunk
+from legamer.core.action import ActionChunk, ActionStep
 from legamer.core.profiles import ActionProfile, StreamSettings
 from legamer.core.schema import TextEvent, PlanEvent, asof_text, asof_plans, FrameRecord, ObservationBundle
 from legamer.envs.synthetic_ui import SyntheticUIEnv, OracleRelativePolicy
 from legamer.dataset import EpisodeRecorder, ReplayEnv, list_episodes
+
+
+def _fixture_action_chunk(*args, **kwargs):
+    from legamer.core.action import ActionChunk as Chunk
+    kwargs.setdefault('capabilities', (True,) * 112)
+    return Chunk(*args, **kwargs)
 
 
 def test_every_module_imports_without_torch():
@@ -31,14 +38,14 @@ assert 'torch' not in sys.modules
 
 
 def test_codec_release_is_not_permanent_stop_and_profiles():
-    c=[0]*63; c[0]=1
+    c=[0]*112; c[0]=1
     ex=VirtualExecutor()
-    a=ActionChunk('a',(ActionStep('a',0,commands=tuple(c)),),1)
+    a=_fixture_action_chunk('a',(ActionStep('a',0,commands=tuple(c)),),1)
     assert decode_chunk(encode_chunk(a)) == a
     ex.submit(a); ex.advance(0)
-    ex.submit(ActionChunk('b',(ActionStep('b',0,kind='ALL_RELEASED'),),1)); ex.advance(0)
+    ex.submit(_fixture_action_chunk('b',(ActionStep('b',0,kind='ALL_RELEASED'),),1)); ex.advance(0)
     assert not any(ex.held) and not ex._closed
-    ex.submit(ActionChunk('c',(ActionStep('c',0,dx=MOTION.quantize(1)),),1)); ex.advance(0)
+    ex.submit(_fixture_action_chunk('c',(ActionStep('c',0,dx=(1)),),1)); ex.advance(0)
     assert ex.history[-1].value == (1,0)
     with pytest.raises(ValueError): replace(a,profile='unknown')
     assert ActionProfile.GAME_RAW_COUNTS.value == 'game_raw_counts'
@@ -406,7 +413,7 @@ def test_ns_contract_bindings_and_evaluator_only_links():
     from legamer.core.schema import ActionProposal,ExecutionReceipt,PlanActionLink,RawInputEvent
     f=FrameRecord('f','ep','screen',0,0,0,'v')
     ob=ObservationBundle('ep','epoch',0,(f,))
-    chunk=ActionChunk('c',(ActionStep('s',0),),1)
+    chunk=_fixture_action_chunk('c',(ActionStep('s',0),),1)
     p=ActionProposal('p','ep','epoch','snapshot',('f',),1,chunk)
     p.validate_observation(ob)
     ExecutionReceipt('r','ep','p','executed',2,('s',)).validate_proposal(p)

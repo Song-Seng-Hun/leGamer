@@ -1,39 +1,39 @@
 """Opt-in pen wire and native/stub executor boundaries. No Torch/Qt import."""
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from dataclasses import dataclass,field,fields,asdict,replace
 import json
 from .core.action_devices import PenValues,NO_PEN,PEN_ENABLED,bits,ReleaseReceipt,SPECS,GamepadValues,VRValues,DeviceArtifact,ActionPair
-from .core.action_v2 import ActionChunkV2
+from .core.action import ActionChunk
 
 @dataclass(frozen=True)
-class PenActionChunk(ActionChunkV2):
+class PenActionChunk(ActionChunk):
     _schema='kbm-pen-v1'
     schema:str='kbm-pen-v1'
     pen_steps:tuple=()
     pen_capabilities:tuple=NO_PEN
     def __post_init__(self):
         # Validate the unchanged112 base carrier before the typed sidecar.
-        base={f.name:getattr(self,f.name) for f in fields(ActionChunkV2)};base['schema']='action-v2'
-        ActionChunkV2(**base)
+        base={f.name:getattr(self,f.name) for f in fields(ActionChunk)};base['schema']=ACTION_WIRE_FORMAT
+        ActionChunk(**base)
         bits(self.pen_capabilities,8)
         if self.schema!='kbm-pen-v1' or len(self.pen_steps)!=len(self.steps) or any(type(x) is not PenValues for x in self.pen_steps):raise ValueError('one typed pen8 record per microstep required')
     def kbm_chunk(self):
-        values={f.name:getattr(self,f.name) for f in fields(ActionChunkV2)};values['schema']='action-v2'
-        return ActionChunkV2(**values)
+        values={f.name:getattr(self,f.name) for f in fields(ActionChunk)};values['schema']=ACTION_WIRE_FORMAT
+        return ActionChunk(**values)
 
 def encode_pen_chunk(value):
     return json.dumps(dict(format='kbm-pen-v1',kbm=asdict(value.kbm_chunk()),pen=[p.to_dict() for p in value.pen_steps],pen_capabilities=value.pen_capabilities),allow_nan=False,separators=(',',':'))
 
 def decode_pen_chunk(payload):
-    from .core.action_v2 import decode_v2_chunk
+    from .core.action import decode_action_chunk
     value=json.loads(payload)
     if not isinstance(value,dict) or set(value)!={'format','kbm','pen','pen_capabilities'} or value['format']!='kbm-pen-v1':raise ValueError('complete kbmpen envelope required')
-    base=decode_v2_chunk(json.dumps(value['kbm']))
+    base=decode_action_chunk(json.dumps(value['kbm']))
     return PenActionChunk(**dict(vars(base),schema='kbm-pen-v1',pen_steps=tuple(PenValues.from_dict(p) for p in value['pen']),pen_capabilities=tuple(value['pen_capabilities'])))
 
 class DesktopExecutor:
     schema_id='kbm_pen-v1'
     def __init__(self,controller):
-        if not controller.is_v2:raise ValueError('desktop adapter requires112ch controller')
         self.controller=controller;self.capabilities=tuple(controller.core.allowed)+NO_PEN
         self.live=controller.driver.kind=='win32'
     def is_quiescent(self):return not self.controller.driver.owned and not self.controller.core._queue
@@ -41,7 +41,7 @@ class DesktopExecutor:
         if isinstance(command,PenActionChunk):
             if any(command.pen_capabilities):raise PermissionError('PT_PEN injection is not implemented; SendInput is KBM only')
             command=command.kbm_chunk()
-        if type(command) is not ActionChunkV2:raise ValueError('typed desktop action required')
+        if type(command) is not ActionChunk:raise ValueError('typed desktop action required')
         return self.controller.submit(command)
     def release_all(self):
         ok=self.controller.complete_plan('device_handover')

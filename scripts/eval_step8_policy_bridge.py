@@ -11,7 +11,7 @@ from eval_memory_ablation import sample,CHECKPOINT,head_loss,ConditionMonitor,st
 import eval_saturation_gate as gate
 ROOT=Path(os.environ.get('LEGAMER_STEP8_RUN_DIR',r'E:\dev\ml_proj\runs\legamer_step8_vision_policy_bridge'))
 EYE=Path(r'E:\dev\ml_proj\runs\legamer_step7c_precision_loc\L1_conv_2000\final.pt')
-RECIPE={'phase':'Pilot train-only hard Gate1','seed':801,'goal_checks':[500,1000,2000],'memory_checks':[16,32,64],'memory_train_layouts':[600,601],'memory_delay':8,'goal_clean_required':14,'memory_clean_required':6,'pre_tanh_abs_gt5_required_pct_lt':5,'heldout_opened':False,'budget_minutes':40,'memory_goal_rehearsal_steps_per_episode':16,'optimizer':'AdamW lr.0003 wd.0001; train all nonLM parameters; FP16 scaler1 with recorded overflow skip/backoff; clip1','eye_init':'own Step7C L1 Conv encoder weights only; no external weights or benchmark query/heads','trainable':'vision Conv/FiLM/bridge, text projection, native prefix/fusion/action; frozen FP32 LM','goal_loss':'H0 CE(dx/dy)/2+4*CE(LMB)','memory_loss':'same plus wheel/text zero losses via head_loss; wait weight.1, choice1; full episode gradient','inputs':'decoded RGB, natural goal string, observed ActionState and causal session context only','peak_limit_mib':4800}
+RECIPE={'phase':'Pilot train-only hard Gate1','seed':801,'goal_checks':[500,1000,2000],'memory_checks':[16,32,64],'memory_train_layouts':[600,601],'memory_delay':8,'goal_clean_required':14,'memory_clean_required':6,'pre_tanh_abs_gt5_required_pct_lt':5,'heldout_opened':False,'budget_minutes':40,'memory_goal_rehearsal_steps_per_episode':16,'optimizer':'AdamW lr.0003 wd.0001; train all nonLM parameters; FP16 scaler1 with recorded overflow skip/backoff; clip1','eye_init':'own Step7C L1 Conv encoder weights only; no external weights or benchmark query/heads','trainable':'vision Conv/FiLM/bridge, text projection, native prefix/fusion/action; frozen FP32 LM','goal_loss':'First-slot Action anchor, residual and LMB loss','memory_loss':'same plus wheel/text zero losses via head_loss; wait weight.1, choice1; full episode gradient','inputs':'decoded RGB, natural goal string, observed ActionState and causal session context only','peak_limit_mib':4800}
 
 
 def write(p,x):Path(p).write_text(json.dumps(x,indent=2,allow_nan=False),encoding='utf-8')
@@ -25,8 +25,8 @@ def build(mem=0):
     p.vision.encoder.load_state_dict({k.removeprefix('encoder.'):v for k,v in eye.items() if k.startswith('encoder.')},strict=True)
     p.train();return p
 def action_loss(p,s,target):
-    h,st=p.features(s);z=p.action(h,[st]);t=torch.tensor([[target.dx,target.dy,target.commands[0]]],device='cuda')
-    return (F.cross_entropy(z['dx_logits'][:,0].float(),t[:,0])+F.cross_entropy(z['dy_logits'][:,0].float(),t[:,1]))/2+4*F.cross_entropy(z['channel_logits'][:,0,0].float(),t[:,2])
+    return head_loss(p,s,target)
+
 def safe_step_optimizer(policy,opt,scaler):
     """Never apply a nonfinite update; let GradScaler consume unscale checks.
 
@@ -62,9 +62,9 @@ def train_goal(p,rows,opt,scaler,rng,count,deadline):
 def diagnostics(p,s):
     p.eval();p.reset_memory()
     with torch.no_grad(),torch.autocast('cuda',dtype=torch.float16):
-        h,st=p.features(s);a=p.action(h,[st])['dx_logits'][:,0].float()
-        p.reset_memory();h,st=p.features(dict(s,images=np.zeros_like(s['images'])));b=p.action(h,[st])['dx_logits'][:,0].float()
-        p.reset_memory();h,st=p.features(dict(s,goal_text='A different goal.'));c=p.action(h,[st])['dx_logits'][:,0].float()
+        h,st=p.features(s);a=p.action(h,[st])['coarse_logits'][:,0].float()
+        p.reset_memory();h,st=p.features(dict(s,images=np.zeros_like(s['images'])));b=p.action(h,[st])['coarse_logits'][:,0].float()
+        p.reset_memory();h,st=p.features(dict(s,goal_text='A different goal.'));c=p.action(h,[st])['coarse_logits'][:,0].float()
     p.reset_memory();return {'blank_action_logit_rms':float((a-b).square().mean().sqrt()),'swapped_goal_logit_rms':float((a-c).square().mean().sqrt())}
 def main():
     ROOT.mkdir(parents=True,exist_ok=True)

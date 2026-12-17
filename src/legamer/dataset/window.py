@@ -1,4 +1,5 @@
 """Torch-free causal assembler and episode-local video/action windows."""
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 import json
 import math
 from contextlib import nullcontext
@@ -19,16 +20,16 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from ..core import action_timing
 from ..tools.stt_model_hash import file_sha256_read_session
-from ..core.codec import ActionState,ActionStep,CHANNELS,KINDS
+from ..core.codec import KINDS
 from ..core.schema import ns
 from ..core.action_devices import PenValues, bits, NO_PEN
-from ..core.action_v2 import ActionLabelV2,ActionStateV2,ActionStepV2,FALSE112,MotionSpec,encode_label,motion_config_kwargs
+from ..core.action import ActionLabel,ActionState,ActionStep,FALSE112,MotionSpec,encode_label,motion_config_kwargs
 from .action_labels import decode_training_label
 from .aligned_label_cache import load_or_compile
 from .frame_stack_cache import TrainingStackPlan, MIN_STACK_ROWS, MAX_STACK_ROWS
 from .decoded_frame_disk_cache import DecodedFrameDiskCache, DEFAULT_FRAME_DISK_BYTES, FRAME_BLOCK_SIZE
 from ..core.action_registry import CHANNEL_TABLE_HASH
-from ..core.window_labels import iter_window_labels, label_config_id, v2_label_config
+from ..core.window_labels import iter_window_labels, label_config_id, action_label_config
 from .replay import ReplayEnv,DISTILL_SOURCES,_ArrowRows,_VerifiedSignalAsset,_episode_markers,_read_verified_signals
 from ..core.frame_stack import FRAME_PERIOD_NS, FrameTimeIndex, frame_stack_metadata, resize_frame, select_frame_stack
 
@@ -45,7 +46,7 @@ def _aligned_label_code_digest():
     # Compiler and packing changes invalidate existing derived tables.
     core = Path(iter_window_labels.__code__.co_filename).resolve().parent
     paths = (Path(__file__), *(core / name for name in (
-        'window_labels.py', 'action_v2.py', 'action_registry.py', 'codec.py',
+        'window_labels.py', 'action.py', 'action_registry.py', 'codec.py',
         'frame_stack.py', 'schema.py',
     )))
     return b''.join(sha256(path.read_bytes()).digest() for path in paths)
@@ -94,7 +95,7 @@ class ObservationAssembler:
                          else select_frame_stack(index, frame_decision_ns, latest_tail=self.latest_tail))
             clip = frame_stack_metadata(selection, decision_ns)
             clip.update(episode_id=episode_id, goal_text=goal_text,
-                        state=state or ActionState(supported=(True,)+(False,)*62))
+                        state=state or ActionState())
             if get_image is None:
                 return clip
             if _resized_frames is None:
@@ -130,7 +131,7 @@ class ObservationAssembler:
                 age.append(target-r.capture_ns);available.append(r.available_ns);versions.append(r.target_version); previous=r.frame_id
         clip = dict(episode_id=episode_id,decision_ns=decision_ns,frame_ids=tuple(ids),
                     frame_pad_mask=np.array(pad,dtype=bool),frame_age_ns=np.array(age,dtype=np.int64),
-                    goal_text=goal_text,state=state or ActionState(supported=(True,)+(False,)*62),
+                    goal_text=goal_text,state=state or ActionState(),
                     target_version=versions[-1] if ids[-1] is not None else '',frame_available_ns=tuple(available),frame_target_versions=tuple(versions))
         if get_image is not None:
             images = [np.zeros(image_shape or (3,256,256),np.uint8) if image is None else image for image in images]
@@ -323,18 +324,18 @@ def _validate_import_signals(table, source_kind, eid, start_ns, checksum, cache_
             raise ValueError('invalid signal episode/tick order')
         if source_kind=='video_import':
             for row in _signal_validation_rows(table, 'action_json'):
-                if row['labeler_version'] not in ('video-unlabeled-v1','idm-pseudo-v1'):raise ValueError('unknown video label version')
-                if len(row.get('supported',()))!=63 or any(type(v) is not bool for v in row['supported']):raise ValueError('invalid video support mask')
-                if row['loss_mask'] and (row['labeler_version']!='idm-pseudo-v1' or not row.get('action_json')):raise ValueError('unlabeled video cannot supervise actions')
+                if row['labeler_version'] not in ('video-unlabeled-v1','idm-action'):raise ValueError('unknown video label version')
+                if len(row.get('supported',()))!=len(FALSE112) or any(type(v) is not bool for v in row['supported']):raise ValueError('invalid video support mask')
+                if row['loss_mask'] and (row['labeler_version']!='idm-action' or not row.get('action_json')):raise ValueError('unlabeled video cannot supervise actions')
         if source_kind=='lumine2_import':
             for row in _signal_validation_rows(table, 'input_state_known', 'action_json'):
-                if row['labeler_version']!='lumine2-raw-v1' or len(row.get('supported',()))!=63:
+                if row['labeler_version']!='lumine2-action' or len(row.get('supported',()))!=len(FALSE112):
                     raise ValueError('invalid Lumine2 label contract')
                 if row['loss_mask'] and (not row.get('input_state_known') or not row.get('action_json')):
                     raise ValueError('Lumine2 action missing causal state')
         if source_kind in DISTILL_SOURCES:
             for row in _signal_validation_rows(table, 'input_state_known', 'action_json'):
-                if row['labeler_version']!='lumine2-distill-v1' or len(row.get('supported',()))!=63:
+                if row['labeler_version']!='lumine2-teacher-action' or len(row.get('supported',()))!=len(FALSE112):
                     raise ValueError('invalid distillation label contract')
                 if row['loss_mask'] and (not row.get('input_state_known') or not row.get('action_json')):
                     raise ValueError('distillation label missing state/action')
@@ -358,29 +359,29 @@ def _validate_import_signals(table, source_kind, eid, start_ns, checksum, cache_
 
 
 _ALIGNED_LABEL_BATCH_ROWS = 256
-_V2_WINDOW_MASKS = ('held_before', 'supported')
-_RAW_V2_MASK_CACHE_MIN_ROWS = 512
+_ACTION_WINDOW_MASKS = ('held_before', 'supported')
+_RAW_ACTION_MASK_CACHE_MIN_ROWS = 512
 
 
-def _pack_v2_window_masks(table, config_id):
+def _pack_action_window_masks(table, config_id):
     metadata_keys = ('labeler_version', 'action_format', 'channel_table_hash',
                      'compiler_config_id', 'loss_mask', 'input_state_known')
     metadata = table.select([key for key in metadata_keys if key in table.column_names])
     for row in _ArrowRows(metadata):
-        if (row['labeler_version'] != 'window-labeled-v2' or row.get('action_format') != 'action-v2'
+        if (row['labeler_version'] != 'window-labeled-v2' or row.get('action_format') != ACTION_WIRE_FORMAT
                 or row.get('channel_table_hash') != CHANNEL_TABLE_HASH
                 or row.get('compiler_config_id') != config_id):
-            raise ValueError('v2 window label contract mismatch')
+            raise ValueError('Action window label contract mismatch')
         if row['loss_mask'] and not row.get('input_state_known'):
-            raise ValueError('v2 label without observed state')
+            raise ValueError('Action label without observed state')
 
-    messages = ('v2 held state mismatch', 'v2 supported mask mismatch')
-    for key, message in zip(_V2_WINDOW_MASKS, messages, strict=True):
+    messages = ('Action held state mismatch', 'Action supported mask mismatch')
+    for key, message in zip(_ACTION_WINDOW_MASKS, messages, strict=True):
         if key not in table.column_names:
             raise ValueError(message)
-    packed_masks = tuple(np.empty((table.num_rows, 14), dtype=np.uint8) for _ in _V2_WINDOW_MASKS)
+    packed_masks = tuple(np.empty((table.num_rows, 14), dtype=np.uint8) for _ in _ACTION_WINDOW_MASKS)
     offset = 0
-    for batch in table.select(_V2_WINDOW_MASKS).to_batches(max_chunksize=1024):
+    for batch in table.select(_ACTION_WINDOW_MASKS).to_batches(max_chunksize=1024):
         end = offset + batch.num_rows
         for column, packed, message in zip(batch.columns, packed_masks, messages, strict=True):
             kind = column.type
@@ -399,7 +400,7 @@ def _pack_v2_window_masks(table, config_id):
 
 def _packed_window_mask_views(table):
     masks = []
-    for name in _V2_WINDOW_MASKS:
+    for name in _ACTION_WINDOW_MASKS:
         column = table[name]
         packed = column.chunk(0) if column.num_chunks == 1 else column.combine_chunks()
         width = packed.type.byte_width
@@ -408,18 +409,18 @@ def _packed_window_mask_views(table):
     return tuple(masks)
 
 
-def _raw_v2_window_masks(table, config_id, checksum, cache_dir, eid):
-    if cache_dir is None or table.num_rows < _RAW_V2_MASK_CACHE_MIN_ROWS:
-        return _pack_v2_window_masks(table, config_id)
+def _raw_action_window_masks(table, config_id, checksum, cache_dir, eid):
+    if cache_dir is None or table.num_rows < _RAW_ACTION_MASK_CACHE_MIN_ROWS:
+        return _pack_action_window_masks(table, config_id)
     key = sha256(b'legamer-raw-window-masks-v1' + _aligned_label_code_digest() + bytes.fromhex(checksum))
     key.update(json.dumps((eid, config_id, pa.__version__, np.__version__)).encode())
     key = key.digest()
-    schema = pa.schema([(name, pa.binary(14)) for name in _V2_WINDOW_MASKS],
+    schema = pa.schema([(name, pa.binary(14)) for name in _ACTION_WINDOW_MASKS],
                        metadata={b'window_mask_key': key})
 
     def pack_table():
         arrays = [pa.Array.from_buffers(pa.binary(14), len(mask), [None, pa.py_buffer(mask)])
-                  for mask in _pack_v2_window_masks(table, config_id)]
+                  for mask in _pack_action_window_masks(table, config_id)]
         return pa.Table.from_arrays(arrays, schema=schema)
 
     def validate(cached):
@@ -441,14 +442,14 @@ def _validate_aligned_signal_projection(table):
 # Compiler-generated window labels share the motion contract and row mask.
 # Save double precision and the original int/float tags for exact round trips.
 _ALIGNED_ACTION = Struct('<dd b B 28s')
-_NEUTRAL_COMMANDS = ActionStepV2.commands
+_NEUTRAL_COMMANDS = ActionStep.commands
 _NEUTRAL_PACKED_COMMANDS = bytes(28)
 _COMMAND_GROUPS = tuple(tuple((byte >> shift) & 3 for shift in (0, 2, 4, 6))
                         for byte in range(256))
 
 
 def _pack_aligned_action(step, *, motion, observed_label_mask):
-    ActionLabelV2(step, observed_label_mask, motion=motion, profile=motion.profile)
+    ActionLabel(step, observed_label_mask, motion=motion, profile=motion.profile)
     if step.text is not None:
         raise ValueError('aligned window labels contain physical input only')
     commands = _NEUTRAL_PACKED_COMMANDS
@@ -551,7 +552,7 @@ class _VerifiedCaptureSignals(Sequence):
     def table(self):
         replay = self.replay
         table, _ = _read_verified_signals(replay.root, replay.episode_id, replay.marker)
-        return table.drop(_V2_WINDOW_MASKS)
+        return table.drop(_ACTION_WINDOW_MASKS)
 
     def __len__(self):
         return self.count
@@ -569,30 +570,30 @@ class LeGamerWindowDataset:
     Indexed VFR recordings decode a short frame range on a cache miss.
     Replay and unindexed media keep the sequential path, with a byte-bounded LRU.
     """
-    def __init__(self,root,*,split,horizon=4,cache_bytes=128*1024*1024,ffmpeg=None,frame_stack=1,tick_stride_range=(1,1),seed=0,frame_size=None,action_format='action-v1',_episode_inputs=None,_dataset_info=None,_executable_suffix=False,latency_replay=None,frame_disk_cache=None,frame_disk_cache_bytes=DEFAULT_FRAME_DISK_BYTES):
+    def __init__(self,root,*,split,horizon=4,cache_bytes=128*1024*1024,ffmpeg=None,frame_stack=None,tick_stride_range=(1,1),seed=0,frame_size=None,action_format=ACTION_WIRE_FORMAT,_episode_inputs=None,_dataset_info=None,_executable_suffix=False,latency_replay=None,frame_disk_cache=None,frame_disk_cache_bytes=DEFAULT_FRAME_DISK_BYTES):
         if split not in ('train','eval') or horizon not in (4,8): raise ValueError('invalid split/horizon')
-        if action_format not in ('action-v1','action-v2'):raise ValueError('unknown dataset action format')
-        self.action_format=action_format;self.is_v2=action_format=='action-v2'
+        if action_format!=ACTION_WIRE_FORMAT:raise ValueError('unknown dataset action format')
+        self.action_format=action_format
         info = _dataset_info
         if info is None:
             info = json.loads((Path(root)/'meta/info.json').read_text(encoding='utf8'))
-        if info.get('action_format','action-v1')!=action_format:raise ValueError('dataset action format mismatch; v1 policy requires v1 data until Step B')
+        if info.get('action_format')!=ACTION_WIRE_FORMAT:raise ValueError('dataset requires Action format')
         from ..core.deployment import DeploymentContract
         self.deployment_contract=DeploymentContract.from_dict(info['deployment_contract']) if info.get('deployment_contract') is not None else None
+        if frame_stack is None:
+            frame_stack=4 if self.deployment_contract is not None else 1
         if frame_size is None:
             from ..core.vision_geometry import LEGACY_SQUARE_HW
             frame_size=self.deployment_contract.frame_size if self.deployment_contract is not None else LEGACY_SQUARE_HW
-        if self.deployment_contract is not None and (not self.is_v2 or tuple(frame_size)!=self.deployment_contract.frame_size or frame_stack!=4):raise ValueError('dataset deployment spatial/format mismatch')
+        if self.deployment_contract is not None and (tuple(frame_size)!=self.deployment_contract.frame_size or frame_stack!=4):raise ValueError('dataset deployment spatial/format mismatch')
         self.align_state = self.deployment_contract is not None and self.deployment_contract.capture_target == 'window_client'
         self.first_action_index = int(_executable_suffix and self.align_state)
         if latency_replay is not None and (not self.first_action_index or split!='train'):
             raise ValueError('latency replay requires verified selected-window executable-suffix training')
-        self.motion=None;self.label_config_id=None
-        if self.is_v2:
-            motion_config = info['compiler_config']['motion']
-            self.motion = MotionSpec(**motion_config_kwargs(motion_config, require_axis_range=True))
-            self.label_config_id = label_config_id(v2_label_config(self.motion))
-            if info.get('schema_version')!='0.5' or info.get('compiler_config_id')!=self.label_config_id:raise ValueError('unknown v2 dataset compiler')
+        motion_config = info['compiler_config']['motion']
+        self.motion = MotionSpec(**motion_config_kwargs(motion_config, require_axis_range=True))
+        self.label_config_id = label_config_id(action_label_config(self.motion))
+        if info.get('schema_version')!='0.5' or info.get('compiler_config_id')!=self.label_config_id:raise ValueError('unknown Action dataset compiler')
         if self.deployment_contract is not None:
             c=self.deployment_contract
             if self.motion!=c.motion or info.get('profile')!=c.action_profile or info.get('video_profile')!=c.recording_encoding or info.get('crf')!=c.recording_crf:raise ValueError('dataset deployment motion/profile/transport mismatch')
@@ -628,7 +629,7 @@ class LeGamerWindowDataset:
             (base/'staging_manifest.json').is_file() for base in (self.root, self.root.parent)
         ):
             label_cache_dir = self.root/'.aligned-label-cache'
-        mask_cache_dir = label_cache_dir if self.is_v2 else None
+        mask_cache_dir = label_cache_dir
         episode_inputs = _episode_inputs if _episode_inputs is not None else (
             (eid, marker, json.loads(marker['meta_json']), None)
             for eid, marker in _episode_markers(self.root)
@@ -664,29 +665,23 @@ class LeGamerWindowDataset:
             elif projection is None and not _signal_order_matches(signal_table, eid, replay.meta.start_ns):
                 raise ValueError('invalid signal episode/tick order')
             packed_masks = None
-            if replay.source_kind == 'window_capture' and self.is_v2:
+            if replay.source_kind == 'window_capture':
                 if projection is None:
-                    packed_masks = _raw_v2_window_masks(signal_table, self.label_config_id,
+                    packed_masks = _raw_action_window_masks(signal_table, self.label_config_id,
                                                         checksum, mask_cache_dir, eid)
-                    signals = _ArrowRows(signal_table.drop(_V2_WINDOW_MASKS))
-            elif replay.source_kind=='window_capture':
-                from ..core.window_labels import LABELER_VERSION,CONFIG_ID
-                for row in _signal_validation_rows(signal_table, 'compiler_config_id', 'input_state_known'):
-                    if row['labeler_version']==LABELER_VERSION:
-                        if row.get('compiler_config_id')!=CONFIG_ID:raise ValueError('unknown window label compiler')
-                        if len(row.get('supported',()))!=63 or any(type(x) is not bool for x in row['supported']):raise ValueError('invalid supported mask')
-                        if row['loss_mask'] and not row.get('input_state_known'):raise ValueError('label without causal held state')
-                    elif row['labeler_version']!='window-unlabeled-v1':raise ValueError('unknown window label version')
+                    signals = _ArrowRows(signal_table.drop(_ACTION_WINDOW_MASKS))
             if replay.source_kind=='teacher_adapter':
-                for row in _signal_validation_rows(signal_table, 'action_json'):
-                    if row['labeler_version']!='teacher-adapter-v1' or len(row.get('supported',()))!=63:raise ValueError('invalid teacher label contract')
+                for row in _signal_validation_rows(signal_table, 'action_json', 'action_format'):
+                    if (row.get('labeler_version') != 'teacher-action' or row.get('action_format') != ACTION_WIRE_FORMAT
+                            or len(row.get('supported', ())) != len(FALSE112)):
+                        raise ValueError('invalid teacher label contract')
                     if row['loss_mask'] and not row.get('action_json'):raise ValueError('teacher action missing')
             terminal = replay._terminal_ns
             frame_table = replay.frames.table
             frame_index = replay._frame_index
             cursor_columns = ('cursor_valid','cursor_u','cursor_v','cursor_visible','client_width','client_height')
             cursor_rows = _ArrowRows(frame_table.select([k for k in cursor_columns if k in frame_table.column_names]))
-            align_labels = (self.is_v2 and frame_stack == 4 and replay.source_kind == 'window_capture'
+            align_labels = (frame_stack == 4 and replay.source_kind == 'window_capture'
                             and 'pen_state_json' not in signal_table.column_names)
             replay_publications = latency_replay is not None and align_labels
             valid = None
@@ -737,9 +732,9 @@ class LeGamerWindowDataset:
                 # A different alignment setup can require the original labels.
                 if projection is not None:
                     signal_table = asset.read()
-                    packed_masks = _raw_v2_window_masks(signal_table, self.label_config_id,
+                    packed_masks = _raw_action_window_masks(signal_table, self.label_config_id,
                                                         checksum, mask_cache_dir, eid)
-                    signals = _ArrowRows(signal_table.drop(_V2_WINDOW_MASKS))
+                    signals = _ArrowRows(signal_table.drop(_ACTION_WINDOW_MASKS))
                 table = signals.table
                 if table.nbytes >= _LAZY_SIGNAL_MIN_BYTES and len(asset.content) <= table.nbytes // 2:
                     signals = _ParquetSignalRows(asset, table.column_names, signal_cache, footer_cache)
@@ -873,9 +868,9 @@ class LeGamerWindowDataset:
         tick = row['tick_index']
         codes = (_NEUTRAL_COMMANDS if commands == _NEUTRAL_PACKED_COMMANDS
                  else tuple(code for byte in commands for code in _COMMAND_GROUPS[byte]))
-        step = ActionStepV2(str(tick), tick * 50, dx=dx, dy=dy, wheel_y=wheel,
+        step = ActionStep(str(tick), tick * 50, dx=dx, dy=dy, wheel_y=wheel,
                             kind=KINDS[flags >> 2], commands=codes)
-        carrier = ActionLabelV2(step, _unpack_mask(packed_mask), motion=self.motion,
+        carrier = ActionLabel(step, _unpack_mask(packed_mask), motion=self.motion,
                                 profile=self.motion.profile)
         return step, carrier
 
@@ -897,7 +892,7 @@ class LeGamerWindowDataset:
                 labels = iter_window_labels(
                     replay._input_events(), label_frames, start_ns=replay.meta.start_ns, input_enabled=True,
                     action_format=self.action_format, motion=self.motion, decisions=label_times,
-                    _encode_v2=_pack_aligned_action,
+                    _encode_action=_pack_aligned_action,
                 )
                 batches = []
                 while batch := list(islice(labels, _ALIGNED_LABEL_BATCH_ROWS)):
@@ -905,7 +900,7 @@ class LeGamerWindowDataset:
                     del batch
                 # Some batches may contain only masked actions or no rejection reasons.
                 table = pa.concat_tables(batches, promote_options='default')
-                for name, mask in zip(_V2_WINDOW_MASKS, _pack_v2_window_masks(table, self.label_config_id), strict=True):
+                for name, mask in zip(_ACTION_WINDOW_MASKS, _pack_action_window_masks(table, self.label_config_id), strict=True):
                     column = pa.Array.from_buffers(pa.binary(mask.shape[1]), len(mask),
                                                    [None, pa.py_buffer(mask)])
                     table = table.set_column(table.schema.get_field_index(name), name, column)
@@ -926,7 +921,7 @@ class LeGamerWindowDataset:
             table = load_or_compile(
                 self.root / '.aligned-label-cache', eid, aligned_key, compile_table,
             )
-            aligned = (_ArrowRows(table.drop(_V2_WINDOW_MASKS)), _packed_window_mask_views(table),
+            aligned = (_ArrowRows(table.drop(_ACTION_WINDOW_MASKS)), _packed_window_mask_views(table),
                        np.asarray(label_times, dtype=np.int64))
         return aligned, aligned_key
 
@@ -1126,7 +1121,7 @@ class LeGamerWindowDataset:
 
     def _training_frame_selection(self, eid, episode, tick, position, decision, frame_decision_ns):
         replay = episode['replay']
-        publications = replay.source_kind == 'window_capture' and self.is_v2
+        publications = replay.source_kind == 'window_capture'
         origin = replay.meta.start_ns
         if publications:
             if frame_decision_ns is None or frame_decision_ns > decision:
@@ -1163,7 +1158,7 @@ class LeGamerWindowDataset:
         for eid, tick in requests:
             windows = ranges.setdefault(eid, set())
             if self.episodes[eid]['aligned'] is None:
-                start = tick - int(self.is_v2 and tick > 0)
+                start = tick - int(tick > 0)
                 windows.add((start, tick + self.horizon))
 
         chunk_rows = {}
@@ -1181,7 +1176,7 @@ class LeGamerWindowDataset:
             }
 
         decoded_actions = self._training_actions if self._training_actions is not None else {}
-        decoded_pen = {} if self.is_v2 else None
+        decoded_pen = {}
         share_frames = self.assembler.frame_stack == 4 and self.assembler.frame_size is not None
         # Frame IDs are local to an episode. The transformed pixels live only
         # until the chunk's adjacent clips have been packed into their slab.
@@ -1265,7 +1260,7 @@ class LeGamerWindowDataset:
             prior = signals[prior_index] if prior_index is not None else None
             prior_key = ('aligned', prior_index)
         else:
-            start = tick - int(self.is_v2 and tick > 0)
+            start = tick - int(tick > 0)
             stop = tick + self.horizon
             if signal_rows is None:
                 labels = signals[start:stop]
@@ -1284,21 +1279,10 @@ class LeGamerWindowDataset:
         cursor=(latest['cursor_u'],latest['cursor_v']) if cursor_valid else (0.,0.)
         held = tuple(row['held_before']) if packed_masks is None else _unpack_mask(packed_masks[0][row_index])
         window=episode['replay'].source_kind=='window_capture'
-        replay_video=episode['replay'].source_kind in ('video_import','teacher_adapter','lumine2_import')+DISTILL_SOURCES
-        known=window and row.get('labeler_version')==('window-labeled-v2' if self.is_v2 else 'window-labeled-v1') and row.get('input_state_known') is True
-        # Recorded v2 capabilities are label metadata, not live actuator authority.
-        if self.is_v2:
-            state_supported = FALSE112
-        elif replay_video or known:
-            state_supported = tuple(row['supported'])
-        elif window:
-            state_supported = (False,) * len(CHANNELS)
-        else:
-            state_supported = (True,) + (False,) * (len(CHANNELS) - 1)
-        state_type=ActionStateV2 if self.is_v2 else ActionState
-        state=state_type(profile=episode['replay'].meta.profile,cursor_uv=cursor,cursor_position_valid=cursor_valid,cursor_visible=bool(latest and latest.get('cursor_visible',True)),
-                          width=latest.get('client_width',256) if latest else 256,height=latest.get('client_height',256) if latest else 256,held=held,owned=FALSE112 if self.is_v2 else held,
-                          supported=state_supported,
+        known=window and row.get('input_state_known') is True
+        state=ActionState(profile=episode['replay'].meta.profile,cursor_uv=cursor,cursor_position_valid=cursor_valid,cursor_visible=bool(latest and latest.get('cursor_visible',True)),
+                          width=latest.get('client_width',256) if latest else 256,height=latest.get('client_height',256) if latest else 256,held=held,owned=FALSE112,
+                          supported=FALSE112,
                           kind='SOURCE_MISSING' if window and not known else 'STATE',last_executed=(0.,0.,0.),dt=self.tick_dt[eid,tick]/1e9)
         committed=None
         if prior is not None:
@@ -1307,7 +1291,7 @@ class LeGamerWindowDataset:
                 committed,_=self._decode_action(prior, eid, prior_key, decoded_actions, aligned_mask=prior_mask)
                 state=replace(state,last_executed=(committed.dx,committed.dy,committed.wheel_y))
         # Live inference reads the clip published when the latest frame arrived.
-        frame_decision_ns = frame_anchor if window and self.is_v2 and self.assembler.frame_stack == 4 else None
+        frame_decision_ns = frame_anchor if window and self.assembler.frame_stack == 4 else None
         cached_resize = episode.get('cached_resize') if resized_frames is not None else None
 
         def get_image(index):
@@ -1375,21 +1359,18 @@ class LeGamerWindowDataset:
                 aligned_mask = packed_masks[1][j] if aligned is not None else None
                 step,carrier=self._decode_action(label, eid, ('aligned', j) if aligned is not None else j,
                                                  decoded_actions, aligned_mask=aligned_mask)
-                if self.is_v2:
-                    if aligned is None:
-                        supported = tuple(label['supported']) if packed_masks is None else _unpack_mask(packed_masks[1][j])
-                        if carrier.motion!=self.motion or carrier.observed_label_mask!=supported:raise ValueError('v2 label metadata mismatch')
+                if aligned is None:
+                    supported = tuple(label['supported']) if packed_masks is None else _unpack_mask(packed_masks[1][j])
+                    if carrier.motion!=self.motion or carrier.observed_label_mask!=supported:raise ValueError('Action label metadata mismatch')
                 if aligned is not None:
                     step = replace(step, offset_ms=future * (FRAME_PERIOD_NS // 1_000_000))
-            else: step=(ActionStepV2 if self.is_v2 else ActionStep)(f'pad-{future}',future*50,kind='PAD')
-            if self.is_v2:
-                channel_masks.append(carrier.observed_label_mask if valid else (False,)*112)
-                actuator_caps.append(carrier.actuator_capabilities if valid else None)
+            else: step=ActionStep(f'pad-{future}',future*50,kind='PAD')
+            channel_masks.append(carrier.observed_label_mask if valid else (False,)*112)
+            actuator_caps.append(carrier.actuator_capabilities if valid else None)
             steps.append(step); mask.append(valid)
-        if self.is_v2:
-            observed = tuple(row['supported']) if packed_masks is None else _unpack_mask(packed_masks[1][row_index])
-            sample.update(action_format='action-v2',motion=self.motion,channel_table_hash=CHANNEL_TABLE_HASH,channel_label_mask=tuple(channel_masks),actuator_capabilities=tuple(actuator_caps),observation_supported=observed,ownership_observed=False)
-        if self.is_v2 and 'pen_state_json' in row:
+        observed = tuple(row['supported']) if packed_masks is None else _unpack_mask(packed_masks[1][row_index])
+        sample.update(action_format=ACTION_WIRE_FORMAT,motion=self.motion,channel_table_hash=CHANNEL_TABLE_HASH,channel_label_mask=tuple(channel_masks),actuator_capabilities=tuple(actuator_caps),observation_supported=observed,ownership_observed=False)
+        if 'pen_state_json' in row:
             if type(row.get('pen_state_available_ns')) is not int or not 0<=row['pen_state_available_ns']<=decision:raise ValueError('noncausal pen observation')
             sample['pen_state']=_pen_values(row['pen_state_json'], decoded_pen)
             sample['pen_observation_mask']=bits(tuple(row['pen_observation_mask']),8)

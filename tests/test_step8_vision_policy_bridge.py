@@ -30,7 +30,7 @@ def test_real_policy_compacts_frames_and_retains_bounded_kv():
 def test_full_action_path_uses_images_goal_and_has_early_gradients():
     import torch
     p,s=setup();p.train();outputs=[]
-    h,state=p.features(s);a=p.action(h,[state])['dx_logits'][:,0];outputs.append(a)
+    h,state=p.features(s);a=p.action(h,[state])['motion'][:,0];outputs.append(a)
     a.square().mean().backward()
     for weight in [p.vision.encoder[0].weight,p.vision.film.affine.weight,p.vision.query.weight]:
         assert weight.grad is not None and weight.grad.isfinite().all() and weight.grad.abs().sum()>0
@@ -38,8 +38,8 @@ def test_full_action_path_uses_images_goal_and_has_early_gradients():
     assert not p.lm.training and next(p.lm.parameters()).dtype==torch.float32
     p.eval()
     with torch.no_grad():
-        p.reset_memory();h,st=p.features(dict(s,images=np.zeros_like(s['images'])));blank=p.action(h,[st])['dx_logits'][:,0]
-        p.reset_memory();h,st=p.features(dict(s,goal_text='Click blue.'));blue=p.action(h,[st])['dx_logits'][:,0]
+        p.reset_memory();h,st=p.features(dict(s,images=np.zeros_like(s['images'])));blank=p.action(h,[st])['motion'][:,0]
+        p.reset_memory();h,st=p.features(dict(s,goal_text='Click blue.'));blue=p.action(h,[st])['motion'][:,0]
     assert (a.detach()-blank).abs().max()>1e-6
     assert (a.detach()-blue).abs().max()>1e-6
 

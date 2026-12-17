@@ -59,9 +59,8 @@ class SettingsInfo:
     ffmpeg:str                   # resolved executable, or why none was accepted
     ffmpeg_ok:bool|None          # None: the background probe has not answered yet
     ffmpeg_from_env:bool         # LEGAMER_FFMPEG chose it
-    action_format:str
     capture:str
-    motion:str                   # '' for action-v1
+    motion:str
     record_key_failed:bool
     cli_record_audio:bool
     auto_game_dir:bool
@@ -274,7 +273,7 @@ class SettingsDialog(QDialog):
         self.row('로컬 피드백 포트', controls, 'feedback_port', first=True)
         self.help['feedback_port'].setText('0은 끔. 1024–65535를 설정하면 다음 실행부터 127.0.0.1에서 수신합니다. 안티치트 게임에는 사용하지 마세요.')
         self.info={}
-        for i,(key,title) in enumerate((('prefs','설정 파일'),('ffmpeg','ffmpeg'),('action_format','행동 형식'),('motion','움직임'),('capture','캡처'))):
+        for i,(key,title) in enumerate((('prefs','설정 파일'),('ffmpeg','ffmpeg'),('motion','Action'),('capture','캡처'))):
             if i:self.body.addSpacing(10)
             line=QHBoxLayout();line.setSpacing(12);name=label(title,9.5,'muted');name.setFixedWidth(84);value=PathLabel()
             line.addWidget(name);line.addWidget(value,1);self.body.addLayout(line);self.info[key]=value
@@ -334,7 +333,7 @@ class SettingsDialog(QDialog):
     def refresh_info(self,info,key):
         self.info['prefs'].set_path(info.prefs_path or '데모 · 파일에 저장하지 않음')
         self.info['ffmpeg'].set_path(info.ffmpeg+('  (LEGAMER_FFMPEG)' if info.ffmpeg_from_env else ''))
-        self.info['action_format'].set_path(info.action_format);self.info['motion'].set_path(info.motion or '없음 (action-v1)');self.info['capture'].set_path(info.capture)
+        self.info['motion'].set_path(info.motion or '기본');self.info['capture'].set_path(info.capture)
         states={'ffmpeg':(info.ffmpeg_ok,'ffmpeg 확인 중' if info.ffmpeg_ok is None else 'ffmpeg 찾음' if info.ffmpeg_ok else 'ffmpeg를 찾지 못함 · 아래 환경·정보를 확인하세요'),
             'record_key':(not info.record_key_failed,f'녹화 키 {key} 등록됨' if not info.record_key_failed else f'녹화 키 {key} 등록 실패 · 다른 앱이 사용 중'),
             'prefs':(bool(info.prefs_path) and not info.prefs_error,info.prefs_error or ('설정 파일에 저장됨' if info.prefs_path else '데모 · 설정을 파일에 저장하지 않음'))}

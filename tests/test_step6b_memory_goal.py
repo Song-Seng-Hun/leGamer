@@ -8,7 +8,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from legamer.envs.memory_cue import MemoryCueEnv,MemoryCueOracle
-from legamer.core.codec import ActionStep,CHANNELS
+from legamer.core.action import ActionStep
+from legamer.core.action_registry import PHYSICAL_CHANNELS as CHANNELS
 
 
 def test_memory_oracle_determinism_and_hidden_cue_is_not_external_state():
@@ -21,7 +22,7 @@ def test_memory_oracle_determinism_and_hidden_cue_is_not_external_state():
     assert traces[0]==traces[1]
     a=MemoryCueEnv();b=MemoryCueEnv();a.reset(7,cue_index=0);b.reset(7,cue_index=1)
     assert not np.array_equal(a.observe().image,b.observe().image)
-    move=ActionStep('cheat',0,dx=32,commands=(3,)+(0,)*62)
+    move=ActionStep('cheat',0,dx=32,commands=(3,)+(0,)*111)
     for _ in range(10):a.step(move);b.step(ActionStep('wait',0))
     assert a.phase=='choice' and np.array_equal(a.observe().image,b.observe().image)
     assert a.observe().goal_text==b.observe().goal_text and a.action_state()==b.action_state()
@@ -38,8 +39,9 @@ def setup_policy(mem=0,budget=32):
     cfg=HierarchicalHNetConfig(stages=(StageSpec(dim=32,enc_layers=1,dec_layers=1,target_ratio=.5,head_dim=16,gdn_chunk_size=8,gate_rank=16,skip_dropout=0.),),center=CenterSpec(dim=64,pattern='GA',head_dim=16,kv_ratio=2,n_sinks=2,gdn_chunk_size=8,gate_rank=16,lattice_dim=16),n_depth_regs=2,attnres_dyn_rank=8)
     vc=VisionHiTConfig(patch_size=32,d_lv1=32,d_lv2=48,d_lv3=64,heads_lv1=4,heads_lv2=4,heads_lv3=4,num_slots=2,window_size=2,ffn_mult=2.)
     p=HNetBCPolicy(HierarchicalHNetLM(cfg),vision_cfg=vc,vision_backend='hit',num_mem_tokens=mem,max_center_tokens=budget)
-    from legamer.core.codec import ActionState
-    sample=dict(images=np.zeros((4,3,256,256),np.uint8),frame_ids=(None,None,None,'f0'),goal_text='Click red.',state=ActionState(supported=(True,)+(False,)*62),episode_id='ep',decision_ns=0,target_version='window',control_source='demo',input_epoch=1)
+    from legamer.core.action import ActionState
+    sample=dict(images=np.zeros((4,3,256,256),np.uint8),frame_ids=(None,None,None,'f0'),goal_text='Click red.',state=ActionState(supported=(True,)+(False,)*111),episode_id='ep',decision_ns=0,target_version='window',control_source='demo',input_epoch=1)
+    p.training_capabilities=(True,)+(False,)*111
     return p,sample
 
 

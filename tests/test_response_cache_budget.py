@@ -22,7 +22,7 @@ def test_response_cache_reports_growth_keeps_hits_and_stops_distill_miss(tmp_pat
         return {'content': '{"steps":[{},{},{},{}]}'}
 
     def ask(teacher, goal):
-        return _ask(teacher, np.zeros((8, 8, 3), dtype=np.uint8), goal, (False,)*63,
+        return _ask(teacher, np.zeros((8, 8, 3), dtype=np.uint8), goal, (False,)*112,
                     {'mode': 'relabel', 'tick': 0}, stats, cache=teacher.response_cache)
 
     monkeypatch.setattr(first, '_send', answer)

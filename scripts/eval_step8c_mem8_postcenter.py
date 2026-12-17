@@ -9,6 +9,7 @@ from legamer.adapters.hnets import HNetBCPolicy
 import eval_memory_ablation as ab
 import eval_saturation_gate as gate
 from legamer.envs.memory_cue import MemoryCueEnv,MemoryCueOracle,balanced_memory_cases
+from eval_memory_ablation import first_action_loss
 ROOT=Path(r'E:\dev\ml_proj\runs\legamer_step8c_mem8_postcenter')
 WARM=Path(r'E:\dev\ml_proj\runs\legamer_step8b_hit_bridge\gate\gate-passed.pt')
 ARMS=('A_hit','B_hit','C_hit_post')
@@ -71,7 +72,7 @@ def prepare():
     write(ROOT/'recipe.json',recipe);p=build(0);c=build(8);s,_=next(gate.goal_demonstrations(400))
     with torch.no_grad(),torch.autocast('cuda',dtype=torch.float16):
         h,st=p.features(s);v,vt=c.features(s);a=p.action(h,[st]);b=c.action(v,[vt])
-    assert torch.equal(h,v) and all(torch.equal(a[k],b[k]) for k in ('dx_logits','dy_logits','channel_logits'))
+    assert torch.equal(h,v) and all(torch.equal(a[k],b[k]) for k in ('coarse_logits','motion','channel_logits'))
     p.reset_memory();c.reset_memory()
     with torch.no_grad():c.memory.read_scale.fill_(.2)
     parity=[]
@@ -90,10 +91,7 @@ def prepare():
         emit(dict(stage='cache',mode=mode,goals=len(data[mode]['goals']),memory=len(data[mode]['memory']),seconds=time.monotonic()-start))
     torch.save(data,ROOT/'train-cache.pt');p.reset_memory();del p;gc.collect();torch.cuda.empty_cache()
 def loss_at(p,h,st,target,goal):
-    z=p.action(h,[st]);t=torch.tensor(target,device='cuda')
-    loss=(F.cross_entropy(z['dx_logits'][:,0].float(),t[0].view(1))+F.cross_entropy(z['dy_logits'][:,0].float(),t[1].view(1)))/2+4*F.cross_entropy(z['channel_logits'][:,0,0].float(),t[2].view(1))
-    if not goal:loss=loss+.25*F.cross_entropy(z['wheel_logits'][:,0].float(),torch.ones(1,device='cuda',dtype=torch.long))+.1*F.binary_cross_entropy_with_logits(z['text_commit_gate'][:,0].float(),torch.zeros(1,device='cuda'))
-    return loss
+    return first_action_loss(p.action,h,[st],[target])
 def episode_update(p,rows,opt,stateless,goal,deadline):
     p.reset_memory();opt.zero_grad(set_to_none=True);chunk=[];total=0.;count=0
     for i,(base,st,target,phase) in enumerate(rows):

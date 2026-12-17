@@ -9,12 +9,18 @@ from legamer.dataset.feedback import FeedbackEvent,write_episode_feedback,read_e
 from legamer.runtime.feedback_bridge import ANTI_CHEAT_NOTICE,LoopbackFeedbackBridge,parse_feedback_json_line,read_feedback_jsonl
 
 
-def record(root):
+def record(root, *, tail_frames=0):
     from legamer.envs.synthetic_ui import SyntheticUIEnv,OracleRelativePolicy
     from legamer.dataset.recorder import EpisodeRecorder
     env=SyntheticUIEnv();env.reset(133,'train','click')
     with EpisodeRecorder(root,env) as rec:
-        OracleRelativePolicy().run(env,on_events=rec.record_events);eid=rec.finalize()
+        OracleRelativePolicy().run(env,on_events=rec.record_events)
+        if tail_frames:
+            from legamer.core.codec import Event
+            at=rec.raw[-1].occurred_ns//1_000_000
+            for offset in range(1,tail_frames+1):
+                rec.record_events((Event(at+offset*50,'move',value=(0,0)),))
+        eid=rec.finalize()
     return eid
 
 
@@ -179,7 +185,8 @@ def test_quality_trainer_neutral_default_masking_and_weighted_gradient(tmp_path,
     from legamer.adapters.hnets import HNetBCPolicy
     setup=runpy.run_path(str(Path(__file__).with_name('test_step6b_memory_goal.py')))['setup_policy']
     torch.set_num_threads(1);base,_=setup();policy=HNetBCPolicy(base.lm,max_center_tokens=32)
-    root=tmp_path/'game';eid=record(root)
+    policy.training_capabilities = base.training_capabilities
+    root=tmp_path/'game';eid=record(root, tail_frames=4)
     plain=MixedGameTrainer(policy,{'game':root},keep_idle_ratio=1.,seed=5,drop_prob=0.)
     neutral=MixedGameTrainer(policy,{'game':root},keep_idle_ratio=1.,seed=5,drop_prob=0.,use_quality_weights=True)
     _,s1=plain._next_sample();_,s2=neutral._next_sample();assert s1['decision_ns']==s2['decision_ns'] and s2['quality_weight']==1 and 'quality_weight' not in s1

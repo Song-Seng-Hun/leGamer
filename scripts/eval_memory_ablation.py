@@ -18,7 +18,7 @@ import torch.nn.functional as F
 
 from legamer.adapters.hnets import HNetBCPolicy,VisionHiTConfig
 
-from legamer.core.codec import ActionStep,ActionState,MOTION,VirtualExecutor
+from legamer.core.action import ActionState, ActionStep, MotionSpec, create_executor
 
 from legamer.core.schema import FrameRecord
 
@@ -102,15 +102,31 @@ def sample(obs,state,episode,tick,frames,pictures):
 
     return ObservationAssembler().assemble(episode,now,frames,pictures.__getitem__,goal_text=obs.goal_text,state=state)
 
-def head_loss(policy,s,target):
+def first_action_loss(action, hidden, states, targets):
+    # Evaluate the continuous anchor/residual and observed LMB jointly.
+    # The diagnostics supervise only the first physical step.
+    targets = torch.as_tensor(targets, device=hidden.device)
+    batch = targets.size(0)
+    horizon = action.cfg.horizon
+    valid = torch.zeros((batch, horizon), device=hidden.device, dtype=torch.bool)
+    valid[:, 0] = True
+    dx = torch.zeros_like(valid, dtype=torch.float32)
+    dy = torch.zeros_like(dx)
+    dx[:, 0], dy[:, 0] = targets[:, 0], targets[:, 1]
+    channels = torch.zeros((batch, horizon, 112), device=hidden.device, dtype=torch.long)
+    channels[:, 0, 0] = targets[:, 2].long()
+    observed = torch.zeros_like(channels, dtype=torch.bool)
+    observed[:, 0, 0] = True
+    packed = dict(dx=dx, dy=dy, channels=channels, wheel=torch.zeros_like(dx),
+                  text=torch.zeros_like(dx), channel_label_mask=observed,
+                  training_capabilities=observed)
+    return action.compute_action_losses(hidden, states, packed, valid_steps=valid)['loss']
 
-    hidden,state=policy.features(s);mask=torch.tensor([[True,False,False,False]],device='cuda')
 
-    z=policy.action(hidden,[state],valid_steps=mask)
+def head_loss(policy, sample, target):
+    hidden, state = policy.features(sample)
+    return first_action_loss(policy.action, hidden, [state], [[target.dx, target.dy, target.commands[0]]])
 
-    ce=lambda key,value:F.cross_entropy(z[key][:,0].float(),torch.tensor([value],device='cuda'))
-
-    return (ce('dx_logits',target.dx)+ce('dy_logits',target.dy))/2+4*F.cross_entropy(z['channel_logits'][:,0,0].float(),torch.tensor([target.commands[0]],device='cuda'))+.25*ce('wheel_logits',1)+.1*F.binary_cross_entropy_with_logits(z['text_commit_gate'][:,0].float(),torch.zeros(1,device='cuda'))
 
 def step_optimizer(policy,opt,scaler):
 
@@ -138,21 +154,21 @@ def warm_data(i,j):
 
     if j%2:env.cursor=tuple(min(255,max(0,v+rng.uniform(-2,2))) for v in (target.handle if target.kind=='slider' else target.center))
 
-    obs=env.observe();tx,ty=target.handle if target.kind=='slider' else target.center;x,y=env.cursor;commands=[0]*63
+    obs=env.observe();tx,ty=target.handle if target.kind=='slider' else target.center;x,y=env.cursor;commands=[0]*112
 
-    if abs(tx-x)<=3 and abs(ty-y)<=3:commands[0]=1 if target.kind=='slider' else 3;dx=dy=16
+    if abs(tx-x)<=3 and abs(ty-y)<=3:commands[0]=1 if target.kind=='slider' else 3;dx=dy=0.
 
-    else:dx=MOTION.quantize(tx-x);dy=MOTION.quantize(ty-y)
+    else:dx=(tx-x);dy=(ty-y)
 
     if target.kind=='slider' and j%4==3:
 
         # Known drag-in-progress recovery snapshot, never a future target input.
 
-        held=(True,)+(False,)*62;state=ActionState(cursor_uv=obs.cursor_uv,held=held,owned=held,supported=(True,)+(False,)*62)
+        held=(True,)+(False,)*111;state=ActionState(cursor_uv=obs.cursor_uv,held=held,owned=held,supported=(True,)+(False,)*111)
 
-        tx=target.bbox[2]-8;dx=MOTION.quantize(tx-x);dy=MOTION.quantize(ty-y);commands[0]=2 if abs(tx-x)<=3 else 0
+        tx=target.bbox[2]-8;dx=(tx-x);dy=(ty-y);commands[0]=2 if abs(tx-x)<=3 else 0
 
-    else:state=ActionState(cursor_uv=obs.cursor_uv,supported=(True,)+(False,)*62)
+    else:state=ActionState(cursor_uv=obs.cursor_uv,supported=(True,)+(False,)*111)
 
     return sample(obs,state,f'goal-train-{i}-{j}',0,[],{}),ActionStep('train',0,dx,dy,tuple(commands))
 

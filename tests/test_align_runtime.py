@@ -4,7 +4,7 @@ from pathlib import Path
 import json,os,time
 import pytest
 from legamer.core.deployment import DeploymentContract,ActuatorSnapshot,format_goal
-from legamer.core.action_v2 import ActionStateV2,ActionChunkV2,ActionStepV2,MotionSpec
+from legamer.core.action import ActionState,ActionChunk,ActionStep,MotionSpec
 from legamer.runtime.async_pipeline import AsyncPipeline,AsyncConfig,BackendSpec
 from test_temporal_runtime import FakeCapture
 
@@ -42,19 +42,19 @@ class AlignPolicy:
     def __init__(self,audit='',deployment_contract=None,action_format='action-v2',action_profile='ui_client_px',policy_checkpoint=None,valid=True):
         self.audit=audit;self.action_format=action_format;self.deployment_contract=DeploymentContract.from_dict(deployment_contract);self.validated_artifact=valid
     def prewarm(self,sample):
-        assert type(sample['state']) is ActionStateV2 and len(sample['state'].held)==112
+        assert type(sample['state']) is ActionState and len(sample['state'].held)==112
         assert sample['state'].cursor_uv[0]==100/1919 and sample['state_valid'] is True
         assert 0<sample['state_sampled_ns']<=time.monotonic_ns()
         Path(self.audit).write_text(json.dumps(dict(prewarmed_ns=time.monotonic_ns(),sampled_ns=sample['state_sampled_ns'])))
     def predict_chunk(self,sample,*,commit_prefix):
-        return ActionChunkV2('align',tuple(ActionStepV2(str(i),i*50) for i in range(commit_prefix)),commit_prefix)
+        return ActionChunk('align',tuple(ActionStep(str(i),i*50) for i in range(commit_prefix)),commit_prefix)
     def close(self):pass
 
 class AlignActuator:
     def __init__(self,audit,deployment_contract=None,allow_os_input=False,learned_artifact_ready=False):
         assert not allow_os_input or learned_artifact_ready
         time.sleep(.12);self.audit=audit;Path(audit).write_text('constructed')
-    def state(self):return ActionStateV2(width=1920,height=1080,cursor_uv=(100/1919,100/1079),supported=DeploymentContract().capability_limits)
+    def state(self):return ActionState(width=1920,height=1080,cursor_uv=(100/1919,100/1079),supported=DeploymentContract().capability_limits)
     def execute_step(self,*a,**kw):return True
     def submit_plan(self,*a,**kw):return True
     def tick(self):return True
@@ -118,10 +118,10 @@ def test_builtin_platon_state_history_capacity_roundtrip_and_cleanup():
         assert slot.history == generic_slot.history == legacy_slot.history == 160
         assert slot.capacity == 8192 and generic_slot.capacity == legacy_slot.capacity == 16384
         assert generic_slot._attach().size - slot._attach().size == 160 * 8192
-        state = ActionStateV2(cursor_uv=(0.12345678901234567, 0.9876543210123456),
+        state = ActionState(cursor_uv=(0.12345678901234567, 0.9876543210123456),
                               width=2147483647, height=2147483647, dt=0.12345678901234567,
                               last_executed=(-1.7976931348623157e308, -1.7976931348623157e308, -1.))
-        step = ActionStepV2('3', 150, dx=-1.7976931348623157e308, dy=-1.7976931348623157e308,
+        step = ActionStep('3', 150, dx=-1.7976931348623157e308, dy=-1.7976931348623157e308,
                             commands=(3,) * 112, wheel_y=-1)
         start = time.monotonic_ns() - 1_000_000_000
         snapshots = [ActuatorSnapshot(state, start + i, i % 2 == 0, step, (.49999999999999994, -.5))
@@ -134,7 +134,7 @@ def test_builtin_platon_state_history_capacity_roundtrip_and_cleanup():
         assert _read_state(slot, at_ns=start + 10) == snapshots[10]
         assert _read_state(slot, at_ns=start + 15) == snapshots[15]
         assert _read_state(slot) == snapshots[-1]
-        long_step = ActionStepV2('custom-' + 'a' * 9000, 50)
+        long_step = ActionStep('custom-' + 'a' * 9000, 50)
         wide_snapshot = ActuatorSnapshot(state, start, True, long_step)
         _publish_state(generic_slot, wide_snapshot)
         assert _read_state(generic_slot) == wide_snapshot
@@ -320,13 +320,13 @@ def test_raw_v2_mask_cache_preserves_samples_and_source_checks(tmp_path, monkeyp
     eid, = direct.episode_ids
     cache = tmp_path/'.aligned-label-cache'/f'{eid}.raw-v2-masks.arrow'
     assert not cache.exists()
-    monkeypatch.setattr(window, '_RAW_V2_MASK_CACHE_MIN_ROWS', 1)
+    monkeypatch.setattr(window, '_RAW_ACTION_MASK_CACHE_MIN_ROWS', 1)
     cold = window.LeGamerWindowDataset(tmp_path, **options)
     assert cache.exists()
     with monkeypatch.context() as gate:
         def reject_pack(*args, **kwargs):
             pytest.fail('repacked validated source masks')
-        gate.setattr(window, '_pack_v2_window_masks', reject_pack)
+        gate.setattr(window, '_pack_action_window_masks', reject_pack)
         warm = window.LeGamerWindowDataset(tmp_path, **options)
     assert list(warm.index) == list(direct.index)
     for other in (cold, warm):
@@ -358,7 +358,7 @@ def test_raw_v2_mask_cache_preserves_samples_and_source_checks(tmp_path, monkeyp
     assets[f'signals/{eid}.parquet'] = sha256(signal.read_bytes()).hexdigest()
     field = meta.schema.get_field_index('assets_json')
     pq.write_table(meta.set_column(field, meta.schema.field(field), pa.array([json.dumps(assets)])), marker)
-    with pytest.raises(ValueError, match='v2 window label contract mismatch'):
+    with pytest.raises(ValueError, match='Action window label contract mismatch'):
         window.LeGamerWindowDataset(tmp_path, **options)
 
 
@@ -370,8 +370,8 @@ def test_recorded_v2_h264_recipe_to_policy_codec_and_fake_actuator(tmp_path, mon
     from legamer.dataset.window import LeGamerWindowDataset
     from legamer.core.codec import encode_chunk,decode_chunk
     from test_step3 import FakeClock,FakeBackend
-    from test_action_v2_head import make_policy
-    from test_action_v2_execution import setup
+    from test_action_head import make_policy
+    from test_action_execution import setup
     from legamer.runtime.async_backends import SafeActuatorBackend
     c=DeploymentContract(**SQUARE_RECIPE);clock=FakeClock();b=FakeBackend(clock)
     observer=BufferedInputObserver(123,b,clock,state_reader=lambda:([False]*112,[True]*112),action_format='action-v2')
@@ -628,7 +628,7 @@ def test_v2_tray_controller_and_cli_expose_same_recording_contract(tmp_path,targ
         assert checked==[report]
     for script in ('record_window.py','legamer_tray.py'):
         result=subprocess.run([sys.executable,'-B',str(root/'scripts'/script),'--help'],capture_output=True,text=True)
-        assert result.returncode==0 and '--action-format' in result.stdout
+        assert result.returncode==0 and '--action-format' not in result.stdout
 
 
 @pytest.mark.parametrize('axes', [None, [], [8192, 4096], [0, 256]])
@@ -678,20 +678,20 @@ def test_cuda_debug_diagnostic_preserves_caller_and_legacy_missing_state(monkeyp
     try:
         assert _read_state(slot) is None
         from dataclasses import asdict
-        slot.write(json.dumps(dict(state=asdict(ActionStateV2()))).encode())
+        slot.write(json.dumps(dict(state=asdict(ActionState()))).encode())
         with pytest.raises(ValueError,match='timestamped'):_read_state(slot)
     finally:slot.close(unlink=True)
 
 
 def test_supported_authority_is_not_a_neural_input():
     import torch
-    from test_action_v2_head import make_policy
+    from test_action_head import make_policy
     p=make_policy().eval();central=torch.randn(1,33,p.action.cfg.d_center)
-    off=ActionStateV2();on=replace(off,supported=DeploymentContract().capability_limits)
+    off=ActionState();on=replace(off,supported=DeploymentContract().capability_limits)
     with torch.no_grad():
         d=p.action.decoder;d.channel_head.weight.zero_();bias=d.channel_head.bias.view(112,4);bias.fill_(-20);bias[:,0]=20
-        from legamer.core.action_registry import CHANNELS_V2
-        w=CHANNELS_V2.index('W');bias[w,0]=-20;bias[w,1]=30
+        from legamer.core.action_registry import PHYSICAL_CHANNELS
+        w=PHYSICAL_CHANNELS.index('W');bias[w,0]=-20;bias[w,1]=30
         a=p.action(central,[p._state(off)]);b=p.action(central,[p._state(on)])
     for key in ('coarse_logits','residual','unclamped_motion','raw_channel_logits','hidden','wheel_logits','text_commit_gate'):
         assert torch.equal(a[key],b[key]),key
@@ -703,7 +703,7 @@ def test_actual_tiny_backend_artifact_load_and_source_curriculum(tmp_path):
     import pickle
     from unittest.mock import patch
     from dataclasses import asdict
-    from test_action_v2_head import make_policy,sample
+    from test_action_head import make_policy,sample
     from legamer.runtime.async_backends import HNetPolicyBackend
     from legamer.adapters.trainer import apply_condition_dropout
     c=DeploymentContract(**SQUARE_RECIPE);p=make_policy().eval();p.bind_deployment_contract(c);p.training_capabilities=c.capability_limits;p.successful_updates=1
@@ -740,13 +740,13 @@ def test_actual_tiny_backend_artifact_load_and_source_curriculum(tmp_path):
 def test_model_loop_keeps_warmup_format_and_live_expiry_boundaries(monkeypatch, case):
     from threading import Event
     from types import SimpleNamespace
-    from legamer.core.codec import ActionState
+    from legamer.core.action import ActionState
     from legamer.runtime import async_pipeline as owned
 
     now = 1_000_000_000
     max_age = 60_000_000
     age = max_age - int(case == 'one_ns_before_expiry')
-    state = ActionState() if case == 'warmup_format' else ActionStateV2()
+    state = SimpleNamespace(action_format='unsupported') if case == 'warmup_format' else ActionState()
     snapshot = ActuatorSnapshot(state, now - age)
     stop, ready = Event(), Event()
     calls = []
@@ -794,7 +794,7 @@ def test_transient_state_contention_retries_without_fabricated_state(monkeypatch
         def prewarm(self,sample):pass
         def predict_chunk(self,sample,**kw):stop.set();self.called=True
     stop=owned.SharedSignal(mp.get_context('spawn'));ready=owned.SharedSignal(mp.get_context('spawn'));backend=Backend();backend.called=False
-    snap=ActuatorSnapshot(ActionStateV2(),now);reads=iter((snap,None,snap))
+    snap=ActuatorSnapshot(ActionState(),now);reads=iter((snap,None,snap))
     monkeypatch.setattr(owned,'_read_state',lambda slot:next(reads))
     class Events:
         def put_nowait(self,event):pass
@@ -809,7 +809,7 @@ def test_model_uses_state_as_of_frame_while_validating_latest(monkeypatch, lates
     import multiprocessing as mp
     from threading import Event
     from types import SimpleNamespace
-    from legamer.core.action_v2 import ActionChunkV2, ActionStepV2
+    from legamer.core.action import ActionChunk, ActionStep
     from legamer.runtime import async_pipeline as ap
 
     anchor = 1_000_000_000
@@ -817,10 +817,10 @@ def test_model_uses_state_as_of_frame_while_validating_latest(monkeypatch, lates
     ns = 1_000_000
     stop, ready = Event(), Event()
     states = ap.SharedLatest(8192, mp.get_context('spawn'), history=3)
-    observed = ActionStateV2(cursor_uv=(.2, .3), cursor_position_valid=True, cursor_visible=True)
+    observed = ActionState(cursor_uv=(.2, .3), cursor_position_valid=True, cursor_visible=True)
     after = replace(observed, cursor_uv=(.9, .8), held=(True,) + (False,) * 111)
-    completed = ActionStepV2('before', 0, dx=1.)
-    newer = ActionStepV2('after', 0, dx=2.)
+    completed = ActionStep('before', 0, dx=1.)
+    newer = ActionStep('after', 0, dx=2.)
     calls = []
     try:
         for snapshot in (ActuatorSnapshot(observed, anchor - 20 * ns),
@@ -835,8 +835,8 @@ def test_model_uses_state_as_of_frame_while_validating_latest(monkeypatch, lates
             calls.append(sample)
             if skip_plan:
                 return None
-            steps = tuple(ActionStepV2(str(i), i*50) for i in range(4))
-            return ActionChunkV2('model', steps, 4)
+            steps = tuple(ActionStep(str(i), i*50) for i in range(4))
+            return ActionChunk('model', steps, 4)
 
         frames = SimpleNamespace(read=lambda *a, **kw: (1, dict(
             decision_ns=anchor, frame_capture_ns=(anchor,), frame_seq=1,

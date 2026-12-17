@@ -22,16 +22,15 @@ letterbox scale before SendInput. The geometry helper provides the explicit
 inverse when a canvas point is used. Bilinear resize implementations can differ
 slightly between PIL and Torch; coordinates/recipe are shared, not bit-identical pixels.
 
-For112-channel capture use `--action-format action-v2`. With the normal768 path
+With the normal 768px path
 the stored MotionSpec axis range defaults to8192physical pixels (override using
 `--motion-range`); no256px clipping is introduced. Dataset/artifact/runtime
 contract equality remains mandatory. Raw-count recording additionally uses
 `--motion-profile GAME_RAW_COUNTS` and requires a selected foreground window;
-it never derives counts from recentered/hidden cursor coordinates. V1 recording
-retains its old discrete range/labels. Changing recipes in an existing dataset
+it never derives counts from recentered/hidden cursor coordinates. Changing recipes in an existing dataset
 root is rejected; use another dataset root.
 
-V2 observation uses a message-only WM_INPUT owner for mouse and keyboard with
+Action observation uses a message-only WM_INPUT owner for mouse and keyboard with
 the canonical112channel registry. It includes X1/X2, extended scancodes and
 special Pause/Hangul/Hanja virtual keys. Absolute raw devices are rejected as
 raw-count sources. Horizontal wheel is recorded exactly as an unsupported

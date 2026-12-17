@@ -2,7 +2,7 @@
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 from .profiles import ActionProfile, DataView, StreamSettings
-from .codec import ActionState, ActionChunk
+from .action import ActionChunk, ActionState
 
 
 def ns(value, *, nullable=False):

@@ -1,13 +1,18 @@
 """Pure codec regressions ported from H-nets; no neural tests/imports."""
 import unittest
-from legamer.core.codec import (
-    CHANNELS,KEYBOARD,MODIFIERS,MOTION,ZERO,ActionState,ActionStep,ActionChunk,
-    ActionConflict,VirtualExecutor,RawEvent,compile_raw_events,encode_chunk,decode_chunk,
-)
+from legamer.core.codec import KEYBOARD, MODIFIERS, ActionConflict, VirtualExecutor, RawEvent, compile_raw_events, encode_chunk, decode_chunk
+from legamer.core.action import ActionState, ActionStep, ActionChunk, MotionSpec
+from legamer.core.action_registry import PHYSICAL_CHANNELS as CHANNELS
+
+
+def _fixture_action_chunk(*args, **kwargs):
+    from legamer.core.action import ActionChunk as Chunk
+    kwargs.setdefault('capabilities', (True,) * 112)
+    return Chunk(*args, **kwargs)
 
 
 def commands(**values):
-    c = [0] * 63
+    c = [0]*112
     for key, value in values.items():
         c[CHANNELS.index(key)] = value
     return tuple(c)
@@ -18,33 +23,26 @@ def step(sid='s0', offset=0, **kw):
 
 
 def chunk(steps, cid='c0', k=None, **kw):
-    return ActionChunk(cid, tuple(steps), len(steps) if k is None else k, **kw)
+    return _fixture_action_chunk(cid, tuple(steps), len(steps) if k is None else k, **kw)
 
 
 class CodecTests(unittest.TestCase):
-    def test_codebook_and_serialization(self):
-        self.assertEqual((len(CHANNELS), len(KEYBOARD), len(MOTION.values)), (63,60,33))
-        self.assertEqual(len(set(CHANNELS)),63)
-        self.assertEqual(MOTION.values,tuple(sorted(set(MOTION.values))))
-        for i, value in enumerate(MOTION.values):
-            self.assertEqual(MOTION.quantize(value),i)
-            self.assertEqual(MOTION.quantize(-value),32-i)
-            lo,hi=MOTION.cell_bounds(i)
-            for x in (lo,hi,(lo+hi)/2):
-                self.assertLessEqual(abs(x-value),MOTION.error_bound(i)+1e-9)
-        self.assertEqual(MOTION.quantize(999),32)
-        self.assertEqual(MOTION.quantize(-999),0)
-        self.assertEqual(MOTION.quantize(.5),ZERO)
-        self.assertEqual(MOTION.quantize(-.5),ZERO)
-        with self.assertRaises(ValueError): MOTION.quantize(float('nan'))
-        a=chunk([step(),step('s1',50,text='한글🙂')])
-        self.assertEqual(decode_chunk(encode_chunk(a)),a)
-        with self.assertRaises(ValueError): decode_chunk('{"unexpected": 1}')
+    def test_fractional_motion_and_serialization(self):
+        self.assertEqual(len(CHANNELS), 112)
+        self.assertEqual(len(set(CHANNELS)), 112)
+        a = chunk([step(dx=-.5, dy=.25), step('s1', 50, text='한글🙂')])
+        self.assertEqual(decode_chunk(encode_chunk(a)), a)
+        with self.assertRaises(ValueError):
+            step(dx=float('nan'))
+        with self.assertRaises(ValueError):
+            chunk([step(dx=257)])
+        with self.assertRaises(ValueError):
+            decode_chunk('{"unexpected": 1}')
 
     def test_state_table_and_pending(self):
         for held in (False,True):
             for cmd in range(4):
-                state=ActionState(held=(held,)+(False,)*62,owned=(held,)+(False,)*62)
+                state=ActionState(held=(held,)+(False,)*111,owned=(held,)+(False,)*111)
                 ex=VirtualExecutor(state=state)
                 ex.submit(chunk([step(commands=commands(LMB=cmd))]))
                 if held and cmd==3:
@@ -71,14 +69,14 @@ class CodecTests(unittest.TestCase):
             self.assertFalse(ex.held[0])
 
     def test_golden_joint_order(self):
-        cases=[(dict(dx=MOTION.quantize(8),commands=commands(LMB=3)),['move','down','up']),
-               (dict(dx=MOTION.quantize(8),commands=commands(LMB=1)),['down','move']),
+        cases=[(dict(dx=(8),commands=commands(LMB=3)),['move','down','up']),
+               (dict(dx=(8),commands=commands(LMB=1)),['down','move']),
                (dict(commands=commands(LCtrl=1,C=3)),['down','down','up'])]
         for fields,kinds in cases:
             ex=VirtualExecutor(); ex.submit(chunk([step(**fields)])); ex.advance(40)
             self.assertEqual([e.kind for e in ex.history],kinds)
         ex=VirtualExecutor(); ex.submit(chunk([step(commands=commands(LMB=1))])); ex.advance(0)
-        ex.submit(chunk([step('end',dx=MOTION.quantize(8),commands=commands(LMB=2))],cid='end'))
+        ex.submit(chunk([step('end',dx=(8),commands=commands(LMB=2))],cid='end'))
         ex.advance(0)
         self.assertEqual([e.kind for e in ex.history][-2:],['move','up'])
         ex=VirtualExecutor(); ex.submit(chunk([step(commands=commands(LCtrl=1,C=3,LMB=3,W=1))]))
@@ -94,7 +92,7 @@ class CodecTests(unittest.TestCase):
         self.assertEqual([e.kind for e in ex.history],['down','up','down'])
         self.assertTrue(ex.held[0]); ex.advance(90); self.assertTrue(ex.held[0])
         ex.hard_cancel(); self.assertFalse(any(ex.held))
-        held=list((False,)*63); held[CHANNELS.index('W')]=True
+        held=list((False,)*112); held[CHANNELS.index('W')]=True
         ex=VirtualExecutor(state=ActionState(held=tuple(held)))
         ex.submit(chunk([step(commands=commands(LMB=1))])); ex.advance(0); ex.hard_cancel()
         self.assertTrue(ex.held[CHANNELS.index('W')]); self.assertFalse(ex.held[0])
@@ -102,16 +100,16 @@ class CodecTests(unittest.TestCase):
         ex=VirtualExecutor(lease_until_ms=20)
         ex.submit(chunk([step(commands=commands(LMB=3))],lease_until_ms=20)); ex.advance(60)
         self.assertEqual([(e.kind,e.time_ms) for e in ex.history],[('down',0),('up',20)])
-        ex=VirtualExecutor(); ex.submit(chunk([step(commands=commands(LCtrl=1,C=3)),step('release',10,commands=commands(LCtrl=2))]))
-        ex.advance(40)
+        ex=VirtualExecutor(); ex.submit(chunk([step(commands=commands(LCtrl=1,C=3)),step('release',50,commands=commands(LCtrl=2))]))
+        ex.advance(50)
         self.assertEqual([(e.kind,e.channel) for e in ex.history][-2:],[('up','C'),('up','LCtrl')])
 
     def test_prefix_replacement_and_history(self):
         for h in (4,8):
             ex=VirtualExecutor()
-            ex.submit(chunk([step(str(i),i*50,dx=MOTION.quantize(1)) for i in range(h)],k=2))
+            ex.submit(chunk([step(str(i),i*50,dx=(1)) for i in range(h)],k=2))
             ex.advance(50)
-            ex.submit(chunk([step('replacement',50,dy=MOTION.quantize(2))],cid='new',start_ms=50))
+            ex.submit(chunk([step('replacement',50,dy=(2))],cid='new',start_ms=50))
             ex.advance(500)
             self.assertEqual(len(ex.history),3)
             self.assertEqual([e.value for e in ex.history],[(1,0),(1,0),(0,2)])
@@ -141,12 +139,16 @@ class CodecTests(unittest.TestCase):
         self.assertTrue(compile_raw_events(raw).unsupported)
 
     def test_execution_boundary_and_dedup(self):
-        for kw in [dict(source='wrong'),dict(target='wrong'),dict(obs_id='old'),dict(profile='game_raw_counts')]:
-            with self.assertRaises(ActionConflict): VirtualExecutor().submit(chunk([step()],**kw))
-        ex=VirtualExecutor(); a=chunk([step(dx=MOTION.quantize(1))])
+        raw_counts = MotionSpec('GAME_RAW_COUNTS', 'raw_count', coordinate_transform_id='raw-counts:test')
+        for kw in [dict(source='wrong'), dict(target='wrong'), dict(obs_id='old'),
+                   dict(profile='game_raw_counts', motion=raw_counts)]:
+            proposal = chunk([step()], **kw)
+            with self.assertRaises(ActionConflict):
+                VirtualExecutor().submit(proposal)
+        ex=VirtualExecutor(); a=chunk([step(dx=(1))])
         ex.submit(a); ex.advance(0); ex.submit(a); ex.advance(0)
         self.assertEqual(len(ex.history),1)
-        allowed=(False,)+(True,)*62
+        allowed=(False,)+(True,)*111
         ex=VirtualExecutor(allowed=allowed)
         ex.submit(chunk([step(commands=commands(LMB=1))]))
         with self.assertRaises(ActionConflict): ex.advance(0)
@@ -165,7 +167,7 @@ class CodecTests(unittest.TestCase):
         ex.submit(chunk([step(commands=commands(LCtrl=1))])); ex.advance(0)
         ex.submit(chunk([step('text',text='한글')],cid='text'))
         with self.assertRaises(ActionConflict): ex.advance(0)
-        with self.assertRaises(ValueError): step(text='a',dx=MOTION.quantize(1))
+        with self.assertRaises(ValueError): step(text='a',dx=(1))
         ex=VirtualExecutor()
         for kind in ('IDLE','PAD','NO_UPDATE','SOURCE_MISSING'):
             ex.submit(chunk([step(kind,kind=kind)],cid=kind)); ex.advance(0)

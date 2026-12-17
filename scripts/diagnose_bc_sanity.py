@@ -2,11 +2,12 @@
 import os,sys,json,copy
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
-os.environ['LEGAMER_HNETS_SOURCE']=r'E:\dev\H-nets'
+os.environ.setdefault('LEGAMER_HNETS_SOURCE',r'E:\dev\H-nets')
 import torch
 import torch.nn.functional as F
 from legamer.adapters.hnets import HNetBCPolicy,VisionHiTConfig
 from legamer.dataset.window import LeGamerWindowDataset
+from eval_memory_ablation import first_action_loss
 root=Path(r'E:\dev\ml_proj\runs\legamer_step2_bc_tune\candidate_01')
 torch.set_num_threads(2);torch.manual_seed(321)
 vc=VisionHiTConfig(patch_size=16,d_lv1=64,d_lv2=96,d_lv3=1024,heads_lv1=4,heads_lv2=4,heads_lv3=16,num_slots=8,window_size=2,ffn_mult=2.)
@@ -26,14 +27,14 @@ for n in (1,16):
    losses=[];hits=0
    with torch.no_grad():
     for h,state,t in cached[:n]:
-     z=action(h,[state]);labels=[t.dx,t.dy,t.commands[0]];pred=[int(z['dx_logits'][0,0].argmax()),int(z['dy_logits'][0,0].argmax()),int(z['channel_logits'][0,0,0].argmax())]
+     z=action(h,[state]);labels=[round(t.dx),round(t.dy),t.commands[0]];pred=[round(float(z['motion'][0,0,0])),round(float(z['motion'][0,0,1])),int(z['channel_logits'][0,0,0].argmax())]
      hits+=int(labels==pred)
-     losses.append(float((F.cross_entropy(z['dx_logits'][:,0],torch.tensor([t.dx],device='cuda'))+F.cross_entropy(z['dy_logits'][:,0],torch.tensor([t.dy],device='cuda')))/2+F.cross_entropy(z['channel_logits'][:,0,0],torch.tensor([t.commands[0]],device='cuda'))))
+     losses.append(float(first_action_loss(action,h,[state],[[t.dx,t.dy,t.commands[0]]])))
    scores.append(dict(step=step,loss=sum(losses)/n,exact=hits,total=n));print(json.dumps(dict(event='head_probe',n=n,**scores[-1])),flush=True)
   if step==200:break
   opt.zero_grad(set_to_none=True);loss=0
   for h,state,t in cached[:n]:
-   z=action(h,[state]);loss=loss+((F.cross_entropy(z['dx_logits'][:,0],torch.tensor([t.dx],device='cuda'))+F.cross_entropy(z['dy_logits'][:,0],torch.tensor([t.dy],device='cuda')))/2+F.cross_entropy(z['channel_logits'][:,0,0],torch.tensor([t.commands[0]],device='cuda')))/n
+   loss=loss+first_action_loss(action,h,[state],[[t.dx,t.dy,t.commands[0]]])/n
   loss.backward();torch.nn.utils.clip_grad_norm_(action.parameters(),1.);opt.step()
  res['head_only_'+str(n)]=scores
 (root/'head_probe.json').write_text(json.dumps(res,indent=2),encoding='utf-8');print(json.dumps(res),flush=True)
