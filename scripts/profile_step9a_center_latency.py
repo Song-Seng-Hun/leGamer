@@ -2,7 +2,7 @@
 import os,sys,time,json,functools,collections,argparse,gc
 from pathlib import Path
 os.environ.setdefault('LEGAMER_HNETS_SOURCE',r'E:\dev\H-nets')
-repo=Path(r'E:\dev\leGamer');sys.path[:0]=[str(repo/'src'),str(repo/'scripts')]
+repo=Path(__file__).resolve().parents[1];sys.path[:0]=[str(repo/'src'),str(repo/'scripts')]
 import torch,numpy as np
 from legamer.adapters.hnets import HNetBCPolicy
 import hnets.multimodal_session as native_session

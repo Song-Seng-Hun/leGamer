@@ -157,8 +157,7 @@ See [GAME_NAMING.md](GAME_NAMING.md) for priority, next-start behavior and limit
 Ordered episode-chunk training is the normal temporal-policy path; --stateless
 is an explicit independent-window ablation. --chunk-steps4 and --burn-in0 are
 bounded defaults; increase burn-in for a measured context need, at added cost.
-unified_platon is a separately trained architecture choice (action-v3 model,
-action-v2 wire), not a speed toggle for old weights. Native448x768 recipe,
+unified_platon is a separately trained architecture choice with its own checkpoint recipe. Native448x768 recipe,
 central cadence2 and positive validated updates are required for arming.
 with_audio=False for screen datasets; enable the API's with_audio=True only
 with synchronized typed audio features. --hud enables the protected inference
@@ -176,22 +175,21 @@ See [ACTION_DEVICES.md](ACTION_DEVICES.md) for schemas, masks and limitations.
 
 ### Tray video and process tracking
 
-Action V2 defaults to the foreground window when there is no saved target.
+The recorder defaults to the foreground window when there is no saved target.
 Select a window under **녹화 대상** to pin its client area, or select
 **최상단 창 (자동)** to follow eligible foreground windows. The recorder
 uses the same 448×768 client-area letterboxing as native execution. The
 selected-window focus and process checks govern video and input admission.
-The border and title identify the current recorded client area.
+The border and title identify the current recorded client area. If a previously selected window is unavailable at startup, recording uses the monitor and tracks an eligible window for audio and game naming.
 
-**영상: 왼쪽 모니터 전체** explicitly selects full-monitor video. This mode
-and the Action V1 tracking menu use the selected or eligible topmost window
+**영상: 왼쪽 모니터 전체** explicitly selects full-monitor video. This mode uses the eligible topmost window
 for process audio and game naming. Monitor video continues without a
 tracked process. Process audio waits for a candidate, and stable process
 changes seal the episode before switching audio ownership. Tracking changes
 are recorded in `window_tracking_json` and the session journal.
 
 The tray remembers the last capture mode. A manually selected HWND becomes
-automatic foreground selection on restart. If an existing Action V2 dataset
+automatic foreground selection on restart. If an existing dataset
 has the other view contract, the tray uses a separate `-window-client` or
 `-monitor` game folder (a subfolder when using one fixed output root). The
 usual schema checks apply to the chosen folder. Changed errors are recorded

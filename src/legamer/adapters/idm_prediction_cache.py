@@ -9,7 +9,7 @@ import os
 import re
 import sqlite3
 
-from ..core.codec import ActionStep
+from ..core.action import ActionStep
 from ..dataset.aligned_label_cache import maintain_cache_directory
 from ..tools.stt_cache_limits import cache_page_limit
 
@@ -45,7 +45,7 @@ def read_verified_labels(path, key):
         with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=.1)) as db:
             params = (key, _MAX_LABEL_BYTES)
             try:
-                row = db.execute('SELECT total, accepted, payload, receipt FROM labels_v2 '
+                row = db.execute('SELECT total, accepted, payload, receipt FROM action_labels '
                                  'WHERE key=? AND length(payload)<=?', params).fetchone()
             except sqlite3.OperationalError:
                 row = db.execute('SELECT total, accepted, payload, receipt FROM labels_v1 '
@@ -72,22 +72,22 @@ def remember_verified_labels(path, prediction_key, key, total, accepted, payload
             db.execute('BEGIN IMMEDIATE')
             if db.execute('SELECT 1 FROM identity WHERE cache_key=?', (prediction_key,)).fetchone() is None:
                 return
-            db.execute('CREATE TABLE IF NOT EXISTS labels_v2 (sequence INTEGER PRIMARY KEY, '
+            db.execute('CREATE TABLE IF NOT EXISTS action_labels (sequence INTEGER PRIMARY KEY, '
                        'key TEXT UNIQUE, total INTEGER, accepted INTEGER, payload BLOB, receipt BLOB)')
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='labels_v1'").fetchone():
-                db.execute('INSERT OR IGNORE INTO labels_v2 (key, total, accepted, payload, receipt) '
+                db.execute('INSERT OR IGNORE INTO action_labels (key, total, accepted, payload, receipt) '
                            'SELECT key, total, accepted, payload, receipt FROM labels_v1 '
                            'WHERE length(payload)<=?', (_MAX_LABEL_BYTES,))
                 db.execute('DROP TABLE labels_v1')
-            rows = db.execute('SELECT sequence, length(payload) FROM labels_v2 WHERE key<>? '
+            rows = db.execute('SELECT sequence, length(payload) FROM action_labels WHERE key<>? '
                               'ORDER BY sequence DESC', (key,)).fetchall()
             retained_bytes = len(payload)
             for position, (sequence, size) in enumerate(rows, 1):
                 retained_bytes += size
                 if position >= _MAX_LABEL_VARIANTS or retained_bytes > _LABEL_BYTE_BUDGET:
-                    db.execute('DELETE FROM labels_v2 WHERE sequence<=?', (sequence,))
+                    db.execute('DELETE FROM action_labels WHERE sequence<=?', (sequence,))
                     break
-            db.execute('INSERT OR REPLACE INTO labels_v2 (key, total, accepted, payload, receipt) '
+            db.execute('INSERT OR REPLACE INTO action_labels (key, total, accepted, payload, receipt) '
                        'VALUES (?, ?, ?, ?, ?)',
                        (key, total, accepted, payload, _label_receipt(key, total, accepted, digest)))
         _maintain_predictions(path, len(payload))

@@ -223,6 +223,7 @@ def test_voice_trainer_tick_goal_before_dropout_and_defaults(tmp_path):
     from legamer.adapters.trainer import MixedGameTrainer
     root=tmp_path/'data';eid=record(root)
     setup=runpy.run_path(str(Path(__file__).with_name('test_step6b_memory_goal.py')))['setup_policy'];torch.set_num_threads(1);base,_=setup();policy=HNetBCPolicy(base.lm,max_center_tokens=32)
+    policy.training_capabilities = base.training_capabilities
     plain=MixedGameTrainer(policy,{'game':root},keep_idle_ratio=1.,drop_prob=0.,seed=3)
     _,fallback=plain._next_sample()
     write_episode_goals(root,eid,[GoalSegment(eid,0,10**12,'spoken override','voice_whisper',available_ns=0)],

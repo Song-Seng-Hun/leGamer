@@ -86,7 +86,7 @@ def prepare():
     with torch.no_grad(),torch.autocast('cuda',dtype=torch.float16):
         for s,row in zip(samples,cache):
             h,st=p.features(s);v,vt=c.features(s);assert torch.equal(h,row[0].to('cuda')) and torch.equal(h,v)
-            a=p.action(h,[st]);b=c.action(v,[vt]);assert torch.equal(a['dx_logits'],b['dx_logits']) and torch.equal(a['channel_logits'],b['channel_logits'])
+            a=p.action(h,[st]);b=c.action(v,[vt]);assert torch.equal(a['coarse_logits'],b['coarse_logits']) and torch.equal(a['channel_logits'],b['channel_logits'])
         p.reset_memory();c.reset_memory();c.memory.read_scale.fill_(.2);live=[c.features(s)[0] for s in samples];c.reset_memory()
         for row,expected in zip(cache,live):
             actual=c.read_write_memory(row[0].to('cuda'));diff.append(float((actual-expected).abs().max()));assert torch.equal(actual,expected)

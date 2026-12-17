@@ -51,7 +51,7 @@ def test_unified_pending_skips_empty_stop_target_preserves_real_text_and_action(
     import torch
     from test_unified_haru import policy,sample
     p=policy().eval();s=sample()
-    from legamer.core.codec import ActionStep
+    from legamer.core.action import ActionStep
     s.update(target_steps=tuple(ActionStep(str(i),i*50) for i in range(4)),action_loss_mask=np.ones(4,dtype=bool))
     p.reset_memory('discontinuity');before=p.loss(dict(s,talk_target_ids=np.array([257])))
     p.reset_memory('discontinuity');pending=p.loss(dict(s,talk_target_ids=np.array([257]),speech_fill_pending=True))

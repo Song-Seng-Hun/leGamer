@@ -11,16 +11,16 @@ from legamer.dataset.feedback import FeedbackEvent,write_episode_feedback
 
 
 def data(root):
-    from test_step9f_quality_feedback import record
+    from legamer.adapters.rl_demo import record_rl_fixture
     import pyarrow.parquet as pq
-    eid=record(root);signals=pq.read_table(root/'signals'/f'{eid}.parquet').to_pylist()
+    eid=record_rl_fixture(root);signals=pq.read_table(root/'signals'/f'{eid}.parquet').to_pylist()
     write_episode_feedback(root,eid,[FeedbackEvent(eid,signals[0]['decision_ns'],'posthoc',-1.,window_ms=0),FeedbackEvent(eid,signals[-2]['decision_ns'],'posthoc',1.,window_ms=0)])
     return eid
 
 
 def policy():
-    from legamer.adapters.rest import synthetic_demo_components
-    return synthetic_demo_components()[0]
+    from legamer.adapters.rl_demo import synthetic_rl_components
+    return synthetic_rl_components()[0]
 
 
 def test_lazy_import_and_reference_restores_without_lm_snapshot(tmp_path):
@@ -37,7 +37,7 @@ def test_lazy_import_and_reference_restores_without_lm_snapshot(tmp_path):
         with reference.reference(actor):
             assert torch.equal(actor.learned_state_dict()[key],reference.weights[key]);raise RuntimeError('inside reference')
     assert all(torch.equal(v,actor.learned_state_dict()[k]) for k,v in current.items()) and actor.lm is lm
-    root=tmp_path/'data';data(root);sample=MixedGameTrainer(actor,{'game':root},keep_idle_ratio=1.,drop_prob=0.)._next_sample()[1]
+    root=tmp_path/'data';data(root);sample=MixedGameTrainer(actor,{'game':root},keep_idle_ratio=1.,drop_prob=0.,training_capabilities=actor.training_capabilities)._next_sample()[1]
     assert np.isfinite(reference.evaluate_reference_nll(actor,sample)) and all(torch.equal(v,actor.learned_state_dict()[k]) for k,v in current.items())
 
 
@@ -254,7 +254,7 @@ def test_actual_cpu_modes_update_learned_only_and_keep_lm(tmp_path,mode,monkeypa
     assert result['steps_completed']==2 and result['updates_applied']==2 and all(np.isfinite(result[k]) for k in ('mean_loss','mean_kl','mean_advantage'))
     assert id(actor.lm)==lm_id and all(torch.equal(v,actor.lm.state_dict()[k]) for k,v in frozen.items()) and not any(p.requires_grad or p.grad is not None for p in actor.lm.parameters())
     assert any(not torch.equal(v,actor.learned_state_dict()[k]) for k,v in before.items())
-    saved=torch.load(result['checkpoint'],map_location='cpu',weights_only=True);assert saved and not any(k.startswith('lm.') for k in saved)
+    saved=torch.load(result['checkpoint'],map_location='cpu',weights_only=True);assert saved['format']=='legamer-policy-v2' and not any(k.startswith('lm.') for k in saved['learned'])
     assert result['central_lm_copies']==1 and result['reference_cpu_bytes']==0
 
 
@@ -296,7 +296,7 @@ def test_rl_cached_scores_preserve_updates_and_stop(tmp_path, mode, explicit, mo
             score_cache=cache, use_voice_goals=use_goals,
         )
         saved = torch.load(result.pop('checkpoint'), map_location='cpu', weights_only=True)
-        return result, saved
+        return result, saved['learned']
 
     shift = .025 if explicit else 0.
     uncached, expected_weights = run('uncached', shift=shift)
@@ -400,22 +400,31 @@ def test_kl_guard_stops_and_nonfinite_has_no_checkpoint(tmp_path,monkeypatch):
 def test_first_action_score_is_not_weighted_bc_loss(tmp_path):
     import torch
     from legamer.adapters.trainer import MixedGameTrainer,compute_joint_step_loss
-    root=tmp_path/'data';data(root);actor=policy();sample=MixedGameTrainer(actor,{'game':root},keep_idle_ratio=1.,drop_prob=0.)._next_sample()[1]
-    actor.eval();actor.reset_memory('episode_start');out=compute_joint_step_loss(actor,sample,recon_weight=0.)
-    score=first_action_log_score(out['action_out'],sample)
+    root=tmp_path/'data';data(root);actor=policy();sample=MixedGameTrainer(actor,{'game':root},keep_idle_ratio=1.,drop_prob=0.,training_capabilities=actor.training_capabilities)._next_sample()[1]
+    actor.eval();actor.reset_memory('episode_start');out=compute_joint_step_loss(actor,sample,recon_weight=0.,actor_score=True)
+    score=out['action_out']['actor_log_score']
     assert torch.isfinite(score) and not torch.isclose(score,-out['action_loss'])
-    # Exact first supported physical-head sum, independent of event/KEEP BC weights.
-    result=out['action_out'];step=sample['target_steps'][0];expected=score.new_zeros(())
-    for name,index in (('dx',step.dx),('dy',step.dy),('wheel',step.wheel_y+1)):expected+=result[name+'_logits'][0,0].float().log_softmax(-1)[index]
-    for i,supported in enumerate(sample['state'].supported):
-        if supported:expected+=result['channel_logits'][0,0,i].float().log_softmax(-1)[step.commands[i]]
-    if bool(result['text_feasible'][0,0]):expected-=torch.nn.functional.softplus(result['text_commit_gate'][0,0].float())
+    actor.reset_memory('episode_start')
+    score_only=actor.loss(sample,actor_score=True,score_only=True)['actor_log_score']
+    assert torch.equal(score,score_only)
+    result=out['action_out'];step=sample['target_steps'][0];decoder=actor.action.decoder
+    point=torch.tensor([[step.dx,step.dy]])
+    anchor=decoder.anchor_targets(point)
+    residual=point-decoder.anchors[anchor]
+    prediction=decoder.residual(result['hidden'][:,0],anchor)
+    expected=result['coarse_logits'][0,0].log_softmax(-1)[anchor[0]]
+    expected+=torch.distributions.Normal(prediction,32.).log_prob(residual).sum()
+    expected+=result['wheel_logits'][0,0].log_softmax(-1)[step.wheel_y+1]
+    for i,(observed,enabled) in enumerate(zip(sample['channel_label_mask'][0],sample['training_capabilities'],strict=True)):
+        if observed and enabled:expected+=result['raw_channel_logits'][0,0,i].log_softmax(-1)[step.commands[i]]
+    if bool(result['text_feasible'][0,0]):expected-=torch.nn.functional.softplus(result['text_commit_gate'][0,0])
     assert torch.allclose(score,expected)
 
 
 def test_sequential_round_and_real_cli(tmp_path,monkeypatch):
-    from legamer.adapters.rest import synthetic_demo_components,OfflineGradePhase
-    actor,collect,grade=synthetic_demo_components();events=[];original_call=grade.__class__.__call__;original_close=grade.__class__.close
+    from legamer.adapters.rl_demo import synthetic_rl_components
+    from legamer.adapters.rest import OfflineGradePhase
+    actor,collect,grade=synthetic_rl_components();events=[];original_call=grade.__class__.__call__;original_close=grade.__class__.close
     def scoring(self,root):assert next(actor.parameters()).device.type=='cpu';events.append('score');return original_call(self,root)
     def close(self):events.append('closed');return original_close(self)
     monkeypatch.setattr(OfflineGradePhase,'__call__',scoring);monkeypatch.setattr(OfflineGradePhase,'close',close)
@@ -426,3 +435,26 @@ def test_sequential_round_and_real_cli(tmp_path,monkeypatch):
     assert p.returncode==0,p.stderr
     assert (tmp_path/'cli-scores.sqlite').is_file()
     summary=json.loads(p.stdout.splitlines()[-1]);assert summary['bc_warmup_steps']==1 and summary['mode']=='ppo_clip' and summary['status']=='complete'
+
+
+def test_platon_rl_scores_first_executable_slot_and_backpropagates():
+    import torch
+    from dataclasses import replace
+    from legamer.adapters.rl_finetune import _forward
+    from test_align3 import make_policy, sample
+
+    actor=make_policy()
+    item=sample()
+    item['first_executable_action']=1
+    item['action_loss_mask'][:]=[False,True,True,False]
+    steps=list(item['target_steps'])
+    steps[0]=replace(steps[0],dx=200.)
+    steps[1]=replace(steps[1],dx=5.25)
+    item['target_steps']=tuple(steps)
+    out=_forward(actor,item)
+    with torch.no_grad():
+        assert torch.equal(_forward(actor,item,score_only=True)['logp'],out['logp'].detach())
+    (-out['logp']).backward()
+    assert actor.action.xy_head.weight.grad.abs().sum()>0
+    assert actor.action.residual_head.weight.grad.abs().sum()>0
+    assert not any(p.grad is not None for p in actor.lm.parameters())

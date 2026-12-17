@@ -1,6 +1,7 @@
 """Own-window, user-armed demonstration only. Default CLI uses no native driver."""
 import json,os
-from ..core.codec import ActionChunk,ActionStep,ActionState,MOTION,CHANNELS
+from ..core.action import ActionChunk, ActionStep, ActionState
+from ..core.action_registry import PHYSICAL_CHANNELS
 from ..capture.backend import WindowState,QPCClock,Win32Backend
 from .driver import DryRunDriver,Win32SendInputDriver
 from .controller import SafeExecutionController,IntentBinding
@@ -16,7 +17,7 @@ def dry_demo(path):
     driver=DryRunDriver();ledger=ReceiptLedger(path)
     binding=IntentBinding(123,1,(320,240,0,0),'sandbox-0',1000)
     with SafeExecutionController(binding,backend=Backend(),clock=Clock(),driver=driver,ledger=ledger) as controller:
-        accepted=controller.submit(ActionChunk('dry-demo',(ActionStep('move',0,dx=MOTION.quantize(10)),),1))
+        accepted=controller.submit(ActionChunk('dry-demo',(ActionStep('move',0,dx=10.),),1,obs_id=binding.obs_id))
     return dict(mode='dry_run',accepted=accepted,driver_calls=len(driver.calls),receipts=len(ledger.rows),ledger_errors=ledger.errors)
 
 
@@ -36,7 +37,7 @@ def live_demo(path):
         if controller is not None:return
         root.update_idletasks();hwnd=int(backend.u.GetAncestor(root.winfo_id(),2));state=backend.status(hwnd)
         if state.pid!=os.getpid() or state.rejection(os.getpid()):status.set('Own window must be foreground.');return
-        allowed=tuple(c=='LMB' for c in CHANNELS)
+        allowed=tuple(c=='LMB' for c in PHYSICAL_CHANNELS)
         driver=Win32SendInputDriver(hwnd=hwnd,pid=state.pid,geometry=state.geometry,backend=backend,armed=True,supported=allowed)
         lease=clock.now_ns()//1_000_000+3000
         binding=IntentBinding(hwnd,state.pid,state.geometry,'sandbox-0',lease)
@@ -51,13 +52,13 @@ def live_demo(path):
         x,y=controller.cursor;steps=[]
         for i in range(6):
             if abs(tx-x)<=1 and abs(ty-y)<=1:break
-            dx=MOTION.quantize(tx-x);dy=MOTION.quantize(ty-y)
-            steps.append(ActionStep('move-'+str(i),i*50,dx,dy));x+=MOTION.decode(dx);y+=MOTION.decode(dy)
-        commands=[0]*63;commands[0]=3
+            dx=max(-256.,min(256.,tx-x));dy=max(-256.,min(256.,ty-y))
+            steps.append(ActionStep('move-'+str(i),i*50,dx,dy));x+=dx;y+=dy
+        commands=[0]*len(PHYSICAL_CHANNELS);commands[0]=3
         steps.append(ActionStep('tap',len(steps)*50,commands=tuple(commands)))
         start=clock.now_ns()//1_000_000+30
         chunk=ActionChunk('sandbox-demo',tuple(steps),len(steps),obs_id='sandbox-0',start_ms=start,available_at_ms=clock.now_ns()//1_000_000,
-            lease_until_ms=lease)
+            lease_until_ms=lease,capabilities=allowed)
         accepted=controller.submit(chunk);status.set('Accepted: '+str(accepted)+'. Ctrl+Alt+Pause to STOP.');button.config(state='disabled')
     button=tk.Button(root,text='Arm one 3-second own-window lease',command=arm);button.pack(pady=10)
     root.bind('<Control-Alt-Pause>',lambda event:stop())

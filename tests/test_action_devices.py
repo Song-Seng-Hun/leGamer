@@ -8,11 +8,11 @@ from legamer.device_actions import *
 
 def test_vendor_identical_and_legacy_wire_roundtrip():
     from legamer.core.codec import encode_chunk,decode_chunk
-    from legamer.core.action_v2 import ActionStepV2
+    from legamer.core.action import ActionStep
     import legamer.core.action_devices as local
     root=Path(os.environ['LEGAMER_HNETS_SOURCE'])
     assert Path(local.__file__).read_bytes()==(root/'hnets/action_devices.py').read_bytes()
-    c=ActionChunkV2('k',(ActionStepV2('0',0),),1)
+    c=ActionChunk('k',(ActionStep('0',0),),1)
     assert decode_chunk(encode_chunk(c))==c
     old=encode_chunk(c)
     p=PenActionChunk(**dict(vars(c),schema='kbm-pen-v1',pen_steps=(PenValues(.6,pen_in_contact=True,pen_in_range=True),),pen_capabilities=PEN_ENABLED))
@@ -21,8 +21,8 @@ def test_vendor_identical_and_legacy_wire_roundtrip():
     with pytest.raises(ValueError):decode_chunk(json.dumps(bad))
 
 def test_native_stubs_and_desktop_pen_refused_before_driver():
-    from test_action_v2_execution import setup
-    from legamer.core.action_v2 import ActionStepV2
+    from test_action_execution import setup
+    from legamer.core.action import ActionStep
     for device in ('gamepad','vr_6dof'):
         pair=stub_pair(device);assert ActionPairRegistry().validate(pair) is pair
         with pytest.raises(PermissionError):ActionPairRegistry().validate(pair,native=True)
@@ -30,7 +30,7 @@ def test_native_stubs_and_desktop_pen_refused_before_driver():
     c,b,t,d,m=setup()
     try:
         executor=DesktopExecutor(c)
-        p=PenActionChunk('p',(ActionStepV2('0',0),),1,pen_steps=(PenValues(),),pen_capabilities=PEN_ENABLED)
+        p=PenActionChunk('p',(ActionStep('0',0),),1,pen_steps=(PenValues(),),pen_capabilities=PEN_ENABLED)
         with pytest.raises(PermissionError):executor.execute(p)
         assert not d.calls and executor.release_all().success
     finally:c.close()
@@ -90,7 +90,7 @@ def test_real_policy_pen_loss_prediction_checkpoint_and_mouse_rejection():
 def test_actual_desktop_pair_reset_preserves_center_state():
     import torch
     from test_align3 import make_policy,sample
-    from test_action_v2_execution import setup
+    from test_action_execution import setup
     from legamer.adapters.hnets import HNetBCPolicy
     from hnets.model import HierarchicalHNetLM,HierarchicalHNetConfig,StageSpec,CenterSpec
     from hnets.vision_hit import VisionHiTConfig
@@ -182,8 +182,8 @@ def test_device_core_import_is_torch_free():
 
 def test_desktop_handover_releases_actual_fake_owned_key():
     from types import SimpleNamespace
-    from test_action_v2_execution import setup,cmds,chunk
-    from legamer.core.action_v2 import ActionStepV2
+    from test_action_execution import setup,cmds,chunk
+    from legamer.core.action import ActionStep
     c,b,t,d,m=setup()
     try:
         spec=SPECS['desktop']
@@ -192,7 +192,7 @@ def test_desktop_handover_releases_actual_fake_owned_key():
         gamepad=stub_pair('gamepad');key=object()
         coordinator=ActionSwitchCoordinator(lambda target:desktop if target=='desktop' else gamepad,host_authority=key,allowed_targets=('desktop','gamepad'),cooldown_ms=0)
         coordinator.system2_switch('desktop',authority=key)
-        assert c.submit(chunk(m,ActionStepV2('hold',0,commands=cmds('F5',1)))) and c.tick()
+        assert c.submit(chunk(m,ActionStep('hold',0,commands=cmds('F5',1)))) and c.tick()
         assert 'F5' in d.owned
         coordinator.system2_switch('gamepad',authority=key)
         assert not d.owned and not c.pending_cleanup and coordinator.device=='gamepad'

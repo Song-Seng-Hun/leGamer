@@ -230,6 +230,7 @@ def test_staging_requires_the_whole_shared_audio_recording(cold_source,tmp_path)
         stage_from_archive(cold_source,target,games=['long_game'],seconds_per_game=.001,
                            selection='sequential',include_audio=True)
     assert not target.exists()
+    (root/'goals/ep1.parquet').unlink(missing_ok=True)  # Placeholder from the staging fixture.
     stage_from_archive(cold_source,target,games=['long_game'],include_audio=True)
     assert len(list((target/'long_game/audio_sessions').glob('*.flac')))==1
     assert np.array_equal(read_mic_audio(target/'long_game/audio/ep1.micref'),pcm[3200:].astype('f4')/32768)

@@ -3,10 +3,11 @@ import os,sys,json,time,hashlib,gc
 from pathlib import Path
 import numpy as np
 os.environ.setdefault('LEGAMER_HNETS_SOURCE',r'E:\dev\H-nets')
-REPO=Path(r'E:\dev\leGamer');sys.path.insert(0,str(REPO/'scripts'))
+REPO=Path(__file__).resolve().parents[1];sys.path.insert(0,str(REPO/'scripts'))
 import torch
 from torch.nn import functional as F
 import train_step9b3_unet_e2e as t
+from eval_memory_ablation import first_action_loss
 ROOT=t.ROOT
 
 def raw_trajectories():
@@ -23,9 +24,9 @@ def raw_trajectories():
     torch.save(data,ROOT/'raw-current-inputs.pt');return data
 
 def action_loss(p,row):
-    hidden,state=p.features(row['sample']);out=p.action(hidden,[state],decode_steps=1)
-    label=row['target'];gt=torch.tensor([[label.dx,label.dy,label.commands[0]]],device='cuda')
-    return .5*(F.cross_entropy(out['dx_logits'][:,0].float(),gt[:,0])+F.cross_entropy(out['dy_logits'][:,0].float(),gt[:,1]))+4*F.cross_entropy(out['channel_logits'][:,0,0].float(),gt[:,2])
+    hidden,state=p.features(row['sample'])
+    label=row['target']
+    return first_action_loss(p.action,hidden,[state],[[label.dx,label.dy,label.commands[0]]])
 
 def rgb_loss(p,s):
     x=torch.tensor(s['images'][-1:].copy(),device='cuda').float()/255

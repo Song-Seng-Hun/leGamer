@@ -503,7 +503,7 @@ def test_replay_raw_event_index_keeps_values_and_checks_source_on_hit(tmp_path, 
 
     clock = FakeClock()
     backend = FakeBackend(clock)
-    observer = BufferedInputObserver(123, backend, clock, state_reader=lambda:([False]*63,[True]*63))
+    observer = BufferedInputObserver(123, backend, clock, state_reader=lambda:([False]*112,[True]*112))
     with CaptureSession(tmp_path, 123, backend=backend, clock=clock, observer=observer) as capture:
         assert capture.poll()
         origin = clock.t
@@ -642,12 +642,12 @@ from legamer.adapters.hnets import HNetBCPolicy
 import torch
 from hnets.model import HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec
 from hnets.vision_hit import VisionHiTConfig
-from legamer.core.codec import ActionState,ActionStep
+from legamer.core.action import ActionState,ActionStep,MotionSpec
 cfg=HierarchicalHNetConfig(stages=(StageSpec(dim=32,enc_layers=1,dec_layers=1,target_ratio=.5,head_dim=16,gdn_chunk_size=8,gate_rank=16,skip_dropout=0.),),center=CenterSpec(dim=64,pattern='GA',head_dim=16,kv_ratio=2,n_sinks=2,gdn_chunk_size=8,gate_rank=16,lattice_dim=16),n_depth_regs=2,attnres_dyn_rank=8)
 torch.set_num_threads(1);torch.manual_seed(1)
 vc=VisionHiTConfig(patch_size=32,d_lv1=32,d_lv2=48,d_lv3=64,heads_lv1=4,heads_lv2=4,heads_lv3=4,num_slots=2,window_size=2,ffn_mult=2.)
 p=HNetBCPolicy(HierarchicalHNetLM(cfg),vision_cfg=vc,vision_backend='hit')
-s=dict(images=np.zeros((4,3,256,256),np.uint8),frame_ids=(None,None,None,'f'),goal_text='Click red.',state=ActionState(supported=(True,)+(False,)*62),target_steps=(ActionStep('a',0),ActionStep('b',50),ActionStep('c',100),ActionStep('d',150)),action_loss_mask=np.ones(4,dtype=bool))
+s=dict(images=np.zeros((4,3,256,256),np.uint8),frame_ids=(None,None,None,'f'),goal_text='Click red.',state=ActionState(supported=(True,)+(False,)*111),target_steps=(ActionStep('a',0),ActionStep('b',50),ActionStep('c',100),ActionStep('d',150)),action_loss_mask=np.ones(4,dtype=bool), motion=MotionSpec(), channel_label_mask=((True,)+(False,)*111,)*4,training_capabilities=(True,)+(False,)*111)
 r=p.loss(s);r['loss'].backward()
 assert not any(x.grad is not None for x in p.lm.parameters())
 assert any(x.grad is not None and x.grad.abs().sum()>0 for x in p.vision.parameters())
@@ -675,20 +675,20 @@ def test_recorded_microsteps_have_correct_cursor_labels(tmp_path):
 
 def test_rollout_has_no_oracle_input_and_cleans_callback_failure():
     from legamer.runtime.synthetic_rollout import rollout
-    from legamer.core.codec import ActionStep
+    from legamer.core.action import ActionStep
     e=SyntheticUIEnv();e.reset(0)
     calls=[]
     def predict(sample):
         assert not {'oracle','target_bbox','target_center'} & set(sample)
         calls.append(1)
         if len(calls)==2:raise RuntimeError('model failure')
-        commands=[0]*63;commands[0]=1
+        commands=[0]*112;commands[0]=1
         return ActionStep('hold',0,commands=tuple(commands))
     with pytest.raises(RuntimeError,match='model failure'):rollout(e,predict)
     assert not e._left_down
 
 
-def test_supervised_v1_label_with_missing_commands_fails_in_both_readers(tmp_path):
+def test_supervised_action_label_with_missing_commands_fails_in_both_readers(tmp_path):
     import json
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -702,10 +702,10 @@ def test_supervised_v1_label_with_missing_commands_fails_in_both_readers(tmp_pat
     rows = signals.to_pylist()
     row = next(row for row in rows if row['loss_mask'])
     label = json.loads(row['action_json'])
-    del label['commands']
+    del label['step']['commands']
     row['action_json'] = json.dumps(label)
 
-    with pytest.raises(ValueError, match='requires a commands array'):
+    with pytest.raises(ValueError, match='missing ActionStep fields'):
         filter_idle_ticks(rows, keep_idle_ratio=1)
 
     pq.write_table(pa.Table.from_pylist(rows, schema=signals.schema), signal_path)
@@ -718,7 +718,7 @@ def test_supervised_v1_label_with_missing_commands_fails_in_both_readers(tmp_pat
     pq.write_table(pa.Table.from_pylist(updated, schema=marker.schema), marker_path)
     dataset = LeGamerWindowDataset(tmp_path, split='train')
     index = next(i for i, ref in enumerate(dataset.index) if ref == (eid, row['tick_index']))
-    with pytest.raises(ValueError, match='requires a commands array'):
+    with pytest.raises(ValueError, match='missing ActionStep fields'):
         dataset[index]
 
 

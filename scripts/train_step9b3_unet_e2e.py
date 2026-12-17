@@ -6,11 +6,11 @@ import numpy as np
 from PIL import Image,ImageDraw
 os.environ.setdefault('LEGAMER_HNETS_SOURCE',r'E:\dev\H-nets')
 os.environ.setdefault('LEGAMER_FFMPEG',r'E:\Apps\ffmpeg\ffmpeg-9.0.2-full_build\bin\ffmpeg.exe')
-REPO=Path(r'E:\dev\leGamer');sys.path[:0]=[str(REPO/'src'),str(REPO/'scripts')]
+REPO=Path(__file__).resolve().parents[1];sys.path[:0]=[str(REPO/'src'),str(REPO/'scripts')]
 import torch
 from torch.nn import functional as F
 from legamer.adapters.hnets import LearnedHiTPrecisionBridge
-from legamer.core.codec import ActionState,ActionStep,MOTION
+from legamer.core.action import ActionState, ActionStep
 from legamer.envs.memory_cue import MemoryCueEnv,MemoryCueOracle,balanced_memory_cases
 import profile_step9a_center_latency as base
 import eval_memory_ablation as memory_driver
@@ -46,9 +46,9 @@ def wide_case(index,*,split='train'):
     elif mode==1:cursor=target+rng.uniform(-28,28,2)
     else:cursor=rng.uniform([0,0],[w-1,h-1])
     cursor=np.clip(cursor,[0,0],[w-1,h-1]);inside=(x<=cursor[0]<x+size and y<=cursor[1]<y+size)
-    dx=MOTION.quantize(0 if inside else float(target[0]-cursor[0]));dy=MOTION.quantize(0 if inside else float(target[1]-cursor[1]))
-    commands=(3 if inside else 0,)+(0,)*62
-    state=ActionState(supported=(True,)+(False,)*62,cursor_uv=tuple(cursor/np.array([w-1,h-1])),width=w,height=h)
+    dx=(0 if inside else float(target[0]-cursor[0]));dy=(0 if inside else float(target[1]-cursor[1]))
+    commands=(3 if inside else 0,)+(0,)*111
+    state=ActionState(supported=(True,)+(False,)*111,cursor_uv=tuple(cursor/np.array([w-1,h-1])),width=w,height=h)
     frame=np.array(im).transpose(2,0,1).copy();images=np.zeros((4,3,h,w),np.uint8);images[-1]=frame
     goal=f'Click the {COLORS[color_id][0]} {SHAPES[shape_id]} button.'
     sample=dict(images=images,frame_ids=(None,None,None,f'wide-{split}-{index}'),goal_text=goal,state=state,episode_id=f'wide-{split}-{index}',decision_ns=0,target_version='wide-v1',control_source='demo',input_epoch=1,frame_available_ns=(-1,-1,-1,0),frame_target_versions=(None,None,None,'wide-v1'))

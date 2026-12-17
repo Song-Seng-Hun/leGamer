@@ -214,6 +214,7 @@ def test_mixed_game_trainer_cpu_e2e_with_real_recorded_games(tmp_path, monkeypat
     setup = runpy.run_path(str(Path(__file__).with_name('test_step6b_memory_goal.py')))['setup_policy']
     base, _ = setup()
     policy = HNetBCPolicy(base.lm, max_center_tokens=32)
+    policy.training_capabilities = base.training_capabilities
     assert policy.vision_backend == 'hit_learned'
 
     lm_before = {k: v.detach().clone() for k, v in policy.lm.state_dict().items()}
@@ -245,8 +246,8 @@ def test_mixed_game_trainer_cpu_e2e_with_real_recorded_games(tmp_path, monkeypat
 
     with pytest.raises(FileNotFoundError):
         LeGamerWindowDataset(tmp_path/'missing', split='train')
-    with pytest.raises(ValueError, match='action format mismatch'):
-        LeGamerWindowDataset(paths[0], split='train', action_format='action-v2')
+    with pytest.raises(ValueError, match='unknown dataset action format'):
+        LeGamerWindowDataset(paths[0], split='train', action_format='unsupported')
 
     def check_training_gradients(*_):
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy.vision.parameters())
@@ -278,6 +279,7 @@ def test_mixed_game_trainer_gpu_fp16_smoke(tmp_path):
     setup = runpy.run_path(str(Path(__file__).with_name('test_step6b_memory_goal.py')))['setup_policy']
     base, sample = setup()
     policy = HNetBCPolicy(base.lm, max_center_tokens=32).cuda()
+    policy.training_capabilities = base.training_capabilities
     trainer = MixedGameTrainer(policy, tmp_path, stage='instruct', recon_weight=0.1, seed=11)
     history = trainer.train_steps(2)
     assert len(history) == 2 and all(np.isfinite(r['loss']) for r in history)

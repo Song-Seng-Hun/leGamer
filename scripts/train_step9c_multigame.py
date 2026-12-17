@@ -9,6 +9,7 @@ from pathlib import Path
 os.environ.setdefault('LEGAMER_HNETS_SOURCE', r'E:\dev\H-nets')
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'src'))
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 
 
 def read_training_contract(data_root, action_profile):
@@ -48,11 +49,11 @@ def main():
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--frame-disk-cache', type=Path, help='Local SQLite file for repeated verified training frame reads')
     ap.add_argument('--frame-disk-cache-mib', type=int, default=512, help='Main frame-cache DB size limit in MiB')
-    ap.add_argument('--architecture',choices=('unified_haru','unified_platon','legacy'),default='unified_haru')
-    ap.add_argument('--action-format',choices=('action-v1','action-v2'),default='action-v1')
+    ap.add_argument('--architecture',choices=('unified_haru','unified_platon'),default='unified_platon')
+    ap.add_argument('--action-format',choices=(ACTION_WIRE_FORMAT,),default=ACTION_WIRE_FORMAT,help=argparse.SUPPRESS)
     ap.add_argument('--action-profile',choices=('ui_client_px','game_raw_counts'),default='ui_client_px')
-    ap.add_argument('--raw-count-transform',help='Explicit raw-counts:<source> transform for action-v2 FPS')
-    ap.add_argument('--training-capabilities',help='Optional check against the recorded contract; required for unverified v2 datasets')
+    ap.add_argument('--raw-count-transform',help='Explicit raw-counts:<source> transform for FPS Action')
+    ap.add_argument('--training-capabilities',help='Optional check against the recorded contract; required for unverified datasets')
     ap.add_argument('--frame-stack',type=int,choices=(1,4),default=None)
     ap.add_argument('--tick-stride-range',type=int,nargs=2,default=(1,1))
     ap.add_argument('--stateless',action='store_true',help='Independent shuffled windows, no episode memory')
@@ -69,7 +70,6 @@ def main():
     args = ap.parse_args()
     if args.frame_disk_cache is not None and args.frame_disk_cache_mib < 1:
         ap.error('--frame-disk-cache-mib must be positive')
-    if args.architecture=='unified_platon' and args.action_format!='action-v2':ap.error('unified_platon model action-v3 requires --action-format action-v2 wire')
     if args.with_audio:ap.error('multi-game screen dataset has no synchronized mel/acoustic/noise inputs; use typed audio_inputs API')
     latency_replay=None
     if args.replay_runtime_config is not None and args.replay_latency_ms is None:
@@ -98,29 +98,28 @@ def main():
     motion=None
     recipe=None
     training_capabilities=None
-    if args.action_format=='action-v2':
-        from legamer.core.action_registry import CHANNEL_TABLE_HASH
-        try:recipe=read_training_contract(args.data_root,args.action_profile)
-        except (OSError,ValueError) as error:ap.error(str(error))
-        if recipe is not None:
-            training_capabilities=recipe.capability_limits
-            if recipe.action_profile!=args.action_profile:ap.error('recorded deployment profile disagrees with --action-profile')
-            if args.raw_count_transform is not None and args.raw_count_transform!=recipe.motion.coordinate_transform_id:
-                ap.error('--raw-count-transform disagrees with the recorded MotionSpec')
-        if args.training_capabilities:
-            declaration=json.loads(Path(args.training_capabilities).read_text(encoding='utf8'))
-            if declaration.get('action_format')!='action-v2' or declaration.get('channel_table_hash')!=CHANNEL_TABLE_HASH or declaration.get('ownership_assumption')!='unknown-conservative-false':ap.error('v2 deployment manifest must bind registry and unknown-conservative-false offline ownership')
-            declared=tuple(declaration['capabilities'])
-            if len(declared)!=112 or any(type(enabled) is not bool for enabled in declared):
-                ap.error('v2 training capabilities require 112 booleans')
-            if recipe is not None and declared!=training_capabilities:ap.error('training capabilities disagree with the recorded deployment contract')
-            training_capabilities=declared
-        elif recipe is None:
-            ap.error('unverified v2 training requires --training-capabilities manifest.json')
-        if recipe is None and args.action_profile=='game_raw_counts':
-            from legamer.core.action_v2 import MotionSpec
-            if not args.raw_count_transform:ap.error('unverified v2 FPS requires --raw-count-transform raw-counts:<source>')
-            motion=MotionSpec('GAME_RAW_COUNTS','raw_count',coordinate_transform_id=args.raw_count_transform)
+    from legamer.core.action_registry import CHANNEL_TABLE_HASH
+    try:recipe=read_training_contract(args.data_root,args.action_profile)
+    except (OSError,ValueError) as error:ap.error(str(error))
+    if recipe is not None:
+        training_capabilities=recipe.capability_limits
+        if recipe.action_profile!=args.action_profile:ap.error('recorded deployment profile disagrees with --action-profile')
+        if args.raw_count_transform is not None and args.raw_count_transform!=recipe.motion.coordinate_transform_id:
+            ap.error('--raw-count-transform disagrees with the recorded MotionSpec')
+    if args.training_capabilities:
+        declaration=json.loads(Path(args.training_capabilities).read_text(encoding='utf8'))
+        if declaration.get('action_format')!=ACTION_WIRE_FORMAT or declaration.get('channel_table_hash')!=CHANNEL_TABLE_HASH or declaration.get('ownership_assumption')!='unknown-conservative-false':ap.error('Action deployment manifest must bind registry and unknown-conservative-false offline ownership')
+        declared=tuple(declaration['capabilities'])
+        if len(declared)!=112 or any(type(enabled) is not bool for enabled in declared):
+            ap.error('v2 training capabilities require 112 booleans')
+        if recipe is not None and declared!=training_capabilities:ap.error('training capabilities disagree with the recorded deployment contract')
+        training_capabilities=declared
+    elif recipe is None:
+        ap.error('unverified v2 training requires --training-capabilities manifest.json')
+    if recipe is None and args.action_profile=='game_raw_counts':
+        from legamer.core.action import MotionSpec
+        if not args.raw_count_transform:ap.error('unverified v2 FPS requires --raw-count-transform raw-counts:<source>')
+        motion=MotionSpec('GAME_RAW_COUNTS','raw_count',coordinate_transform_id=args.raw_count_transform)
     vision_options={}
     if args.architecture=='unified_platon':
         vision_options=dict(vision_backend='hit',with_audio=False,central_every_n_ticks=args.central_every_n_ticks)

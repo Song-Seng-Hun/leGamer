@@ -434,7 +434,7 @@ def test_roi_score_cache_reuses_overlaps_across_strides(tmp_path, monkeypatch):
     class UncachedDetector(RoiStateDetector):
         pass
 
-    eid = record(tmp_path)
+    eid = record(tmp_path, tail_frames=4)
     replay = ReplayEnv(tmp_path, eid)
     n = len(replay.frames)
     assert n >= 5
@@ -904,7 +904,7 @@ def test_grading_reuses_verified_rgb_and_decodes_after_a_damaged_prefix(tmp_path
     from test_step9f_quality_feedback import record
 
     root = tmp_path/'game'
-    eid = record(root)
+    eid = record(root, tail_frames=4)
     replay = ReplayEnv(root, eid)
     cache_path = tmp_path/'frames.sqlite'
     cache = DecodedFrameDiskCache(cache_path)

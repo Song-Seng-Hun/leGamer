@@ -8,7 +8,10 @@ from collections import deque
 from dataclasses import asdict,replace
 import math,time
 import numpy as np
-from ..core.codec import ActionStep,ActionChunk,VirtualExecutor,ActionConflict,MOTION,PROFILE,encode_chunk,decode_chunk
+from ..core.action import ActionChunk, MotionSpec, create_executor
+from ..core.action_registry import ACTION_WIRE_FORMAT
+from ..core.codec import ActionConflict, PROFILE, encode_chunk, decode_chunk
+from ..envs.synthetic_ui import SYNTHETIC_CAPABILITIES
 from ..core.action_timing import OBSERVATION_DEADMAN_MS, first_due_index, resolve_plan_lead_ms
 from .synthetic_rollout import _RolloutObservationWindow
 
@@ -39,9 +42,10 @@ class ChunkExecutionController:
         proposal=decode_chunk(encode_chunk(proposal))  # Explicit cross-repository carrier boundary, preserving its version.
         k=proposal.commit_prefix
         if type(k) is not int or not 1<=k<=min(self.commit_prefix,len(proposal.steps)):raise ValueError('invalid predicted commit prefix')
-        if proposal.profile!=getattr(obs_sample.get('state'),'profile',PROFILE):raise ValueError('predicted action profile differs from observation')
-        expected=getattr(obs_sample.get('state'),'action_format','action-v1')
-        if getattr(proposal,'action_format','action-v1')!=expected:raise ValueError('chunk/state action format mismatch')
+        state = obs_sample.get('state')
+        if proposal.profile!=getattr(state,'profile',PROFILE):raise ValueError('predicted action profile differs from observation')
+        if type(proposal) is not ActionChunk or (state is not None and getattr(state,'action_format',None)!=ACTION_WIRE_FORMAT):
+            raise ValueError('chunk runner requires Action state and plan')
         steps=tuple(replace(s,commands=tuple(s.commands)) for s in proposal.steps[:k])
         if any(s.offset_ms!=i*50 for i,s in enumerate(steps)):raise ValueError('chunk runner requires offsets0,50,... milliseconds')
         self.pending.clear();self.pending.extend(steps);self.start_goal=obs_sample.get('goal_text','')
@@ -80,7 +84,7 @@ def rollout_chunked(env,predict_chunk,*,max_steps=16,commit_prefix=4,episode_id=
     if type(max_steps) is not int or max_steps<1:raise ValueError('positive rollout step budget required')
     controller=ChunkExecutionController(predict_chunk,commit_prefix=commit_prefix,interrupt_on_goal_change=interrupt_on_goal_change,scene_change_threshold=scene_change_threshold,stop_predicate=stop_predicate)
     observations=_RolloutObservationWindow(episode_id);lease=max_steps*50+1000
-    ex=VirtualExecutor(lease_until_ms=lease,allowed=(True,)+(False,)*62)
+    ex=create_executor(motion=MotionSpec(), allowed=SYNTHETIC_CAPABILITIES, lease_until_ms=lease)
     history=0;false=0;rejected=0;success=False;trace=[];timings=[]
     try:
         for turn in range(max_steps):
@@ -92,13 +96,13 @@ def rollout_chunked(env,predict_chunk,*,max_steps=16,commit_prefix=4,episode_id=
             # Evaluator oracle is accessed only after prediction, never in inputs.
             target=env._target();reason=None;ex.obs_id=obs.obs_id
             converted=replace(step,step_id=str(turn),offset_ms=0)
-            chunk=ActionChunk(f'chunked-{turn}',(converted,),1,obs_id=obs.obs_id,start_ms=ex.now_ms,available_at_ms=ex.now_ms,lease_until_ms=lease)
+            chunk=ActionChunk(f'chunked-{turn}',(converted,),1,obs_id=obs.obs_id,start_ms=ex.now_ms,available_at_ms=ex.now_ms,lease_until_ms=lease,capabilities=SYNTHETIC_CAPABILITIES)
             try:
                 ex.submit(chunk);ex.advance(ex.now_ms+50)
             except ActionConflict as exc:
                 rejected+=1;reason=str(exc);controller.reject_last_step();ex.advance(turn*50+50)
             events=tuple(ex.history[history:]);history=len(ex.history);effect=env.apply_events(events);false+=effect.false_click
-            trace.append(dict(turn=turn,at_ms=turn*50,cursor_uv=before,pred_dx=MOTION.decode(step.dx),pred_dy=MOTION.decode(step.dy),pred_lmb=step.commands[0],target_bbox=target.bbox,target_center=target.center,target_handle=target.handle,cursor_after=env.cursor,clicked_hit=effect.target_hit,clicked_miss=effect.false_click,task_done=effect.task_done,rejected=reason,chunk=meta,events=[asdict(e) for e in events]))
+            trace.append(dict(turn=turn,at_ms=turn*50,cursor_uv=before,pred_dx=step.dx,pred_dy=step.dy,pred_lmb=step.commands[0],target_bbox=target.bbox,target_center=target.center,target_handle=target.handle,cursor_after=env.cursor,clicked_hit=effect.target_hit,clicked_miss=effect.false_click,task_done=effect.task_done,rejected=reason,chunk=meta,events=[asdict(e) for e in events]))
             if effect.task_done:success=True;break
     finally:
         ex.hard_cancel();controller.pending.clear()

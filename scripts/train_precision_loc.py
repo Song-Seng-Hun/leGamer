@@ -3,7 +3,7 @@ import os,sys,argparse,importlib.util,json,time,hashlib
 from pathlib import Path
 import numpy as np,torch
 from torch.nn import functional as F
-os.environ['LEGAMER_HNETS_SOURCE']=r'E:\dev\H-nets'
+os.environ.setdefault('LEGAMER_HNETS_SOURCE',r'E:\dev\H-nets')
 REPO=Path(__file__).resolve().parents[1];sys.path.insert(0,str(REPO/'src'))
 spec=importlib.util.spec_from_file_location('old',REPO/'scripts/eval_vision_backlog.py');old=importlib.util.module_from_spec(spec);spec.loader.exec_module(old)
 from legamer.adapters.hnets import PrecisionVisionProbe,spatial_flip_batch

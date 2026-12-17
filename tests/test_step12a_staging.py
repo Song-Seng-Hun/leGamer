@@ -1052,6 +1052,30 @@ def test_staging_cache_reuses_verified_game_audio(cold_source, tmp_path, monkeyp
     assert not (tmp_path/'invalid').exists()
 
 
+def test_stage_publication_retries_windows_access_denied(cold_source, tmp_path, monkeypatch):
+    from legamer.dataset import staging
+
+    target = tmp_path/'stage'
+    replace = staging.os.replace
+    attempts = []
+
+    def publish(source, dest):
+        if Path(dest) == target:
+            attempts.append(source)
+            assert not target.exists()
+            assert (Path(source)/'staging_manifest.json').is_file()
+            if len(attempts) == 1:
+                error = PermissionError('transient access denial')
+                error.winerror = 5
+                raise error
+        return replace(source, dest)
+
+    monkeypatch.setattr(staging.os, 'replace', publish)
+    stage_from_archive(cold_source, target, games=['short_game'])
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert (target/'staging_manifest.json').is_file()
+
+
 def test_cleanup_guard_and_cli_roundtrip(cold_source,tmp_path):
     script=Path(__file__).resolve().parents[1]/'scripts/stage_dataset.py'
     def cli(*args):

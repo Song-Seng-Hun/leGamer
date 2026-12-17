@@ -1,9 +1,9 @@
 # Action device contracts
 
-`action-v3` keeps its existing112-channel KBM carrier. The desktop logical
+Platon uses the 112-channel Action carrier for keyboard and mouse. The desktop logical
 profile `kbm_pen-v1` adds8 typed sidecar fields, rather than categorical keys.
 Central Platon remains1024-wide. Default `pen_enabled=False` instantiates the
-original `ActionHNetV3`; `with_pen_adapter(base)` returns that exact object,
+original `HierarchicalActionHead`; `with_pen_adapter(base)` returns that exact object,
 without additional parameters, RNG draws or model kernels. Existing112-channel
 datasets/checkpoints and the default CUDA Graph path retain their layout.
 

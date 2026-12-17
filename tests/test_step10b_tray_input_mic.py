@@ -21,9 +21,9 @@ class MonitorFake(FakeBackend):
 
 
 class TrackingObserver(BufferedInputObserver):
-    def __init__(self,handle,backend,clock,*,enabled,monitor_mode):
+    def __init__(self,handle,backend,clock,*,enabled,monitor_mode,action_format):
         assert enabled is True;self.monitor_mode=monitor_mode;self.starts=0;self.closes=0
-        super().__init__(handle,backend,clock,state_reader=lambda:([False]*63,[True]*63))
+        super().__init__(handle,backend,clock,state_reader=lambda:([False]*112,[True]*112),action_format=action_format)
     def start(self):self.starts+=1
     def close(self):self.closes+=1;super().close()
 
@@ -65,10 +65,10 @@ def test_monitor_native_parser_bounds_injection_geometry_and_headless_guard(monk
 @pytest.mark.parametrize('kind',['window','monitor'])
 def test_controller_records_supervised_ticks_and_both_loaders(tmp_path,kind):
     root=tmp_path/kind;ctrl,c,b,observers=controller(root,kind);ctrl.start();o=observers[0]
-    assert o.starts==1 and o.monitor_mode is True and ctrl.snapshot()['input_recording']
+    assert o.starts==1 and o.monitor_mode is (kind=='monitor') and ctrl.snapshot()['input_recording']
     frames(ctrl,c,o);ctrl.stop();assert o.closed and o.closes>=1 and not ctrl.snapshot()['input_recording']
     eid=list_episodes(root)[0];replay=ReplayEnv(root,eid);metadata=json.loads(replay.marker['capture_json']);info=json.loads((root/'meta/info.json').read_text())
-    assert metadata['supervised_input_enabled'] and info['schema_version']=='0.4'
+    assert metadata['supervised_input_enabled'] and info['schema_version']=='0.5'
     assert any(row['loss_mask'] for row in pq.read_table(root/'signals'/f'{eid}.parquet').to_pylist())
     ds=LeGamerWindowDataset(root,split='train');assert any(ds[i]['action_loss_mask'].any() for i in range(len(ds)))
     mixed=MixedGameDataset({'game':root},keep_idle_ratio=1.);assert mixed.games['game']

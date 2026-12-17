@@ -1,4 +1,5 @@
 """Qt-free state and single-I/O-owner recording bridge."""
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from bisect import bisect_left
 from dataclasses import dataclass,field
 from enum import Enum
@@ -140,9 +141,9 @@ class SubtitleState:
 class SessionController:
     """Sync methods belong to one I/O worker. GUI may set the Emergency Event."""
     """Default target is the leftmost monitor's full screen (`target_kind='monitor'`); select_target switches to one window."""
-    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=None,sleep_fn=time.sleep,feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=False,observer_factory=None,action_format='action-v1',record_game_audio=False,game_audio_factory=None,motion=None,sound_player=None,live_subtitles=False,live_subtitle_model=None):
+    def __init__(self,output_dir,*,backend=None,monitor_backend=None,clock_factory=None,session_factory=None,executor=None,auto_game_dir=False,auto_game_delay_s=None,sleep_fn=time.sleep,feedback_bridge=None,record_audio=False,audio_source_factory=None,capture_input=False,observer_factory=None,action_format=ACTION_WIRE_FORMAT,record_game_audio=False,game_audio_factory=None,motion=None,sound_player=None,live_subtitles=False,live_subtitle_model=None):
         """`sound_player(name)` plays the 'start'/'stop' chime (TrayApp passes one gated by prefs); None stays silent."""
-        if action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
+        if action_format!=ACTION_WIRE_FORMAT:raise ValueError('unknown action format')
         self.live_subtitles=bool(live_subtitles);self.live_subtitle_model=live_subtitle_model
         self.sound_player=sound_player
         self.action_format=action_format;self.motion=motion;self.record_game_audio=bool(record_game_audio);self.game_audio_factory=game_audio_factory;self.game_audio=None
@@ -191,7 +192,7 @@ class SessionController:
         name=recording_folder_name(self.game_name_override,self.exe_aliases,self.active_exe_key,pid=pid)
         return resolve_game_folder(self.output_dir,name)
     def uses_monitor_video(self):
-        return self.target_kind=='monitor' or (self.action_format!='action-v2' and self.monitor_backend is not None)
+        return self.target_kind=='monitor' or _recording_monitor_area(self.session) is not None
 
     def _deployment_root(self,root,target):
         # A pre-existing dataset may describe the other view. Keep each view in
@@ -202,7 +203,7 @@ class SessionController:
             stored=json.loads(info.read_text(encoding='utf8'))
             contract=stored.get('deployment_contract') or {}
             other='window_client' if target=='monitor' else 'monitor'
-            if stored.get('action_format')=='action-v2' and contract.get('capture_target')==other:
+            if stored.get('action_format')==ACTION_WIRE_FORMAT and contract.get('capture_target')==other:
                 from ..dataset.mixed import resolve_game_folder
                 suffix='window-client' if target=='window_client' else 'monitor'
                 if self.auto_game_dir:
@@ -430,6 +431,14 @@ class SessionController:
         if self.session is None and not self._follow_requested and not self._check_storage(self.output_dir,force=True):
             self.storage_notice+=' · 녹화 시작 보류'
             return
+        if self.target_kind == 'window' and self.session is None and self.monitor_backend is not None:
+            try:
+                selected = self.backend.status(self.target)
+            except OSError:
+                selected = None
+            if (selected is None or not selected.valid or selected.pid != self.target_pid
+                    or not selected.visible or selected.minimized or min(selected.width, selected.height) < 2):
+                return self._start_capture(use_monitor_fallback=True)
         if self.uses_monitor_video() or self.target_kind!='active_window':return self._start_capture()
         if self._follow_requested:
             self.emergency.clear()
@@ -462,7 +471,7 @@ class SessionController:
             try:self.stop(cue=False,save_continuous_audio=False)
             finally:self.status=TrayStatus.ERROR;self.error=str(error)
             raise
-    def _start_capture(self,*,clock=None,cue=True,internal=False):
+    def _start_capture(self,*,clock=None,cue=True,internal=False,use_monitor_fallback=False):
         started_at=time.perf_counter()
         if self.session is not None:
             self.emergency.clear()
@@ -471,13 +480,13 @@ class SessionController:
         # The monitor owner can prepare its writer and input while the cue plays.
         # Keep an explicitly configured game-selection delay after the cue.
         delayed=self.auto_game_dir and self.auto_game_delay_s>0
-        if cue and self.sound_player is not None and self.uses_monitor_video() and not delayed:
+        if cue and self.sound_player is not None and (self.uses_monitor_video() or use_monitor_fallback) and not delayed:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=1,thread_name_prefix='legamer-start-cue') as pool:
-                return self._prepare_capture(started_at,clock=clock,cue=cue,internal=internal,cue_pool=pool)
-        return self._prepare_capture(started_at,clock=clock,cue=cue,internal=internal)
+                return self._prepare_capture(started_at,clock=clock,cue=cue,internal=internal,cue_pool=pool,use_monitor_fallback=use_monitor_fallback)
+        return self._prepare_capture(started_at,clock=clock,cue=cue,internal=internal,use_monitor_fallback=use_monitor_fallback)
 
-    def _prepare_capture(self,started_at,*,clock,cue,internal,cue_pool=None):
+    def _prepare_capture(self,started_at,*,clock,cue,internal,cue_pool=None,use_monitor_fallback=False):
         stages={} if os.environ.get('LEGAMER_CAPTURE_PROFILE')=='1' else None
         phase_start=started_at
         def mark_startup(stage):
@@ -488,7 +497,7 @@ class SessionController:
                 phase_start=now
         from .session import UiCaptureSession,MonitorCaptureSession
         from ..capture.backend import QPCClock
-        monitor_video=self.uses_monitor_video()
+        monitor_video=self.uses_monitor_video() or use_monitor_fallback
         cue_future=None
         if monitor_video:
             from ..capture.monitor import leftmost_monitor
@@ -512,8 +521,7 @@ class SessionController:
             mark_startup('start_chime')
             handle=self.target;backend=self.backend;capture_root=self._resolve_root(selected.pid);factory=self.session_factory or UiCaptureSession
         capture_target='monitor' if monitor_video else 'window_client'
-        if self.action_format=='action-v2':
-            capture_root=self._deployment_root(capture_root,capture_target)
+        capture_root=self._deployment_root(capture_root,capture_target)
         clock=clock or (self.clock_factory or QPCClock)()
         mark_startup('start_target')
         if Path(capture_root).resolve()!=Path(self.output_dir).resolve() and not self._check_storage(capture_root,force=True):
@@ -522,22 +530,22 @@ class SessionController:
             return
         try:
             options={}
-            if self.action_format=='action-v2':
-                from ..core.deployment import DeploymentContract
-                if not self.capture_input:raise ValueError('v2 requires supervised input capture')
-                recipe=dict(frame_size=LEGACY_SQUARE_HW,spatial_recipe='full-target-bilinear-square-v1')
-                if getattr(backend,'spatial_recipe',None):
-                    from ..core.action_v2 import MotionSpec
-                    recipe=dict(frame_size=CANVAS_HW,spatial_recipe=backend.spatial_recipe,motion=self.motion or MotionSpec(axis_range=(8192.,8192.)))
-                elif self.motion is not None:recipe['motion']=self.motion
-                if recipe.get('motion') is not None:recipe['action_profile']=recipe['motion'].profile
-                options.update(action_format='action-v2',deployment_contract=DeploymentContract.for_capture(capture_target,**recipe).to_dict(),goal_source='user',motion=recipe.get('motion'))
+            from ..core.deployment import DeploymentContract
+            if not self.capture_input and self.motion is not None and self.motion.motion_profile!='UI_PIXEL':raise ValueError('raw counts require input capture')
+            recipe=dict(frame_size=LEGACY_SQUARE_HW,spatial_recipe='full-target-bilinear-square-v1')
+            if getattr(backend,'spatial_recipe',None):
+                from ..core.action import MotionSpec
+                recipe=dict(frame_size=CANVAS_HW,spatial_recipe=backend.spatial_recipe,motion=self.motion or MotionSpec(axis_range=(8192.,8192.)))
+            elif self.motion is not None:recipe['motion']=self.motion
+            if recipe.get('motion') is not None:recipe['action_profile']=recipe['motion'].profile
+            options.update(action_format=ACTION_WIRE_FORMAT,deployment_contract=DeploymentContract.for_capture(capture_target,**recipe).to_dict(),goal_source='user',motion=recipe.get('motion'))
             if self.capture_input:
-                from ..capture.input_observer import Win32InputObserver
-                if self.action_format=='action-v2':
-                    from ..capture.raw_input import RawInputObserver
-                    Win32InputObserver=RawInputObserver
-                self.observer=(self.observer_factory or Win32InputObserver)(handle,backend,clock,enabled=True,monitor_mode=monitor_video,**(dict(action_format='action-v2',**({'motion_profile':options['motion'].motion_profile} if self.observer_factory is None and options.get('motion') is not None else {})) if self.action_format=='action-v2' else {}))
+                from ..capture.raw_input import RawInputObserver
+                observer_options = dict(enabled=True, monitor_mode=monitor_video, action_format=ACTION_WIRE_FORMAT)
+                if self.observer_factory is None and options.get('motion') is not None:
+                    observer_options['motion_profile'] = options['motion'].motion_profile
+                self.observer = (self.observer_factory or RawInputObserver)(
+                    handle, backend, clock, **observer_options)
                 if getattr(self.observer,'capture_input',False) is not True:raise ValueError('observer must support supervised input capture')
                 if hasattr(self.observer,'start'):self.observer.start()
                 options['observer']=self.observer
@@ -565,6 +573,9 @@ class SessionController:
                     self._audio_start(clock,defer_preview=needs_dxgi_setup is not None and needs_dxgi_setup(monitor))
             mark_startup('start_microphone')
             self._game_audio_start(clock)
+            if use_monitor_fallback:
+                fallback_notice='선택한 창을 사용할 수 없어 모니터 전체 녹화 중'
+                self.notice=' · '.join(filter(None, (fallback_notice, self.notice)))
             mark_startup('start_game_audio')
             self.session.process_audio=self.game_audio
             if not internal:self.audio_finalize_errors.clear();self.audio_finalize_notice=''
@@ -963,7 +974,7 @@ class SessionController:
         name=(self.active_game_name if self.auto_game_dir and self.session is not None else None) or self.game_name_override or self.exe_aliases.get(self.active_exe_key) or self.active_exe_key or ''
         monitor_video=self.uses_monitor_video()
         backend=self.monitor_backend if monitor_video else self.backend
-        shown=(self.tracked_window_title or name) if self.action_format=='action-v2' else (name or self.tracked_window_title)
+        shown=(self.tracked_window_title or name)
         if monitor_video:
             label='모니터 전체'
             if self.tracking_pid is not None:label+=' · '+(self.tracked_window_title or self.tracking_name)

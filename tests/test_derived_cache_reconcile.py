@@ -7,7 +7,7 @@ import sqlite3
 import pytest
 
 from legamer.adapters import idm_prediction_cache as prediction
-from legamer.core.codec import ActionStep
+from legamer.core.action import ActionStep
 from legamer.dataset import aligned_label_cache, speech_fill, staging_index
 
 

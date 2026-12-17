@@ -1,10 +1,11 @@
 """Opt-in WM_INPUT observer. Raw device counts never come from cursor subtraction."""
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 import ctypes as C
 from ctypes import wintypes as W
 import os
 from .input_observer import Win32InputObserver
-from ..core.action_registry import CHANNELS_V2
-from ..core.native_channels import SCANS_V2,SPECIAL_VKS,MOUSE_VKS
+from ..core.action_registry import PHYSICAL_CHANNELS
+from ..core.native_channels import PHYSICAL_SCAN_CODES,SPECIAL_VKS,MOUSE_VKS
 
 U16=C.c_uint16;U32=C.c_uint32;I32=C.c_int32
 class RawHeader(C.Structure):
@@ -37,11 +38,11 @@ class RawInputObserver(Win32InputObserver):
         if raw_backend not in ('auto','python','rust'):raise ValueError('unknown raw input backend')
         self.raw_backend=raw_backend;self._rust_collector=None;self._native_last_ns=0
         if motion_profile not in ('UI_PIXEL','GAME_RAW_COUNTS'):raise ValueError('unknown raw input profile')
-        if kwargs.get('action_format')!='action-v2':raise ValueError('Raw Input requires v2 registry')
+        if kwargs.get('action_format',ACTION_WIRE_FORMAT)!=ACTION_WIRE_FORMAT:raise ValueError('Raw Input requires the Action registry')
         if motion_profile=='GAME_RAW_COUNTS' and kwargs.get('monitor_mode'):raise ValueError('raw-count recording requires a selected foreground window')
         super().__init__(*args,**kwargs);self.motion_profile=motion_profile
         self.motion_source='raw_input' if motion_profile=='GAME_RAW_COUNTS' else 'cursor_pixels'
-        self.scan_names={scan:name for name,scan in SCANS_V2.items()};self.raw_hwnd=None
+        self.scan_names={scan:name for name,scan in PHYSICAL_SCAN_CODES.items()};self.raw_hwnd=None
     def start(self):
         # Preserve existing headless/parser-stub/start-once guards before loading a DLL.
         if self._rust_collector is not None or self.thread is not None:raise RuntimeError('input observer already started')
@@ -111,9 +112,9 @@ class RawInputObserver(Win32InputObserver):
     def _read_state(self):
         if self.api is None:return None
         held=[];supported=[]
-        for name in CHANNELS_V2:
+        for name in PHYSICAL_CHANNELS:
             vk=MOUSE_VKS.get(name) or SPECIAL_VKS.get(name)
-            if vk is None:vk=self.api.MapVirtualKeyW(SCANS_V2.get(name,0),3)
+            if vk is None:vk=self.api.MapVirtualKeyW(PHYSICAL_SCAN_CODES.get(name,0),3)
             supported.append(bool(vk));held.append(bool(vk and self.api.GetAsyncKeyState(vk)&0x8000) or bool(name=='Pause' and self.api.GetAsyncKeyState(0x03)&0x8000))
         return held,supported
     def handle_raw(self,data):

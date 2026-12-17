@@ -7,8 +7,8 @@ Oracle target access belongs to training/evaluation only.
 import random
 from dataclasses import replace
 import numpy as np
-from .synthetic_ui import SyntheticUIEnv,UIWidget,UIObservation
-from ..core.codec import ActionState,ActionStep,ActionChunk,VirtualExecutor,MOTION
+from .synthetic_ui import SYNTHETIC_CAPABILITIES, SyntheticUIEnv, UIWidget
+from ..core.action import ActionChunk, ActionState, ActionStep, MotionSpec, create_executor
 
 
 class MemoryCueEnv:
@@ -28,7 +28,7 @@ class MemoryCueEnv:
         self.ui.target_version=f'memory:{seed}';self.ui._done=False;self.ui._left_down=False;self.ui._pressed=None
         self.seed=seed;self.delay_ticks=delay_ticks;self.cue_ticks=cue_ticks;self.tick=0
         self.done=False;self.success=False;self.false_clicks=0;self.clicks=0;self.choice_actions=0;self.history=0
-        self.ex=VirtualExecutor(lease_until_ms=100_000)
+        self.ex=create_executor(motion=MotionSpec(), allowed=SYNTHETIC_CAPABILITIES, lease_until_ms=100_000)
         return self.observe()
     @property
     def phase(self):return 'cue' if self.tick<self.cue_ticks else 'delay' if self.tick<self.cue_ticks+self.delay_ticks else 'choice'
@@ -44,8 +44,8 @@ class MemoryCueEnv:
             image[:,y:y+24,x:x+24]=120
         return replace(obs,image=image,frame_seq=self.tick,obs_id=f'{self.ui.target_version}:{self.tick}')
     def action_state(self):
-        if self.phase!='choice':return ActionState(cursor_uv=(128/255,224/255),supported=(True,)+(False,)*62)
-        return replace(self.ex.snapshot(cursor_uv=self.ui.observe().cursor_uv),supported=(True,)+(False,)*62)
+        if self.phase!='choice':return ActionState(cursor_uv=(128/255,224/255),supported=SYNTHETIC_CAPABILITIES)
+        return replace(self.ex.snapshot(cursor_uv=self.ui.observe().cursor_uv),supported=SYNTHETIC_CAPABILITIES)
     def step(self,action):
         if self.done:raise RuntimeError('episode ended')
         if self.phase!='choice':
@@ -57,7 +57,7 @@ class MemoryCueEnv:
             if self.ex.now_ms<start:self.ex.advance(start)
             self.ex.obs_id=self.ui.observe().obs_id
             a=replace(action,step_id=str(self.tick),offset_ms=0)
-            chunk=ActionChunk(str(self.tick),(a,),1,obs_id=self.ex.obs_id,start_ms=start,available_at_ms=start,lease_until_ms=100_000)
+            chunk=ActionChunk(str(self.tick),(a,),1,obs_id=self.ex.obs_id,start_ms=start,available_at_ms=start,lease_until_ms=100_000,capabilities=SYNTHETIC_CAPABILITIES)
             self.ex.submit(chunk);self.ex.advance(start+50)
             events=tuple(self.ex.history[self.history:]);self.history=len(self.ex.history)
             effect=self.ui.apply_events(events);attempts=sum(e.kind=='up' and e.channel=='LMB' for e in events)
@@ -74,9 +74,9 @@ class MemoryCueOracle:
     """Exact scripted demonstrator, never called by the policy input assembler."""
     def act(self,env):
         if env.phase!='choice':return ActionStep('wait',0)
-        x,y=env.ui.cursor;tx,ty=env.ui._target().center;commands=[0]*63
-        if abs(tx-x)<=2 and abs(ty-y)<=2:commands[0]=3;dx=dy=16
-        else:dx=MOTION.quantize(tx-x);dy=MOTION.quantize(ty-y)
+        x,y=env.ui.cursor;tx,ty=env.ui._target().center;commands=[0]*len(SYNTHETIC_CAPABILITIES)
+        if abs(tx-x)<=2 and abs(ty-y)<=2:commands[0]=3;dx=dy=0.
+        else:dx=tx-x;dy=ty-y
         return ActionStep('oracle',0,dx,dy,tuple(commands))
 
 

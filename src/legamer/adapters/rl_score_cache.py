@@ -53,15 +53,17 @@ def _json_bytes(value):
 
 
 def score_environment(policy):
-    from .hnets import HNetBCPolicy, HierarchicalHNetLM
+    from .hnets import HNetBCPolicy, HierarchicalHNetLM, UnifiedPlatonPolicy
 
-    if (type(policy) is not HNetBCPolicy or type(policy.lm) is not HierarchicalHNetLM
+    if (type(policy) not in (HNetBCPolicy, UnifiedPlatonPolicy) or type(policy.lm) is not HierarchicalHNetLM
         or next(policy.parameters()).device.type != 'cpu'):
         raise ValueError('RL score cache requires the stock CPU HNetBCPolicy')
     return cpu_model_environment((
-        'rl-score-v1', policy.architecture, policy.vision_backend, policy.input_profile, policy.action_format,
+        'rl-score-v2-continuous', policy.architecture, policy.vision_backend, policy.input_profile, policy.action_format,
         policy.frame_stack, policy.frame_size, policy.session.max_center_tokens,
-        policy.mem_placement, policy.memory.mem_write_mode, policy.num_mem_tokens,
+        policy.state_recipe, getattr(policy, 'first_action_index', 0),
+        getattr(policy, 'mem_placement', None), getattr(getattr(policy, 'memory', None), 'mem_write_mode', None),
+        getattr(policy, 'num_mem_tokens', 0),
         repr(policy), policy.lm.cfg, policy.action.cfg, getattr(policy.vision, 'cfg', None),
     ), type(policy.lm))
 

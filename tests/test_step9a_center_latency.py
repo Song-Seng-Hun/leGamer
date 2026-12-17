@@ -34,18 +34,19 @@ def test_auto_training_and_eval_grad_keep_vision_autograd():
 def test_native_prefix_keeps_future_text_payload_validation():
     import torch
     import legamer.adapters.hnets
-    from hnets.action_hnet import ActionHNet,ActionHNetConfig
-    from hnets.action_codec import ActionState
-    action=ActionHNet(ActionHNetConfig(d_center=64,hidden_dim=32))
-    state=ActionState(supported=(False,)*63,text_ready=True,text_focus=True)
+    from hnets.action_head import ActionHead,ActionHeadConfig
+    from hnets.action import ActionState
+    action=ActionHead(ActionHeadConfig(d_center=64,hidden_dim=32))
+    state=ActionState(supported=(False,)*112,text_ready=True,text_focus=True)
     hidden=torch.randn(1,1,64)
     for prefix in (False,True):
-        count=[0]
         def later_text(module,args,out):
-            tick=count[0];count[0]+=1;return torch.full_like(out,-1 if tick==0 else 1)
+            forced = torch.ones_like(out)
+            forced[:,0] = -1
+            return forced
         hook=action.decoder.text_head.register_forward_hook(later_text)
         try:
-            with torch.no_grad(),pytest.raises(ValueError,match='TEXT_COMMIT selected without prepared payload'):
+            with torch.no_grad(),pytest.raises(ValueError,match='TEXT_COMMIT requires one prepared payload'):
                 action.generate_action_chunk(hidden,[state],commit_prefix=1,first_step_only=prefix)
         finally:hook.remove()
 

@@ -61,8 +61,8 @@ def test_variable_length_joint_sequence_matches_independent_episode_gradients():
         b.reset_memory();loss=0
         for h,state,target,phase in rows:
             if stateless:b.mem_state=b.memory.reset_state()
-            z=b.action(b.read_write_memory(h),[state]);t=torch.tensor([target]);weight=1. if phase=='choice' else .25
-            loss=loss+d['row_losses'](z,t,False).sum()*weight/len(rows)
+            hidden=b.read_write_memory(h);t=torch.tensor([target]);weight=1. if phase=='choice' else .25
+            loss=loss+d['row_losses'](b.action,hidden,[state],t).sum()*weight/len(rows)
         reference=reference+loss/len(items)
     reference.backward();assert torch.allclose(batch,reference,atol=2e-6,rtol=2e-6)
     bp=dict(b.named_parameters())

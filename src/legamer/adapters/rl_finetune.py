@@ -5,6 +5,7 @@ execution projection, not the weighted BC loss, text-payload probability or full
 OS-program distribution. Its squared deviation is a sample proximity proxy, not
 analytical full-distribution KL. Offline ppo_clip is not an on-policy PPO claim.
 """
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
@@ -99,53 +100,79 @@ def _sampled_advantages(datasets, keys, *, gamma, cache=None):
     return advantages
 
 
-def first_action_log_score(action_out,sample):
-    """Supported first-step factor product, BEFORE modifier/text execution repair.
+def first_action_log_score(action_out, sample, head, *, index, held, owned):
+    """Fixed-support Action actor score before inference projection.
 
-    Physical factors are conditional on no text commit. Unsupported KEEP channels
-    contribute no likelihood. Impossible observed targets are refused, not silently
-    assigned a probability from another support. No text payload generator exists.
+    Motion uses the target anchor and a unit Gaussian in cell-normalized
+    residual space. Button support comes from labels, deployment capabilities,
+    and observed ownership. Greedy feasibility repairs must not change the
+    support between the frozen actor and its update.
     """
     import torch
     from torch.nn import functional as F
-    if not bool(sample['action_loss_mask'][0]):raise ValueError('RL requires a valid first action label')
-    step=sample['target_steps'][0];state=sample['state'];dev=action_out['dx_logits'].device
-    zero=action_out['dx_logits'][0,0].float().sum()*0;score=zero;has_text=step.text is not None
-    text_ok=bool(action_out['text_feasible'][0,0])
-    if has_text and not text_ok:raise ValueError('text target is infeasible')
-    if text_ok:
-        gate=action_out['text_commit_gate'][0,0].float();score=score-F.binary_cross_entropy_with_logits(gate,gate.new_tensor(float(has_text)))
-    if has_text:return score
-    for name,target in (('dx',step.dx),('dy',step.dy),('wheel',step.wheel_y+1)):
-        logits=action_out[name+'_logits'][0,0].float();score=score+F.log_softmax(logits,dim=-1)[target]
-    supported=torch.tensor(state.supported,device=dev,dtype=torch.bool);labels=torch.tensor(step.commands,device=dev,dtype=torch.long)
-    feasible=action_out['feasible'][0,0].gather(-1,labels[:,None]).squeeze(-1)
-    if ((labels!=0)&~supported).any() or (supported&~feasible).any():raise ValueError('PC target lies outside supported actor factors')
-    logprobs=F.log_softmax(action_out['channel_logits'][0,0].float(),dim=-1).gather(-1,labels[:,None]).squeeze(-1)
-    return score+logprobs[supported].sum()
+    if not 0 <= index < len(sample['target_steps']) or not sample['action_loss_mask'][index]:
+        raise ValueError('RL requires a valid first executable action label')
+    if any(any(mask) for mask in sample.get('pen_label_mask', ())):
+        raise ValueError('RL actor scoring requires keyboard/mouse labels')
+    step = sample['target_steps'][index]
+    if step.text is not None or any(abs(value) > limit for value, limit in
+                                    zip((step.dx, step.dy), sample['motion'].axis_range, strict=True)):
+        raise ValueError('RL action target outside supported motion/text contract')
+    batched_head = hasattr(head, 'decoder')
+    slot = index if batched_head else 0
+    coarse = action_out['coarse_logits'][0, slot].float()
+    xy = coarse.new_tensor([[step.dx, step.dy]])
+    hidden = action_out['hidden'][:, slot]
+    if batched_head:
+        decoder = head.decoder
+        anchor = decoder.anchor_targets(xy)
+        prediction = decoder.residual(hidden, anchor)
+        center = decoder.anchors[anchor]
+        scale = coarse.new_full((1, 2), 32)
+    else:
+        anchor = (xy[:, None] - head.anchors[None]).square().sum(-1).argmin(-1)
+        prediction = head.residual_head(torch.cat((hidden, head.anchor_embedding(anchor)), -1))
+        center = head.anchors[anchor]
+        scale = head.anchor_half[anchor].float()
+    z = (xy - center.float() - prediction.float()) / scale
+    score = coarse.log_softmax(-1)[anchor[0]]
+    score = score - (0.5 * z.square() + scale.log() + 0.5 * math.log(2 * math.pi)).sum()
+    wheel = action_out['wheel_logits'][0, slot].float().log_softmax(-1)
+    score = score + wheel[step.wheel_y + 1]
+    raw = action_out['raw_channel_logits'][0, slot] if batched_head else action_out['raw_channel_logits'][0]
+    support = [observed and capability and not (command == 2 and down and not owner)
+               for observed, capability, command, down, owner in zip(
+                   sample['channel_label_mask'][index], sample['training_capabilities'],
+                   step.commands, held, owned, strict=True)]
+    mask = torch.tensor(support, device=raw.device, dtype=torch.bool)
+    target = torch.tensor(step.commands, device=raw.device, dtype=torch.long)
+    selected = raw.float().log_softmax(-1).gather(-1, target[:, None]).squeeze(-1)
+    score = score + selected.masked_fill(~mask, 0).sum()
+    if 'text_feasible' in action_out and bool(action_out['text_feasible'][0, slot]):
+        score = score - F.softplus(action_out['text_commit_gate'][0, slot].float())
+    return score
 
 
 def _forward(policy,sample,recon_weight=0.,*,score_only=False):
     import torch
-    from .hnets import HNetBCPolicy
     from .trainer import compute_joint_step_loss
     policy.eval();policy.lm.eval();policy.reset_memory('episode_start');device=next(policy.parameters()).device
     with torch.autocast(device.type,dtype=torch.float16,enabled=device.type=='cuda'):
-        if score_only and type(policy) is HNetBCPolicy:
-            return {'logp': first_action_log_score(policy.loss(sample, score_only=True), sample)}
-        out=compute_joint_step_loss(policy,sample,recon_weight=recon_weight)
-        out['logp']=first_action_log_score(out['action_out'],sample)
+        if score_only:
+            return {'logp': policy.loss(sample, actor_score=True, score_only=True)['actor_log_score']}
+        out=compute_joint_step_loss(policy,sample,recon_weight=recon_weight,actor_score=True)
+        out['logp']=out['action_out']['actor_log_score']
     return out
 
 
 class BCReferenceSnapshot:
     def __init__(self,policy):
-        self.weights={k:v.detach().cpu().clone() for k,v in policy.learned_state_dict().items() if not k.startswith('lm.')}
+        self.weights={k:v.detach().cpu().clone() for k,v in policy.learned_state_dict().items()}
         self.bytes=sum(v.numel()*v.element_size() for v in self.weights.values())
     @contextmanager
     def reference(self,policy):
         import torch
-        current={k:v.detach().cpu().clone() for k,v in policy.learned_state_dict().items() if not k.startswith('lm.')}
+        current={k:v.detach().cpu().clone() for k,v in policy.learned_state_dict().items()}
         if set(current)!=set(self.weights):raise ValueError('BC reference learned-weight contract mismatch')
         training=policy.training;policy.reset_memory('discontinuity')
         try:
@@ -254,7 +281,7 @@ def _mean_kl_exceeds(kl_sum, rows, max_kl):
 
 
 def finetune_bc_policy_rl(policy,data_root,*,out_dir,mode='awr',steps=8,lr=1e-4,beta=1.,min_weight=.05,max_weight=3.,kl_coef=.1,clip_eps=.2,max_kl=.1,gamma=.95,recon_weight=.05,grad_clip=1.,use_voice_goals=False,seed=0,reference_snapshot=None,trainer_kwargs=None,score_cache=None):
-    if getattr(policy,'action_format','action-v1')!='action-v1':raise ValueError('v2 RL actor score is not implemented; use explicit v2 BC training')
+    if getattr(policy,'action_format',None)!=ACTION_WIRE_FORMAT:raise ValueError('offline RL requires an Action policy')
     import torch
     from .trainer import MixedGameTrainer
     from .hnets import HNetBCPolicy
@@ -271,6 +298,10 @@ def finetune_bc_policy_rl(policy,data_root,*,out_dir,mode='awr',steps=8,lr=1e-4,
         kwargs=dict(trainer_kwargs or {})
         if any(k in kwargs for k in ('policy','data_root','use_quality_weights','drop_prob','use_voice_goals','lr','seed')):raise ValueError('reserved RL sampler settings')
         kwargs.setdefault('keep_idle_ratio',1.)
+        if policy.deployment_contract is not None:
+            kwargs.setdefault('training_capabilities',policy.deployment_contract.capability_limits)
+        elif policy.training_capabilities is not None:
+            kwargs.setdefault('training_capabilities',policy.training_capabilities)
         sampler=MixedGameTrainer(policy,data_root,lr=lr,drop_prob=0.,use_quality_weights=False,use_voice_goals=use_voice_goals,seed=seed,**kwargs)
         refs=[sampler.mixed.sample(sampler.rng) for _ in range(steps)]
         key=lambda r:(r.game,r.episode_id,r.tick_index)
@@ -307,6 +338,7 @@ def finetune_bc_policy_rl(policy,data_root,*,out_dir,mode='awr',steps=8,lr=1e-4,
             loss=actor+kl_coef*penalty+out['recon_loss']
             row=optimizer_step(policy,sampler.optimizer,sampler.scaler,loss,grad_clip)
             # Drop every live graph before post-update scoring or any later reference swap.
+            if not row['skipped']:policy.successful_updates+=1
             del out,logp,penalty,loss,actor
             with torch.no_grad():post_logp=float(_forward(policy,sample,score_only=True)['logp'])
             post_kl=.5*(post_logp-bc[k])**2
@@ -316,9 +348,10 @@ def finetune_bc_policy_rl(policy,data_root,*,out_dir,mode='awr',steps=8,lr=1e-4,
             if _mean_kl_exceeds(kl_sum, rows, max_kl):stopped=True;break
         del load_sample
         if any(not torch.isfinite(p).all() for p in policy.parameters() if p.requires_grad):raise ValueError('nonfinite learned parameters')
-        checkpoint=save_checkpoint_atomic({k:v.detach().cpu().clone() for k,v in policy.learned_state_dict().items() if not k.startswith('lm.')},root/'rl_policy.pt')
+        learned={k:v.detach().cpu().clone() for k,v in policy.learned_state_dict().items()}
+        checkpoint=save_checkpoint_atomic(policy.checkpoint_payload(learned),root/'rl_policy.pt')
         checkpoint_written=True
-        result=dict(status='complete',phase='update',mode=mode,sampling_probabilities={g:float(p) for g,p in zip(sampler.mixed.game_names,sampler.mixed.probabilities)},updates_applied=sum(1-r['skipped'] for r in rows),steps_requested=steps,steps_completed=len(rows),mean_loss=float(np.mean([r['loss'] for r in rows])) if rows else 0.,mean_kl=float(np.mean([r['kl'] for r in rows])) if rows else 0.,mean_advantage=float(np.mean([r['advantage'] for r in rows])) if rows else 0.,kl_early_stopped=stopped,checkpoint=str(checkpoint),reference_cpu_bytes=0 if reference_snapshot is None else reference_snapshot.bytes,central_lm_copies=1,score_cache_hits=score_cache_hits,actor_score='first-step supported head factors before execution projection; no text payload likelihood',kl_kind='squared sample log-score proximity',history=rows)
+        result=dict(status='complete',phase='update',mode=mode,sampling_probabilities={g:float(p) for g,p in zip(sampler.mixed.game_names,sampler.mixed.probabilities)},updates_applied=sum(1-r['skipped'] for r in rows),steps_requested=steps,steps_completed=len(rows),mean_loss=float(np.mean([r['loss'] for r in rows])) if rows else 0.,mean_kl=float(np.mean([r['kl'] for r in rows])) if rows else 0.,mean_advantage=float(np.mean([r['advantage'] for r in rows])) if rows else 0.,kl_early_stopped=stopped,checkpoint=str(checkpoint),reference_cpu_bytes=0 if reference_snapshot is None else reference_snapshot.bytes,central_lm_copies=1,score_cache_hits=score_cache_hits,actor_score='Action first executable anchor, normalized Gaussian residual, wheel and observed supported buttons before projection',kl_kind='squared sample log-score proximity',history=rows)
         _summary(root,result);return result
     except Exception as error:
         if checkpoint_written:
@@ -332,6 +365,7 @@ def finetune_bc_policy_rl(policy,data_root,*,out_dir,mode='awr',steps=8,lr=1e-4,
 def run_rl_finetune_round(policy,*,round_dir,rollout_fn,grade_fn,mode='awr',steps=8,**kwargs):
     import torch
     from .rest import _release_cuda
+    if getattr(policy,'action_format',None)!=ACTION_WIRE_FORMAT:raise ValueError('offline RL requires an Action policy')
     root=Path(round_dir)
     if root.exists() and any(root.iterdir()):raise ValueError('RL round requires a fresh empty directory')
     root.mkdir(parents=True,exist_ok=True);device=next(policy.parameters()).device;phase='collect'
@@ -354,11 +388,11 @@ def run_rl_finetune_round(policy,*,round_dir,rollout_fn,grade_fn,mode='awr',step
 
 def run_synthetic_rl_demo(out_dir,*,mode='awr',steps=2,**kwargs):
     """CPU smoke: warm up BC once, then collect/score/update the SAME policy/LM."""
-    from .rest import synthetic_demo_components
+    from .rl_demo import synthetic_rl_components
     from .trainer import MixedGameTrainer
-    policy,collect,grader=synthetic_demo_components();root=Path(out_dir);bc_root=root.with_name(root.name+'.bc-source')
+    policy,collect,grader=synthetic_rl_components();root=Path(out_dir);bc_root=root.with_name(root.name+'.bc-source')
     if bc_root.exists() or (root.exists() and any(root.iterdir())):raise ValueError('demo output and BC-source paths must be fresh')
     collect(policy,bc_root)
-    warmup=MixedGameTrainer(policy,{'bc':bc_root},keep_idle_ratio=1.,drop_prob=0.).train_steps(1)
+    warmup=MixedGameTrainer(policy,{'bc':bc_root},keep_idle_ratio=1.,drop_prob=0.,training_capabilities=policy.training_capabilities).train_steps(1)
     result=run_rl_finetune_round(policy,round_dir=root,rollout_fn=collect,grade_fn=grader,mode=mode,steps=steps,**kwargs)
     result.update(bc_warmup_steps=1,bc_warmup_loss=warmup[0]['loss'],bc_dataset=str(bc_root));_summary(root,result);return result

@@ -1,4 +1,5 @@
 """Live inference presentation, never a capture or executor owner."""
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 import os,time
 from types import SimpleNamespace
 from PySide6.QtCore import QTimer,Qt
@@ -10,7 +11,7 @@ from .border import CaptureBorder
 from .state import InputHudState,TrayStatus
 from ..core.deployment import format_goal
 from ..core.codec import CHANNELS
-from ..core.action_registry import CHANNELS_V2
+from ..core.action_registry import PHYSICAL_CHANNELS
 
 class GoalOverlay(ProtectedOverlay):
     def __init__(self,protection=None):
@@ -66,7 +67,7 @@ class InferenceHUD:
         elif kind=='talk' and now>=self.text_ns:
             self.text_ns=now;self.subtitle.text=event.get('text','')[-512:];self.subtitle.visible=bool(self.subtitle.text);self.text.update()
         elif kind=='snapshot' and self.show_actions and not self._closed and event['sampled_ns']>=self._snapshot_ns:
-            names=CHANNELS_V2 if event['action_format']=='action-v2' else CHANNELS
+            names=PHYSICAL_CHANNELS
             if len(names)!=len(event['held']):raise ValueError('HUD channel registry mismatch')
             self.inputs.set_pressed({k for k,v in zip(names,event['held']) if v},event['sampled_ns'])
             self.inputs.motion(*event['motion'],event['sampled_ns'])

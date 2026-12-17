@@ -36,7 +36,7 @@ def test_topmost_behind_tray_is_tracked_without_changing_video(tmp_path,foregrou
     finally:finish(ctrl)
 
 def test_selected_then_topmost_then_monitor_priority(tmp_path):
-    ctrl,clock,win,monitor=setup(tmp_path);win.current=123;ctrl.select_target(123)
+    ctrl,clock,win,monitor=setup(tmp_path);win.current=123;ctrl.select_monitor()
     def behind(**kw):return ForegroundWindow(replace(win.rows[456],foreground=False),'Game B','topmost')
     win.topmost_window=behind
     try:
@@ -56,7 +56,7 @@ def test_live_schema_copy_accepts_correct_profile_and_reports_wrong_command(tmp_
     # metadata copy without polling video or starting any input/audio device.
     from legamer.capture.session import CaptureSession
     from legamer.capture.input_observer import BufferedInputObserver
-    from legamer.core.action_v2 import MotionSpec
+    from legamer.core.action import MotionSpec
     from legamer.core.deployment import DeploymentContract
     from test_step3 import FakeClock
     from test_step5_monitor_target import FakeMonitors
@@ -65,7 +65,7 @@ def test_live_schema_copy_accepts_correct_profile_and_reports_wrong_command(tmp_
     data=src.read_bytes();before=hashlib.sha256(data).hexdigest()
     info=tmp_path/'meta/info.json';info.parent.mkdir();info.write_bytes(data)
     clock=FakeClock();backend=FakeMonitors(clock);backend.spatial_recipe='aspect-letterbox-448x768-v1'
-    with pytest.raises(ValueError,match='stored action-v2.*requested action-v1'):
+    with pytest.raises(ValueError,match='range=.*768.*requested.*range=.*256'):
         CaptureSession(tmp_path,11,backend=backend,clock=clock)
     motion=MotionSpec(axis_range=(768.,768.))
     contract=DeploymentContract.for_capture('monitor',frame_size=(448,768),spatial_recipe=backend.spatial_recipe,motion=motion)

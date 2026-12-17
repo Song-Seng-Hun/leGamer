@@ -2,6 +2,9 @@
 from array import array
 from contextlib import closing
 from dataclasses import asdict
+from ..core.action import MotionSpec
+from ..core.action_registry import ACTION_WIRE_FORMAT, PHYSICAL_CHANNELS
+from ..core.window_labels import action_label_config, label_config_id
 from inspect import getsource
 from pathlib import Path
 from uuid import uuid4
@@ -88,7 +91,10 @@ class _VideoSegment(EpisodeRecorder):
         self.stage=self.root/'.pending'/self.episode_id
         self.env=SimpleNamespace(goal_text='');self.provenance=provenance;self.width=width;self.height=height;self.fps=fps
         self.meta=EpisodeMeta('video-import',self.episode_id,uuid4().hex,'unlabeled-video',0,'train','video_import',profile=profile)
-        self.info=dict(format='legamer-video-v1',schema_version='0.4',dataset_id='video-import',profile=profile,
+        self.motion = MotionSpec('GAME_RAW_COUNTS', 'raw_count', (256., 256.), 'raw-counts:identity-v1') if profile == 'game_raw_counts' else MotionSpec()
+        action_config = action_label_config(self.motion)
+        self.info=dict(format='legamer-video-v1',schema_version='0.5',dataset_id='video-import',profile=profile,
+                       action_format=ACTION_WIRE_FORMAT,compiler_config=action_config,compiler_config_id=label_config_id(action_config),
                        fps=fps,label_tick_hz=20,video_codec='h264',labeler_version='video-unlabeled-v1',quality_psnr_min=MIN_PSNR_DB,**self.video)
         if info_updates:self.info.update(info_updates)
         try:
@@ -117,8 +123,8 @@ class _VideoSegment(EpisodeRecorder):
             at=tick*50_000_000
             while frame+1<len(self.frames) and self.frames[frame+1]['available_ns']<=at:frame+=1
             rows.append(dict(episode_id=self.episode_id,tick_index=tick,decision_ns=at,labeler_version='video-unlabeled-v1',
-                             frame_id=self.frames[frame]['frame_id'],raw_begin=0,raw_stop=0,held_before=[False]*63,
-                             input_state_known=False,supported=[False]*63,loss_mask=False,unsupported_reason='video_unlabeled',action_json=None))
+                             frame_id=self.frames[frame]['frame_id'],raw_begin=0,raw_stop=0,held_before=[False]*len(PHYSICAL_CHANNELS),
+                             action_format=ACTION_WIRE_FORMAT,input_state_known=False,supported=[False]*len(PHYSICAL_CHANNELS),loss_mask=False,unsupported_reason='video_unlabeled',action_json=None))
         return rows
 
     def _encode_cfr_video(self, video, frame_w, frame_h):

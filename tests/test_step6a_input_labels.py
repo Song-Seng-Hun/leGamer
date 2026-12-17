@@ -8,9 +8,10 @@ from pathlib import Path
 import ctypes as C,json,os,subprocess,sys
 import pyarrow.parquet as pq
 import pytest
-from legamer.core.codec import CHANNELS,MOTION
+from legamer.core.action import MotionSpec, decode_label
+from legamer.core.action_registry import ACTION_WIRE_FORMAT, PHYSICAL_CHANNELS as CHANNELS
 from legamer.core.schema import RawInputEvent
-from legamer.core.window_labels import compile_window_labels,CONFIG_ID
+from legamer.core.window_labels import action_label_config, compile_window_labels, label_config_id
 from legamer.capture.input_observer import BufferedInputObserver,Win32InputObserver,KBDLLHOOKSTRUCT,MSLLHOOKSTRUCT
 from legamer.capture.session import CaptureSession
 from legamer.dataset import ReplayEnv,list_episodes
@@ -18,12 +19,12 @@ from legamer.dataset.window import LeGamerWindowDataset
 from test_step3 import FakeClock,FakeBackend
 
 MS=1_000_000
-FALSE=[False]*63;SUPPORTED=[True]*63
+FALSE=[False]*len(CHANNELS);SUPPORTED=[True]*len(CHANNELS)
 
 def raw(i,time,kind,channel='',value=None,*,available=None):
     return RawInputEvent(str(i),'ep',i,time*MS,(time if available is None else available)*MS,kind,channel,value)
 
-def snapshot(source='demo',epoch=1,held=None):return dict(held=held or FALSE,supported=SUPPORTED,control_source=source,epoch=epoch)
+def snapshot(source='demo',epoch=1,held=None):return dict(held=held or FALSE,supported=SUPPORTED,control_source=source,epoch=epoch,action_format=ACTION_WIRE_FORMAT)
 
 def frames():
     return [dict(episode_id='ep',frame_id=str(i),available_ns=i*50*MS+1,input_observed_until_ns=i*50*MS) for i in range(7)]
@@ -34,11 +35,11 @@ def test_compiler_causal_held_motion_click_wheel_and_exact_recompile():
         raw(5,70,'down','LMB'),raw(6,80,'up','LMB'),raw(7,120,'up','W')]
     rows=compile_window_labels(events,frames(),start_ns=0,input_enabled=True)
     assert not rows[0]['loss_mask'] and rows[0]['unsupported_reason']=='no_causal_frame'
-    r=rows[1];action=json.loads(r['action_json'])
+    r=rows[1];action=decode_label(r['action_json'])[0]
     assert r['loss_mask'] and r['held_before'][CHANNELS.index('W')] and not r['held_before'][0]
-    assert action['dx']==MOTION.quantize(8) and action['dy']==MOTION.quantize(-4)
-    assert action['wheel_y']==1 and action['commands'][0]==3
-    assert rows[2]['held_before'][CHANNELS.index('W')] and json.loads(rows[2]['action_json'])['commands'][CHANNELS.index('W')]==2
+    assert action.dx==8 and action.dy==-4
+    assert action.wheel_y==1 and action.commands[0]==3
+    assert rows[2]['held_before'][CHANNELS.index('W')] and decode_label(rows[2]['action_json'])[0].commands[CHANNELS.index('W')]==2
     assert not rows[3]['held_before'][CHANNELS.index('W')]
     assert rows==compile_window_labels(events,frames(),start_ns=0,input_enabled=True)
     assert rows[-1]['unsupported_reason']=='partial_tick'
@@ -50,7 +51,7 @@ def test_compiler_reuses_events_in_overlapping_observation_windows():
                                  decisions=[65*MS, 75*MS, 115*MS, 280*MS])
     key = CHANNELS.index('W')
     assert [row['raw_begin'] for row in rows] == [1, 1, 2, 2]
-    assert [json.loads(row['action_json'])['commands'][key] for row in rows[:2]] == [1, 1]
+    assert [decode_label(row['action_json'])[0].commands[key] for row in rows[:2]] == [1, 1]
     assert rows[2]['held_before'][key]
     assert rows[3]['unsupported_reason'] == 'partial_tick'
 
@@ -72,7 +73,7 @@ def test_compiler_keeps_last_available_frame_in_input_order():
 
 @pytest.mark.parametrize('bad,reason',[
     ([('move','',(300,0))],'motion_saturated'),
-    ([('down','F12',None)],'unsupported_channel_or_text'),
+    ([('down','unknown',None)],'unsupported_channel_or_text'),
     ([('wheel','',.5)],'non-detent wheel requires split'),
     ([('down','LMB',None),('up','LMB',None),('down','LMB',None),('up','LMB',None)],'raw order differs from canonical micro-step order'),
     ([('move','',(1,0)),('up','W',None),('move','',(1,0))],'interleaved_motion'),
@@ -112,7 +113,7 @@ def test_late_button_only_masks_decisions_before_its_availability():
     assert not any(rows[1]['held_before']) and rows[1]['input_epoch']==-1
     w=CHANNELS.index('W')
     assert rows[2]['loss_mask'] and rows[2]['held_before'][w]
-    assert json.loads(rows[2]['action_json'])['commands'][w]==2
+    assert decode_label(rows[2]['action_json'])[0].commands[w]==2
     assert rows[3]['loss_mask'] and not rows[3]['held_before'][w]
 
 
@@ -142,15 +143,14 @@ def test_record_to_loader_labeled_and_unlabeled_and_offline(tmp_path):
     rows=pq.read_table(tmp_path/'labeled/signals'/f'{replay.episode_id}.parquet').to_pylist()
     assert rows==compile_window_labels(replay.raw,replay.frames,start_ns=replay.meta.start_ns,input_enabled=True)
     assert replay.meta.split=='eval' and any(row['loss_mask'] for row in rows)
-    assert CONFIG_ID == '3ba008c899a4bd3dc03ece7c88c65867e656ff8da195857207df99f8d8591db2'
-    assert json.loads((tmp_path/'labeled/meta/info.json').read_text())['compiler_config_id']==CONFIG_ID
-    dataset=LeGamerWindowDataset(tmp_path/'labeled',split='eval')
+    assert json.loads((tmp_path/'labeled/meta/info.json').read_text())['compiler_config_id']==label_config_id(action_label_config(MotionSpec()))
+    dataset=LeGamerWindowDataset(tmp_path/'labeled',split='eval',action_format=ACTION_WIRE_FORMAT)
     samples=[dataset[i] for i in range(len(dataset))]
-    assert any(s['state'].kind=='STATE' and s['action_loss_mask'].any() and all(s['state'].supported) for s in samples)
+    assert any(s['state'].kind=='STATE' and s['action_loss_mask'].any() and all(s['observation_supported']) and not any(s['state'].supported) for s in samples)
     assert any(r.kind=='down' and r.channel=='W' for r in replay.raw)
     assert ReplayEnv(tmp_path/'labeled',replay.episode_id).validate()['frames_valid']
     replay,_=record(tmp_path/'unlabeled',enabled=False)
-    dataset=LeGamerWindowDataset(tmp_path/'unlabeled',split='train')
+    dataset=LeGamerWindowDataset(tmp_path/'unlabeled',split='train',action_format=ACTION_WIRE_FORMAT)
     assert all(dataset[i]['state'].kind=='SOURCE_MISSING' and not dataset[i]['action_loss_mask'].any() for i in range(len(dataset)))
     replay,_=record(tmp_path/'unknown',unknown=True)
     assert all(not r['loss_mask'] for r in pq.read_table(tmp_path/'unknown/signals'/f'{replay.episode_id}.parquet').to_pylist())
@@ -233,7 +233,7 @@ def test_takeover_loader_masks_cross_epoch_horizon(tmp_path):
         c.t=t+110*MS;s.set_control_source('user_takeover')
         c.t=t+150*MS;s.poll();c.t=t+200*MS;s.poll();c.t=t+250*MS;s.poll();c.t=t+300*MS;s.poll()
     finally:s.close()
-    d=LeGamerWindowDataset(tmp_path,split='train')
+    d=LeGamerWindowDataset(tmp_path,split='train',action_format=ACTION_WIRE_FORMAT)
     old=d[1];assert old['action_loss_mask'][0] and not old['action_loss_mask'][1:].any()
     assert d[4]['action_loss_mask'][0]
 

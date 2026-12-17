@@ -1,10 +1,11 @@
 """Opt-in OS driver. Importing this module does not arm or open native APIs."""
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from dataclasses import dataclass
 from typing import Protocol
 import ctypes as C
 import os,math
 from ..core.codec import CHANNELS,MODIFIERS,SCAN_CODES,ActionConflict
-from ..core.native_channels import SCANS_V2,SPECIAL_VKS,MOUSE_VKS
+from ..core.native_channels import PHYSICAL_SCAN_CODES,SPECIAL_VKS,MOUSE_VKS
 
 TAG=0x4C474D52
 U32=C.c_uint32;I32=C.c_int32;U16=C.c_uint16;UPTR=C.c_size_t
@@ -50,11 +51,11 @@ class InputDriver(Protocol):
 
 class RecordingFakeDriver:
     kind='fake';dry_run=False
-    def __init__(self,*,supported=None,fail_once=None,action_format='action-v1'):
-        if action_format not in ('action-v1','action-v2'):raise ValueError('unknown driver action format')
-        from ..core.action_registry import CHANNELS_V2,MOUSE_V2
-        self.action_format=action_format;self.channels=CHANNELS if action_format=='action-v1' else CHANNELS_V2
-        self.mouse_channels=('LMB','RMB','MMB') if action_format=='action-v1' else MOUSE_V2
+    def __init__(self,*,supported=None,fail_once=None,action_format=ACTION_WIRE_FORMAT):
+        if action_format!=ACTION_WIRE_FORMAT:raise ValueError('unknown driver action format')
+        from ..core.action_registry import PHYSICAL_CHANNELS,PHYSICAL_MOUSE_BUTTONS
+        self.action_format=action_format;self.channels=PHYSICAL_CHANNELS
+        self.mouse_channels=PHYSICAL_MOUSE_BUTTONS
         self.supported=tuple(supported if supported is not None else [True]*len(self.channels))
         if len(self.supported)!=len(self.channels) or any(type(x) is not bool for x in self.supported):raise ValueError(f'{len(self.channels)} boolean supported channels required')
         self.owned=set();self.foreign=set();self.calls=[];self.cancel_event=None;self.fail_once=fail_once
@@ -97,15 +98,15 @@ class DryRunDriver(RecordingFakeDriver):
 
 class Win32SendInputDriver(RecordingFakeDriver):
     kind='win32';dry_run=False
-    def __init__(self,*,hwnd,pid,geometry,backend,armed=False,api=None,supported=None,action_format='action-v1',motion_profile='UI_PIXEL'):
+    def __init__(self,*,hwnd,pid,geometry,backend,armed=False,api=None,supported=None,action_format=ACTION_WIRE_FORMAT,motion_profile='UI_PIXEL'):
         if armed is not True or type(hwnd) is not int or hwnd<=0 or type(pid) is not int or pid<=0:raise PermissionError('explicit armed=True, HWND and PID required')
         super().__init__(supported=supported,action_format=action_format)
         self.hwnd,self.pid,self.geometry,self.backend=hwnd,pid,tuple(geometry),backend
         self.armed=True;self.expected_positions=[]
-        if motion_profile not in ('UI_PIXEL','GAME_RAW_COUNTS') or (motion_profile=='GAME_RAW_COUNTS' and action_format!='action-v2'):raise ValueError('invalid native motion profile')
+        if motion_profile not in ('UI_PIXEL','GAME_RAW_COUNTS'):raise ValueError('invalid native motion profile')
         self.motion_profile=motion_profile
-        self.scan_codes=SCANS_V2 if action_format=='action-v2' else SCAN_CODES
-        self.motion_profiles=('UI_PIXEL','GAME_RAW_COUNTS') if action_format=='action-v2' else ('UI_PIXEL',)
+        self.scan_codes=PHYSICAL_SCAN_CODES
+        self.motion_profiles=('UI_PIXEL','GAME_RAW_COUNTS')
         if api is None:
             if os.environ.get('LEGAMER_TEST_NO_OS_INPUT')=='1':raise PermissionError('native input prohibited by test guard')
             if os.name!='nt':raise OSError('SendInput requires Windows')
@@ -183,7 +184,7 @@ class Win32SendInputDriver(RecordingFakeDriver):
         scan=self.scan_codes.get(channel)
         return int(self.api.MapVirtualKeyW(scan,3)) if scan is not None else 0
     def move_relative(self,dx,dy):
-        if self.action_format!='action-v2' or any(type(v) is not int or not -2**31<=v<2**31 for v in (dx,dy)):raise ValueError('v2 signed32 relative counts required')
+        if any(type(v) is not int or not -2**31<=v<2**31 for v in (dx,dy)):raise ValueError('signed 32-bit relative counts required')
         packet=INPUT(type=0);packet.mi=MOUSEINPUT(dx,dy,0,0x1,0,TAG)
         return self._send(packet,'move_relative',dx=dx,dy=dy,submitted=(dx,dy),observed=None)
     def wheel_horizontal(self,amount):
@@ -192,7 +193,7 @@ class Win32SendInputDriver(RecordingFakeDriver):
     def physical_snapshot(self):
         state=self.backend.status(self.hwnd)
         held={c for c in self.channels if (vk:=self._vk(c)) and self.api.GetAsyncKeyState(vk)&0x8000}
-        if self.action_format=='action-v2' and self.api.GetAsyncKeyState(0x03)&0x8000:held.add('Pause')
+        if self.api.GetAsyncKeyState(0x03)&0x8000:held.add('Pause')
         cursor=None if state.cursor_x is None or state.cursor_y is None else (state.cursor_x-state.origin_x,state.cursor_y-state.origin_y)
         stop=all(self.api.GetAsyncKeyState(vk)&0x8000 for vk in (0x11,0x12)) and any(self.api.GetAsyncKeyState(vk)&0x8000 for vk in (0x13,0x03))
         return dict(held=held,cursor=cursor,escape=bool(stop),stop_binding='Ctrl+Alt+Pause')
@@ -202,7 +203,7 @@ class RecordingRelativeDriver(RecordingFakeDriver):
     """CPU relative-count contract only. Native FPS injection is unsupported."""
     kind='fake_relative'
     def __init__(self,**kwargs):
-        super().__init__(action_format='action-v2',**kwargs)
+        super().__init__(action_format=ACTION_WIRE_FORMAT,**kwargs)
     def move_relative(self,dx,dy):
         if any(type(v) is not int for v in (dx,dy)):raise ValueError('integer relative counts required')
         return self._call('move_relative',dx=dx,dy=dy,submitted=(dx,dy),observed=None)

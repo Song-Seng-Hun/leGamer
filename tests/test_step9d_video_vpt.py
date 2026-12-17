@@ -33,14 +33,23 @@ def human(tmp_path):
     from legamer.envs.synthetic_ui import SyntheticUIEnv,OracleRelativePolicy
     root=tmp_path/'human'/'example';env=SyntheticUIEnv();env.reset(101,'train','click')
     with EpisodeRecorder(root,env,max_frames=64) as rec:
-        OracleRelativePolicy(overshoot_recovery=True).run(env,on_events=rec.record_events);rec.finalize()
+        from dataclasses import replace
+        from legamer.core.codec import Event
+        for tick, dx in enumerate((0, 2, 0, -2, 0, 0, 2, 0, -2, 0)):
+            rec.record_events((Event(tick*50, 'move', value=(dx, 0)),))
+        def record_later(events):
+            return rec.record_events(replace(event,time_ms=event.time_ms+500) for event in events)
+        OracleRelativePolicy(overshoot_recovery=True).run(env,on_events=record_later)
+        rec.finalize()
     return root.parent
 
 
 def tiny_policy():
     from legamer.adapters.hnets import HNetBCPolicy
     setup=runpy.run_path(str(Path(__file__).with_name('test_step6b_memory_goal.py')))['setup_policy']
-    base,_=setup();return HNetBCPolicy(base.lm,max_center_tokens=32)
+    base,_=setup();policy=HNetBCPolicy(base.lm,max_center_tokens=32)
+    policy.training_capabilities=base.training_capabilities
+    return policy
 
 
 def test_torch_free_import_and_scene_partition():
@@ -68,11 +77,11 @@ def test_video_import_cut_geometry_timestamps_and_unlabeled(tmp_path):
     assert before==hashlib.sha256(path.read_bytes()).hexdigest()
     assert not list((root/'.pending').glob('*'))
     from legamer.adapters.vpt import pseudo_label_dataset
-    from legamer.core.codec import ActionStep
+    from legamer.core.action import ActionStep, decode_label, encode_label
     class ConstantDown:
         def predict_step(self,frames,**kwargs):
             assert np.abs(frames[0].astype(float)-frames[-1].astype(float)).mean()<32 # never cross scene cuts
-            return ActionStep('label',0,commands=(1,)+(0,)*62),1.
+            return ActionStep('label',0,commands=(1,)+(0,)*111),1.
     pseudo_label_dataset(ConstantDown(),tmp_path/'out',tmp_path/'derived')
     derived=tmp_path/'derived'/'game';eid=list_episodes(derived)[0];labels=pq.read_table(derived/'signals'/f'{eid}.parquet').to_pylist()
     assert labels[2]['loss_mask'] and labels[2]['label_available_ns']==200_000_000
@@ -652,7 +661,7 @@ def test_idm_frozen_training_pseudo_provenance_and_mixed_bc(tmp_path, monkeypatc
     import torch
     from legamer.adapters.vpt import VisionPretrainer,IDMTrainer,pseudo_label_dataset,load_idm_checkpoint
     from legamer.adapters.trainer import MixedGameTrainer
-    from legamer.core.codec import ActionStep
+    from legamer.core.action import ActionStep, decode_label, encode_label
     torch.set_num_threads(1);torch.manual_seed(23)
     source,result=imported(tmp_path,fps=10);pre=VisionPretrainer(source,dim=64,batch_size=1)
     pre.train_step();eye=pre.save_checkpoint(tmp_path/'eye.pt');pre.close()
@@ -662,7 +671,7 @@ def test_idm_frozen_training_pseudo_provenance_and_mixed_bc(tmp_path, monkeypatc
     trainer=IDMTrainer(human(tmp_path),dim=64,vision_checkpoint=eye,freeze_vision=True,keep_idle_ratio=1.)
     frozen={k:v.clone() for k,v in trainer.model.vision.state_dict().items()}
     rows=[trainer.train_step() for _ in range(4)];assert all(np.isfinite(r['loss']) for r in rows)
-    assert trainer.model.command_support.tolist()==[True]+[False]*62
+    assert trainer.model.command_support.tolist()==[True]+[False]*111
     assert not any(p.grad is not None for p in trainer.model.vision.parameters())
     assert all(torch.equal(v,trainer.model.vision.state_dict()[k]) for k,v in frozen.items())
     saved=trainer.save_checkpoint(tmp_path/'idm.pt');idm=load_idm_checkpoint(saved)
@@ -674,8 +683,9 @@ def test_idm_frozen_training_pseudo_provenance_and_mixed_bc(tmp_path, monkeypatc
     from legamer.dataset.recorder import digest,write_table
     hroot=tmp_path/'human'/'example';heid=list_episodes(hroot)[0];sig=hroot/'signals'/f'{heid}.parquet'
     records=pq.read_table(sig).to_pylist();boundary=records[-1]['decision_ns']
-    first_action = json.loads(records[0]['action_json'])
-    records[0]['action_json'] = json.dumps(asdict(ActionStep(first_action['step_id'], first_action['offset_ms'])))
+    first_action, label = decode_label(records[0]['action_json'])
+    records[0]['action_json'] = encode_label(ActionStep(first_action.step_id, first_action.offset_ms),
+                                          motion=label.motion, observed_label_mask=label.observed_label_mask)
     for tick, row in enumerate(records):
         row['input_epoch'] = 0 if row['decision_ns'] < boundary else 1
         row['control_source'] = 'policy' if tick == len(records)//2 else 'demo'
@@ -707,11 +717,9 @@ def test_idm_frozen_training_pseudo_provenance_and_mixed_bc(tmp_path, monkeypatc
         binding = row['input_epoch'], row['control_source']
         if any((candidate['input_epoch'], candidate['control_source']) != binding for candidate in records[lo:hi]):
             continue
-        data = json.loads(row['action_json'])
-        data['commands'] = tuple(data['commands'])
-        action = ActionStep(**data)
+        action, label = decode_label(row['action_json'])
         if action.text is None and action.kind == 'STATE':
-            expected.append(('example', heid, index, action, tuple(row.get('supported', (True,) + (False,) * 62))))
+            expected.append(('example', heid, index, action, tuple(row.get('supported', (True,) + (False,)*111))))
     assert bounded.refs == expected
     assert bounded.rng.bit_generator.state == rng.bit_generator.state
 
@@ -743,10 +751,10 @@ def test_idm_frozen_training_pseudo_provenance_and_mixed_bc(tmp_path, monkeypatc
             labels=pq.read_table(game/'signals'/f'{eid}.parquet').to_pylist()
             assert not labels[0]['loss_mask'] and not labels[-1]['loss_mask']
             for row in labels:
-                assert row['labeler_version']=='idm-pseudo-v1'
-                assert row['supported']==[True]+[False]*62 # unknown keys never become expert KEEP
+                assert row['labeler_version']=='idm-action'
+                assert row['supported']==[True]+[False]*111 # unknown keys never become expert KEEP
                 if row['loss_mask']:
-                    obj=json.loads(row['action_json']);obj['commands']=tuple(obj['commands']);assert isinstance(ActionStep(**obj),ActionStep)
+                    step, label = decode_label(row['action_json']);assert isinstance(step, ActionStep)
                     assert row['label_available_ns']>row['decision_ns'] and row['confidence']>=0
                 else:assert row['action_json'] is None
     after={str(p.relative_to(source)):hashlib.sha256(p.read_bytes()).hexdigest() for p in source.rglob('*') if p.is_file()};assert before==after
@@ -839,7 +847,8 @@ def test_idm_training_uses_verified_rgb_when_features_miss(tmp_path, monkeypatch
 def test_pseudo_label_button_order_and_causal_held_before(tmp_path, monkeypatch):
     from legamer.adapters import vpt
     from legamer.adapters.vpt import pseudo_label_dataset
-    from legamer.core.codec import ActionStep, CHANNELS
+    from legamer.core.action import ActionStep, decode_label, encode_label
+    from legamer.core.action_registry import PHYSICAL_CHANNELS as CHANNELS
 
     channel = CHANNELS.index('A')
 
@@ -873,7 +882,7 @@ def test_pseudo_label_button_order_and_causal_held_before(tmp_path, monkeypatch)
     assert [row['held_before'][channel] for row in rows[:8]] == [
         False, False, True, False, True, False, False, True,
     ]
-    assert [json.loads(rows[tick]['action_json'])['commands'][channel]
+    assert [decode_label(rows[tick]['action_json'])[0].commands[channel]
             for tick in (1, 2, 3, 4, 6)] == [1, 2, 1, 3, 1]
     assert all(rows[tick]['label_available_ns'] == rows[tick+1]['decision_ns'] for tick in range(1, 7))
     assert not rows[5]['loss_mask'] and rows[5]['action_json'] is None
@@ -881,7 +890,7 @@ def test_pseudo_label_button_order_and_causal_held_before(tmp_path, monkeypatch)
 
 def test_pseudo_label_infers_only_aligned_centers_at_30_fps(tmp_path):
     from legamer.adapters.vpt import pseudo_label_dataset
-    from legamer.core.codec import ActionStep
+    from legamer.core.action import ActionStep, decode_label, encode_label
 
     class TimedIDM:
         def __init__(self):
@@ -911,7 +920,7 @@ def test_pseudo_label_infers_only_aligned_centers_at_30_fps(tmp_path):
 @pytest.mark.parametrize('corrupt', ['video', 'frame index', 'signals'])
 def test_pseudo_labels_reject_damaged_staged_assets_before_publish(tmp_path, monkeypatch, corrupt):
     from legamer.adapters import vpt
-    from legamer.core.codec import ActionStep
+    from legamer.core.action import ActionStep, decode_label, encode_label
     class IdleIDM:
         def predict_step(self, *args, **kwargs):
             return ActionStep('idle', 0), .9
@@ -1143,8 +1152,8 @@ def test_pseudo_label_reuses_frozen_features_across_heads(tmp_path, monkeypatch)
         model.head[-1].weight.zero_()
         bias = model.head[-1].bias
         bias.zero_()
-        bias[32] = 16.
-        bias[70] = 16.  # DOWN for the first command, to exercise held_before.
+        bias[0] = .5
+        bias[8] = 16.  # DOWN for the first command, to exercise held_before.
     expected, expected_logits, baseline_calls = run('baseline', 'plain')
     original_connect = sqlite3.connect
     readers = []
@@ -1217,7 +1226,7 @@ def test_pseudo_label_reuses_frozen_features_across_heads(tmp_path, monkeypatch)
 def test_idm_prediction_cache_reuses_pre_threshold_rows(tmp_path, monkeypatch):
     import os
     from legamer.adapters.vpt import pseudo_label_dataset
-    from legamer.core.codec import ActionStep
+    from legamer.core.action import ActionStep, decode_label, encode_label
     from legamer.dataset import replay as replay_module
     from legamer.tools import stt_model_hash
 
@@ -1284,7 +1293,7 @@ def test_idm_prediction_cache_reuses_pre_threshold_rows(tmp_path, monkeypatch):
     assert repeat == warm and model.calls == calls
     assert hit_labels.read_bytes() == warm_labels.read_bytes()
     with closing(sqlite3.connect(cache)) as db, db:
-        db.execute("UPDATE labels_v2 SET payload=x'00' WHERE accepted>0")
+        db.execute("UPDATE action_labels SET payload=x'00' WHERE accepted>0")
     repaired, = pseudo_label_dataset(model, tmp_path/'source', tmp_path/'final-repaired', min_confidence=.25)
     repaired_labels, = (tmp_path/'final-repaired').rglob('signals/*.parquet')
     assert repaired == warm and model.calls == calls
@@ -1347,14 +1356,14 @@ def test_idm_label_cache_migrates_legacy_and_enforces_payload_and_variant_limits
     save('stale', b'd' * 7, prediction='obsolete')
     save('oversized', b'e' * 13)
     with closing(sqlite3.connect(path)) as db:
-        assert db.execute('SELECT count(*), sum(length(payload)) FROM labels_v2').fetchone() == (2, 10)
+        assert db.execute('SELECT count(*), sum(length(payload)) FROM action_labels').fetchone() == (2, 10)
     assert cache.read_verified_labels(path, 'stale') is None
     assert cache.read_verified_labels(path, 'oversized') is None
 
     for key in ('small-a', 'small-b', 'small-c', 'small-d'):
         save(key, b'x')
     with closing(sqlite3.connect(path)) as db:
-        assert db.execute('SELECT key FROM labels_v2 ORDER BY sequence').fetchall() == [
+        assert db.execute('SELECT key FROM action_labels ORDER BY sequence').fetchall() == [
             ('small-b',), ('small-c',), ('small-d',),
         ]
 
@@ -1362,7 +1371,7 @@ def test_idm_label_cache_migrates_legacy_and_enforces_payload_and_variant_limits
 def test_idm_prediction_cache_tracks_decisions_after_verified_signal_rewrites(tmp_path):
     import pyarrow as pa
     from legamer.adapters.vpt import pseudo_label_dataset
-    from legamer.core.codec import ActionStep
+    from legamer.core.action import ActionStep, decode_label, encode_label
     from legamer.dataset.recorder import digest
 
     class IDM:
@@ -1450,7 +1459,7 @@ def test_idm_prediction_cache_tracks_prediction_sources_not_unrelated_vpt_edits(
     neutral_code = code.replace('Sequential episode stream, bounded memory', 'Sequential training frames, bounded memory', 1)
     assert neutral_code != code
     neutral, same_model = load_variant('unrelated_vpt_change', neutral_code)
-    changed_code = code.replace('confidence = min(packed[-4:])', 'confidence = 0.0', 1)
+    changed_code = code.replace('confidence = packed[-1]', 'confidence = 0.0', 1)
     assert changed_code != code
     changed, changed_model = load_variant('changed_idm_prediction', changed_code)
     assert base.prediction_cache_identity() == same_model.prediction_cache_identity()

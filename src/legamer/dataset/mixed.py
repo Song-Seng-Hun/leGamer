@@ -3,6 +3,7 @@
 Pure Python/NumPy/PyArrow module (torch/PyQt-free). Preserves input profiles
 (`ui_client_px` vs `game_raw_counts`) without silently mixing incompatible spaces.
 """
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from dataclasses import dataclass
 import json
 import math
@@ -11,11 +12,10 @@ import re
 import unicodedata
 import numpy as np
 import pyarrow.parquet as pq
-from ..core.codec import ActionStep, MOTION
+from ..core.action import ActionStep
 from .action_labels import decode_training_label
 from .replay import _ArrowRows,_VerifiedSignalAsset,_episode_markers
 
-NEUTRAL_MOTION_BIN = MOTION.quantize(0.0)
 
 
 def aspect_fit_even(width, height, max_long_side=768, *, upscale=False):
@@ -61,8 +61,7 @@ def resolve_game_folder(base_root, process_name):
 
 def is_active_action(step):
     """Return True if an ActionStep performs any motion, wheel, channel event, or text commit."""
-    neutral=0. if getattr(step,'action_format','action-v1')=='action-v2' else NEUTRAL_MOTION_BIN
-    if step.dx != neutral or step.dy != neutral:
+    if step.dx != 0 or step.dy != 0:
         return True
     if step.wheel_y != 0 or step.text is not None:
         return True
@@ -82,12 +81,12 @@ def _classify_idle_ticks(signal_rows, action_format):
     for idx, row in enumerate(signal_rows):
         if not row.get('loss_mask', False):
             continue
-        if row.get('action_format','action-v1')!=action_format:raise ValueError('idle filter action format mismatch')
+        if row.get('action_format')!=action_format:raise ValueError('idle filter action format mismatch')
         step, _ = decode_training_label(row.get('action_json'), action_format)
         yield idx, row, step, is_active_action(step)
 
 
-def filter_idle_ticks(signal_rows, *, keep_idle_ratio=0.05, rng=None, action_format='action-v1', _on_keep=None):
+def filter_idle_ticks(signal_rows, *, keep_idle_ratio=0.05, rng=None, action_format=ACTION_WIRE_FORMAT, _on_keep=None):
     """Keep 100% of active supervised ticks and sample keep_idle_ratio of pure-idle ticks.
 
     Follows the Lumine-1 ~95% idle filtering rule while retaining intentional waiting
@@ -173,8 +172,8 @@ class MixedGameDataset:
       - 'proportional': probability proportional to raw tick count.
       - dict[str, float]: explicit per-game weights.
     """
-    def __init__(self, game_roots, *, keep_idle_ratio=0.05, weighting='equal', seed=0, allowed_profiles=None, action_format='action-v1', _training_index=False, _window_split=None, _window_factory=None):
-        if action_format not in ('action-v1','action-v2'):raise ValueError('unknown action format')
+    def __init__(self, game_roots, *, keep_idle_ratio=0.05, weighting='equal', seed=0, allowed_profiles=None, action_format=ACTION_WIRE_FORMAT, _training_index=False, _window_split=None, _window_factory=None):
+        if action_format!=ACTION_WIRE_FORMAT:raise ValueError('unknown action format')
         self.action_format=action_format
         if isinstance(game_roots, (str, Path)):
             games=list(_discover_games(game_roots))
@@ -197,7 +196,7 @@ class MixedGameDataset:
             info_path = root / 'meta' / 'info.json'
             has_info = info_path.is_file()
             info = json.loads(info_path.read_text(encoding='utf-8')) if has_info else {}
-            if info.get('action_format','action-v1')!=action_format:raise ValueError('mixed dataset action format mismatch')
+            if info.get('action_format')!=action_format:raise ValueError('mixed dataset action format mismatch')
             profile = str(info.get('profile', 'ui_client_px'))
             if self.allowed_profiles is not None and profile not in self.allowed_profiles:
                 continue

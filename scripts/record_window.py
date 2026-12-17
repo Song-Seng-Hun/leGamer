@@ -2,6 +2,7 @@
 import argparse,json,sys,time
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from legamer.capture.backend import Win32Backend,QPCClock
 from legamer.capture.session import CaptureSession
 from legamer.dataset.mixed import resolve_game_folder
@@ -24,30 +25,26 @@ def main():
     ap.add_argument('--max-long-side',type=int,default=None,help='aspect-preserving long side in pixels (0 for legacy 256x256)')
     ap.add_argument('--segment-frames',type=int,default=120);ap.add_argument('--segment-seconds',type=float,default=10.)
     ap.add_argument('--video-profile',choices=['h264_yuv420p','lossless_rgb'],default=None)
-    ap.add_argument('--action-format',choices=['action-v1','action-v2'],default='action-v1')
+    ap.add_argument('--action-format',choices=[ACTION_WIRE_FORMAT],default=ACTION_WIRE_FORMAT,help=argparse.SUPPRESS)
     ap.add_argument('--motion-profile',choices=['UI_PIXEL','GAME_RAW_COUNTS'],default='UI_PIXEL')
     ap.add_argument('--motion-range',type=float,default=None)
-    ap.add_argument('--goal-source',choices=['user','sys2','self'],default=None,help='v2 source tag (default user); legacy v1 remains untagged')
+    ap.add_argument('--goal-source',choices=['user','sys2','self'],default=None,help='source tag (default user)')
     ap.add_argument('--capture-input',action='store_true',help='opt in to focused-target physical input observation')
     ap.add_argument('--control-source',choices=['demo','policy','user_takeover'],default='demo')
     ap.add_argument('--split',choices=['train','eval'],default='train')
     ap.add_argument('--goal-text',default='');args=ap.parse_args()
-    if args.action_format=='action-v1' and args.goal_source is not None:ap.error('--goal-source requires action-v2')
     import math
     if not math.isfinite(args.duration) or args.duration<=0:ap.error('duration must be finite and positive')
     if args.control_source!='demo' and not args.capture_input:ap.error('control-source requires capture-input')
     from legamer.core.vision_geometry import CANVAS_HW,LEGACY_SQUARE_HW,RECIPE
     side=args.max_long_side if args.max_long_side is not None else max(CANVAS_HW)
-    contract=None;motion=None
-    if args.action_format=='action-v2':
-        from legamer.core.deployment import DeploymentContract
-        if not args.capture_input:ap.error('v2 requires input capture')
-        from legamer.core.action_v2 import MotionSpec
-        limit=args.motion_range or (256. if args.max_long_side==0 else 8192.)
-        motion=MotionSpec(args.motion_profile,'physical_px' if args.motion_profile=='UI_PIXEL' else 'raw_count',(limit,limit),'client-physical:identity-v1' if args.motion_profile=='UI_PIXEL' else 'raw-counts:identity-v1')
-        recipe=dict(frame_size=CANVAS_HW,spatial_recipe=RECIPE) if side==max(CANVAS_HW) else dict(frame_size=LEGACY_SQUARE_HW,spatial_recipe='full-target-bilinear-square-v1')
-        contract=DeploymentContract(motion=motion,action_profile=motion.profile,recording_encoding=args.video_profile or 'h264_yuv420p',recording_crf=0 if args.video_profile=='lossless_rgb' else 20,**recipe).to_dict()
-    if args.action_format=='action-v1' and args.motion_profile!='UI_PIXEL':ap.error('raw counts require v2')
+    if not args.capture_input and args.motion_profile!='UI_PIXEL':ap.error('raw counts require input capture')
+    from legamer.core.deployment import DeploymentContract
+    from legamer.core.action import MotionSpec
+    limit=args.motion_range if args.motion_range is not None else (256. if side==0 else 8192.)
+    motion=MotionSpec(args.motion_profile,'physical_px' if args.motion_profile=='UI_PIXEL' else 'raw_count',(limit,limit),'client-physical:identity-v1' if args.motion_profile=='UI_PIXEL' else 'raw-counts:identity-v1')
+    recipe=dict(frame_size=CANVAS_HW,spatial_recipe=RECIPE) if side==max(CANVAS_HW) else dict(frame_size=LEGACY_SQUARE_HW,spatial_recipe='full-target-bilinear-square-v1')
+    contract=DeploymentContract(motion=motion,action_profile=motion.profile,recording_encoding=args.video_profile or 'h264_yuv420p',recording_crf=0 if args.video_profile=='lossless_rgb' else 20,**recipe).to_dict()
     backend=Win32Backend(max_long_side=None if side<=0 else side)
     if side==max(CANVAS_HW):
         from legamer.capture.modern import ModernCaptureBackend
@@ -62,18 +59,17 @@ def main():
         state=backend.status(hwnd)
         process=backend.process_name(state.pid)
         output_dir=resolve_game_folder(args.output_dir,process)
-    clock=QPCClock();deadline=clock.now_ns()+int(args.duration*1e9);next_ns=clock.now_ns();period=50_000_000
+    clock=QPCClock();period=50_000_000
     observer=None
     if args.capture_input:
-        from legamer.capture.input_observer import Win32InputObserver
-        if args.action_format=='action-v2':
-            from legamer.capture.raw_input import RawInputObserver
-            observer=RawInputObserver(hwnd,backend,clock,enabled=True,control_source=args.control_source,action_format='action-v2',motion_profile=args.motion_profile)
-        else:observer=Win32InputObserver(hwnd,backend,clock,enabled=True,control_source=args.control_source,action_format=args.action_format)
+        from legamer.capture.raw_input import RawInputObserver
+        observer=RawInputObserver(hwnd,backend,clock,enabled=True,control_source=args.control_source,action_format=ACTION_WIRE_FORMAT,motion_profile=args.motion_profile)
     with CaptureSession(output_dir,hwnd,backend=backend,clock=clock,goal_text=args.goal_text,
         segment_max_frames=args.segment_frames,segment_max_seconds=args.segment_seconds,video_profile=args.video_profile or 'h264_yuv420p',observer=observer,split=args.split,action_format=args.action_format,deployment_contract=contract,goal_source=args.goal_source,motion=motion,async_seal=True) as session:
         try:
             if observer:observer.start()
+            next_ns=clock.now_ns()
+            deadline=next_ns+int(args.duration*1e9)
             while clock.now_ns()<deadline:
                 now=clock.now_ns()
                 if now<next_ns:time.sleep(min((next_ns-now)/1e9,.05));continue

@@ -1,4 +1,5 @@
 """Focus-gated, bounded selected-window sessions using the Step1 commit pipeline."""
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from dataclasses import asdict,dataclass,replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,10 +13,8 @@ from .backend import CaptureTargetChanged,WindowState
 from ..core.writer_lease import close_writer_lease,open_writer_lease
 from ..core.recording_profile import RecordingProfile,stage,measure
 from ..core.schema import EpisodeMeta,FrameRecord,RawInputEvent,ns
-from ..core.frame_stack import iter_label_frames
-from ..core.codec import ActionStep,CHANNELS
-from ..core.action_registry import CHANNELS_V2
-from ..core.action_v2 import MotionSpec
+from ..core.action_registry import PHYSICAL_CHANNELS
+from ..core.action import MotionSpec
 from ..core.window_labels import SHELL_FOCUS_VIDEO_ONLY
 from ..dataset.recorder import EpisodeRecorder
 from ..dataset.video import ffmpeg_path,video_settings,MIN_PSNR_DB,capture_vfr_pts,VFR_TIME_BASE_DEN
@@ -30,16 +29,15 @@ class ObservedInput:
     kind:str
     channel:str=''
     value:object=None
-    action_format:str='action-v1'
+    action_format:str=ACTION_WIRE_FORMAT
     def __post_init__(self):
         ns(self.occurred_ns);ns(self.available_ns)
         if self.available_ns<self.occurred_ns:raise ValueError('input available before observation')
         if self.kind not in ('move','down','up','wheel','input_state','boundary','unsupported'):raise ValueError('unsupported observed input')
-        if self.action_format not in ('action-v1','action-v2'):raise ValueError('unknown observation action format')
-        channels=CHANNELS_V2 if self.action_format=='action-v2' else CHANNELS
-        if self.kind in ('down','up') and self.channel not in channels:raise ValueError('unknown input channel')
+        if self.action_format !=ACTION_WIRE_FORMAT:raise ValueError('unknown observation action format')
+        if self.kind in ('down','up') and self.channel not in PHYSICAL_CHANNELS:raise ValueError('unknown input channel')
         if self.kind=='move' and (not isinstance(self.value,(tuple,list)) or len(self.value)!=2 or not all(math.isfinite(x) for x in self.value)):raise ValueError('invalid observed motion')
-        if self.action_format=='action-v2' and self.kind=='move' and any(type(v) not in (int,float) for v in self.value):raise ValueError('invalid v2 raw motion')
+        if self.kind=='move' and any(type(v) not in (int,float) for v in self.value):raise ValueError('invalid Action raw motion')
         if self.kind=='wheel' and not math.isfinite(self.value):raise ValueError('invalid wheel')
 
 
@@ -142,6 +140,8 @@ class WindowSegment(EpisodeRecorder):
                 row['window_tracking_json'] = json.dumps(tracking, ensure_ascii=False)
         if self.owner.input_enabled:
             row['input_observed_until_ns']=capture_ns if shell_video else self.owner.observer.observed_until_ns
+        else:
+            row['input_observed_until_ns']=self.meta.start_ns
         geometry = getattr(self.owner.backend, 'geometry_metadata', None)
         if geometry:
             encoded = getattr(self.owner.backend, 'geometry_metadata_json', None)
@@ -161,22 +161,10 @@ class WindowSegment(EpisodeRecorder):
 
     def _signals(self):
         raw = tuple(self.raw) if isinstance(self.raw, _QueuedInputEvents) else self.raw
-        if self.owner.input_enabled:
-            from ..core.window_labels import compile_window_labels,label_coverage
-            rows=compile_window_labels(raw,self.frames,start_ns=self.meta.start_ns,input_enabled=True,action_format=self.owner.action_format,motion=self.owner.motion)
-            self.label_coverage=label_coverage(rows)
-            return rows
-        # Screen-only or optional raw observations are not executed expert labels.
-        # Never silently turn absence/discontinuity into supervised KEEP targets.
-        decisions = range(self.meta.start_ns, self.frames[-1]['available_ns'] + 1, 50_000_000)
-        rows=[];offset=0
-        for i, (decision, frame) in enumerate(iter_label_frames(self.frames, decisions)):
-            begin=offset
-            while offset<len(raw) and raw[offset].occurred_ns<decision+50_000_000:offset+=1
-            rows.append(dict(episode_id=self.episode_id,tick_index=i,decision_ns=decision,
-                labeler_version='window-unlabeled-v1',frame_id=frame['frame_id'] if frame else None,
-                raw_begin=begin,raw_stop=offset,held_before=[False]*63,input_state_known=False,
-                loss_mask=False,unsupported_reason='capture_unlabeled',action_json=json.dumps(asdict(ActionStep(str(i),i*50)))))
+        from ..core.window_labels import compile_window_labels, label_coverage
+        rows = compile_window_labels(raw, self.frames, start_ns=self.meta.start_ns,
+                                     input_enabled=self.owner.input_enabled, motion=self.owner.motion)
+        self.label_coverage = label_coverage(rows)
         return rows
 
     def _ensure_task_registered(self):
@@ -222,11 +210,11 @@ class PendingShellFrame:
 class CaptureSession:
     segment_class=WindowSegment   # capture.monitor swaps in MonitorSegment for whole-monitor sessions
     def __init__(self,root,hwnd,*,backend,clock,observer=None,goal_text='',segment_max_frames=120,
-                 segment_max_seconds=10.,video_profile='h264_yuv420p',crf=20,ffmpeg=None,split='train',action_format='action-v1',motion=None,deployment_contract=None,goal_source=None,async_seal=False,max_pending_seals=2,wait_audio_on_close=True):
+                 segment_max_seconds=10.,video_profile='h264_yuv420p',crf=20,ffmpeg=None,split='train',action_format=ACTION_WIRE_FORMAT,motion=None,deployment_contract=None,goal_source=None,async_seal=False,max_pending_seals=2,wait_audio_on_close=True):
         if type(hwnd) is not int or hwnd<=0:raise ValueError('explicit positive HWND required')
         if type(segment_max_frames) is not int or segment_max_frames<1 or not math.isfinite(segment_max_seconds) or segment_max_seconds<=0:raise ValueError('invalid segment budget')
         if split not in ('train','eval'):raise ValueError('invalid capture split')
-        if action_format not in ('action-v1','action-v2'):raise ValueError('unknown capture action format')
+        if action_format !=ACTION_WIRE_FORMAT:raise ValueError('unknown capture action format')
         from ..core.deployment import DeploymentContract,format_goal
         self.deployment_contract=DeploymentContract.from_dict(deployment_contract) if deployment_contract is not None else None
         if self.deployment_contract is not None:
@@ -235,7 +223,7 @@ class CaptureSession:
             goal_text,goal_source=format_goal(goal_text,goal_source)
         self.goal_source=goal_source
         self.action_format=action_format;self.motion=motion or MotionSpec()
-        if action_format=='action-v2' and self.motion.motion_profile!='UI_PIXEL' and getattr(observer,'motion_source',None)!='raw_input':raise ValueError('raw counts require genuine Raw Input observer')
+        if self.motion.motion_profile!='UI_PIXEL' and getattr(observer,'motion_source',None)!='raw_input':raise ValueError('raw counts require genuine Raw Input observer')
         startup_stages={} if os.environ.get('LEGAMER_CAPTURE_PROFILE')=='1' else None
         started_at=time.perf_counter()
         try:import av  # VFR is required for live capture, before opening writers/devices.
@@ -245,21 +233,18 @@ class CaptureSession:
         self._shell_video_active=False
         self._pending_shell_frame=None
         self._input_closed=False
-        if action_format=='action-v2' and (not self.input_enabled or getattr(self.observer,'action_format',None)!='action-v2'):raise ValueError('v2 capture requires explicit v2 input observer')
+        if self.input_enabled and getattr(self.observer,'action_format',None)!=ACTION_WIRE_FORMAT:raise ValueError('Action capture requires an Action observer when input capture is enabled')
         state=backend.status(hwnd)
         if not state.valid or not state.pid:raise ValueError('selected window does not exist')
         self.root=Path(root).resolve();self.root.mkdir(parents=True,exist_ok=True)
         self.video=video_settings(video_profile,crf);self.ffmpeg=ffmpeg_path(ffmpeg)
         if self.deployment_contract is not None and self.video['crf']!=self.deployment_contract.recording_crf:raise ValueError('capture declared CRF mismatch')
-        self.info=dict(format='legamer-step3',schema_version='0.3',dataset_id='window-capture',profile='ui_client_px',
-            fps=20,video_codec='h264',labeler_version='window-unlabeled-v1',quality_psnr_min=MIN_PSNR_DB,**self.video)
-        if self.input_enabled:
-            from ..core.window_labels import LABELER_VERSION,CONFIG,CONFIG_ID
-            self.info.update(schema_version='0.4',labeler_version=LABELER_VERSION,compiler_config=CONFIG.copy(),compiler_config_id=CONFIG_ID)
-        if action_format=='action-v2':
-            from ..core.window_labels import label_config_id, v2_label_config
-            config=v2_label_config(self.motion)
-            self.info.update(schema_version='0.5',profile=self.motion.profile,action_format='action-v2',labeler_version=config['version'],compiler_config=config,compiler_config_id=label_config_id(config))
+        from ..core.window_labels import action_label_config, label_config_id
+        config=action_label_config(self.motion)
+        self.info=dict(format='legamer-step3',schema_version='0.5',dataset_id='window-capture',
+            profile=self.motion.profile,fps=20,video_codec='h264',labeler_version=config['version'],
+            quality_psnr_min=MIN_PSNR_DB,action_format=ACTION_WIRE_FORMAT,compiler_config=config,
+            compiler_config_id=label_config_id(config),**self.video)
         if getattr(backend,'spatial_recipe',None):self.info.update(spatial_recipe=backend.spatial_recipe,canvas_hw=[448,768])
         if self.deployment_contract is not None:self.info['deployment_contract']=self.deployment_contract.to_dict()
         info=self.root/'meta'/'info.json'
@@ -271,7 +256,7 @@ class CaptureSession:
                 new_motion=self.info.get('compiler_config',{}).get('motion')
                 previous=old_motion.get('axis_range') if isinstance(old_motion,dict) else None
                 requested=new_motion.get('axis_range') if isinstance(new_motion,dict) else None
-                raise ValueError(f"dataset schema/config mismatch: stored {stored.get('action_format','action-v1')} range={previous}; requested {action_format} range={requested}; fields={fields}; use matching --action-format/--motion-range or a separate --output-dir ({self.root})")
+                raise ValueError(f"dataset schema/config mismatch: stored {stored.get('action_format')} range={previous}; requested {action_format} range={requested}; fields={fields}; use a matching motion range or a separate --output-dir ({self.root})")
         self.hwnd=hwnd;self.pid=state.pid;self.backend=backend;self.clock=clock
         self.goal_text=goal_text;self.max_frames=segment_max_frames;self.max_ns=int(segment_max_seconds*1e9)
         self.session_id=uuid4().hex;self.segment_index=0;self.previous_segment_id=None;self.segment=None

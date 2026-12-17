@@ -1,7 +1,7 @@
 """Production backend adapters; native/model imports happen only in the owner."""
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from dataclasses import replace
 import time
-from ..core.codec import ActionChunk,ActionStep
 from ..core.deployment import DeploymentContract
 from ..core.vision_geometry import CANVAS_HW
 
@@ -138,8 +138,9 @@ class HNetPolicyBackend:
     # The synchronous calls only read pixels and never retain the NumPy input.
     accepts_borrowed_clip = True
 
-    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8,action_format='action-v1',action_profile='ui_client_px',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2,pen_enabled=False,frame_size=None):
+    def __init__(self,checkpoint,*,device='cuda',vision_config=None,policy_checkpoint=None,horizon=4,max_center_tokens=256,architecture='unified_haru',generate_talk=False,max_talk_bytes=8,action_format=ACTION_WIRE_FORMAT,action_profile='ui_client_px',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2,pen_enabled=False,frame_size=None):
         if type(pen_enabled) is not bool or pen_enabled and architecture!='unified_platon':raise ValueError('pen_enabled requires unified_platon architecture')
+        if action_format!=ACTION_WIRE_FORMAT:raise ValueError('live execution requires an Action policy')
         import os,warnings,logging
         from zipfile import is_zipfile
         if str(device).startswith('cuda'):
@@ -157,8 +158,8 @@ class HNetPolicyBackend:
             config.setdefault('t_patch',4)
             config.setdefault('img_size',size or CANVAS_HW)
         if motion is not None:
-            from hnets.action_v2 import MotionSpec
-            from ..core.action_v2 import motion_config_kwargs
+            from hnets.action import MotionSpec
+            from ..core.action import motion_config_kwargs
             motion = MotionSpec(**motion_config_kwargs(motion))
         elif contract is not None:
             motion=contract.motion
@@ -220,14 +221,12 @@ class HNetPolicyBackend:
         self.last_talk=None
         self._talk_sample={k:sample[k] for k in ('goal_text','talk_prompt_ids') if k in sample} if self.generate_talk else None
         if chunk is None or getattr(chunk,'schema',None)=='kbm-pen-v1':return chunk
-        if self.policy.action_format=='action-v2':
-            from ..core.action_v2 import ActionChunkV2
-            if type(chunk) is ActionChunkV2:return chunk
-            from hnets.action_codec import encode_chunk as encode_hnet_chunk
-            from ..core.codec import decode_chunk
-            return decode_chunk(encode_hnet_chunk(chunk))
-        steps=tuple(ActionStep(s.step_id,s.offset_ms,s.dx,s.dy,tuple(s.commands),s.wheel_y,s.text,s.kind) for s in chunk.steps)
-        return ActionChunk(chunk.chunk_id,steps,chunk.commit_prefix,profile=sample['state'].profile)
+        from ..core.action import ActionChunk, decode_action_chunk
+        if type(chunk) is ActionChunk:
+            return chunk
+        from hnets.action_codec import encode_chunk
+        return decode_action_chunk(encode_chunk(chunk))
+
     def after_plan_publish(self):
         """Run optional AR only after the model worker has published ready action."""
         if self.policy.architecture=='unified_platon':
@@ -256,19 +255,20 @@ class SafeActuatorBackend:
         from ..exec.driver import Win32SendInputDriver,DryRunDriver
         values=dict(binding);values['geometry']=tuple(values['geometry'])
         from ..core.deployment import DeploymentContract
-        from ..core.action_v2 import ActionStateV2
-        from ..core.codec import ActionState
+        from ..core.action import ActionState
         self.deployment_contract=DeploymentContract.from_dict(deployment_contract) if deployment_contract is not None else None
         if self.deployment_contract is not None:
             values=self.deployment_contract.match_actuator_motion(values)
             if allow_os_input:self.deployment_contract.require_native()
         elif allow_os_input:raise ValueError('native actuator requires verified deployment contract')
+        values.setdefault('action_format', ACTION_WIRE_FORMAT)
         self.binding=IntentBinding(**values)
+        if self.binding.action_format != ACTION_WIRE_FORMAT:
+            raise ValueError('actuator backend requires Action')
         backend=Win32Backend();clock=MonotonicClock();observed=backend.status(self.binding.hwnd);meta=observed.cursor_metadata()
         if self.binding.profile=='ui_client_px' and not meta['cursor_valid']:raise ValueError('initial observed UI cursor unavailable')
         if observed.geometry!=self.binding.geometry:raise ValueError('initial observed geometry/binding mismatch')
-        seed_type=ActionStateV2 if self.binding.action_format=='action-v2' else ActionState
-        seed=seed_type(profile=self.binding.profile,cursor_uv=(meta['cursor_u'],meta['cursor_v']) if meta['cursor_valid'] else (0.,0.),cursor_visible=meta['cursor_visible'],cursor_position_valid=meta['cursor_valid'],width=observed.width,height=observed.height)
+        seed=ActionState(profile=self.binding.profile,cursor_uv=(meta['cursor_u'],meta['cursor_v']) if meta['cursor_valid'] else (0.,0.),cursor_visible=meta['cursor_visible'],cursor_position_valid=meta['cursor_valid'],width=observed.width,height=observed.height)
         driver=Win32SendInputDriver(hwnd=self.binding.hwnd,pid=self.binding.pid,geometry=self.binding.geometry,backend=backend,armed=True,action_format=self.binding.action_format,motion_profile='GAME_RAW_COUNTS' if self.binding.profile=='game_raw_counts' else 'UI_PIXEL') if allow_os_input is True else DryRunDriver(action_format=self.binding.action_format)
         self.controller=SafeExecutionController(self.binding,backend=backend,clock=clock,driver=driver,allow_os_input=allow_os_input,state=seed,allowed=self.deployment_contract.capability_limits if self.deployment_contract else None,timing_policy=timing_policy)
         self.monitor=None
@@ -285,10 +285,10 @@ class SafeActuatorBackend:
         meta=observed.cursor_metadata()
         # Refresh observations; held/pending/owned remain the executor ledger.
         completed=self.confirmed_step(time.monotonic_ns())
-        return c.core.snapshot(last_executed=(completed.dx,completed.dy,completed.wheel_y) if c.is_v2 and completed is not None else (0.,0.,0.),cursor_uv=(meta['cursor_u'],meta['cursor_v']) if meta['cursor_valid'] else (0.,0.),width=w,height=h,cursor_position_valid=meta['cursor_valid'],cursor_visible=meta['cursor_visible'])
+        return c.core.snapshot(last_executed=(completed.dx,completed.dy,completed.wheel_y) if completed is not None else (0.,0.,0.),cursor_uv=(meta['cursor_u'],meta['cursor_v']) if meta['cursor_valid'] else (0.,0.),width=w,height=h,cursor_position_valid=meta['cursor_valid'],cursor_visible=meta['cursor_visible'])
     def state_and_motion_carry(self):
         with self.controller.lock:
-            return self.state(), self.controller.carry if self.controller.is_v2 else None
+            return self.state(), self.controller.carry
 
     def submit_plan(self,plan,*,anchor_ms,start_index,observed_buttons=None,observed_motion=None,boundary_releases=None):
         """Enqueue the whole future suffix once; controller owns50ms execution."""

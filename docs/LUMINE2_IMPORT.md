@@ -18,11 +18,11 @@ Video is sampled by presentation timestamp: each tick sees the latest source fra
 
 `time` milliseconds become rounded int64 ns. All event JSON is preflighted before a clip's first commit. Decreasing/negative/nonfinite times, malformed fields and unknown event types fail explicitly; equal-time input order is retained. No sorting across events.
 
-63-channel VK map follows the existing codec's channel names. Left/right modifiers use distinct VKs A0..A5. Ambiguous generic Shift/Ctrl/Alt VKs and keys outside the codec are unsupported, counted, and preserved. A missing initial state snapshot requires the **source-start released-key assumption**. Repeated key-down events are raw-preserved but do not invent new transitions. A release without a known hold is masked.
+The Windows VK map resolves inputs to the shared Action registry. Unmapped channels stay unobserved. Left/right modifiers use distinct VKs A0..A5. Ambiguous generic Shift/Ctrl/Alt VKs and keys outside the codec are unsupported, counted, and preserved. A missing initial state snapshot requires the **source-start released-key assumption**. Repeated key-down events are raw-preserved but do not invent new transitions. A release without a known hold is masked.
 
 Relative mouse movement is summed per tick **in device counts** and quantized with MOTION; it is never rescaled by image resize. Counts outside ±256, interleaved moves/wheels, unsupported transitions or canonical-order conflicts mask the tick. Wheel sums use `clamp(round(sum/120),-1,1)` (lossy by contract); original 120-unit counts remain in raw logs. Absolute mouse events are metadata, not relative movement; source-resolution normalized cursor becomes visible on the following frame, never the preceding one. Raw absolute records retain the original source event. Rare held VKs mask subsequent ticks until released, including across segments.
 
-Valid ticks have `input_state_known=True`, `loss_mask=True`, `held_before`, 63 support flags and codec action JSON. Unsupported/terminal ticks remain present and explicitly masked. Idle filtering applies only to valid ticks.
+Valid ticks have `input_state_known=True`, `loss_mask=True`, `held_before`, 112 observation flags and continuous Action label JSON. Unsupported/terminal ticks remain present and explicitly masked. Idle filtering applies only to valid ticks.
 
 ## Consumers
 
@@ -57,4 +57,4 @@ large MP4 files and read the event JSONL for each import.
 
 `--delete-source-tar` is **OFF by default**. Even when requested, deletion occurs only after the entire shard succeeds, without max-clips/max-seconds limits, with no unconsumed trailing events. Skipped receipts retain this condition and their referenced assets are hash-checked before deletion. A failure, truncated run, unsafe member, missing pair or trailing event keeps the TAR. Folder inputs are never deleted. Review emitted JSON counts and committed data before choosing deletion.
 
-Output is schema 0.4 / `game_raw_counts` / `source_kind=lumine2_import`; JSON summary includes clip/segment/tick counts, active/idle/masked counts, rare VK count, active/idle ratios, and game roots. Runs that skip existing clips report skipped count without recounting their metrics. All imported episodes are train split; create disjoint sources for evaluation rather than treating this import as an evaluation split.
+Output is schema 0.5 / `game_raw_counts` / `source_kind=lumine2_import`; JSON summary includes clip/segment/tick counts, active/idle/masked counts, rare VK count, active/idle ratios, and game roots. Runs that skip existing clips report skipped count without recounting their metrics. All imported episodes are train split; create disjoint sources for evaluation rather than treating this import as an evaluation split.

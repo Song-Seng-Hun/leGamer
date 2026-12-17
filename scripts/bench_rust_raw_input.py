@@ -1,4 +1,5 @@
 """10k fixed-packet CPU ABBA; never registers OS input or measures live completeness."""
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 import ctypes as C
 import json,statistics,time,argparse
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ def main():
     class Backend:
         state=WindowState(123,42,width=320,height=240,origin_x=10,origin_y=20,cursor_x=40,cursor_y=50,cursor_visible=True)
         def status(self,hwnd):return self.state
-    clock=Clock();backend=Backend();ob=RawInputObserver(123,backend,clock,enabled=True,action_format='action-v2',motion_profile='GAME_RAW_COUNTS')
+    clock=Clock();backend=Backend();ob=RawInputObserver(123,backend,clock,enabled=True,action_format=ACTION_WIRE_FORMAT,motion_profile='GAME_RAW_COUNTS')
     ob.queue_limit=20000;ob.poll(backend.state,clock)
     def python():
         ob.queue.clear()

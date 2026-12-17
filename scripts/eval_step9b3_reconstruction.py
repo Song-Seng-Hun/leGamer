@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 os.environ.setdefault('LEGAMER_HNETS_SOURCE',r'E:\dev\H-nets')
-REPO=Path(r'E:\dev\leGamer');sys.path[:0]=[str(REPO/'src'),str(REPO/'scripts'),r'E:\dev\ml_proj\runs\legamer_step9b_vision_upgrade']
+REPO=Path(__file__).resolve().parents[1];sys.path[:0]=[str(REPO/'src'),str(REPO/'scripts'),r'E:\dev\ml_proj\runs\legamer_step9b_vision_upgrade']
 import torch
 from legamer.adapters.hnets import LearnedHiTPrecisionBridge
 from vision_upgrade_train import images

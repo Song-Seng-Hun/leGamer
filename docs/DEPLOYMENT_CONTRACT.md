@@ -1,19 +1,16 @@
-# Verified v2 recording and runtime deployment
+# Recording and runtime deployment
 
-`legamer.core.deployment.DeploymentContract` is the shared, Torch-free v2 recipe.
+`legamer.core.deployment.DeploymentContract` is the shared, Torch-free Action recipe.
 It carries the action format/profile/MotionSpec, pinned112-channel registry,
 explicit actuator capability ceiling, capture target/view transform, frame size,
 spatial recipe, recording encoding/CRF, live RGB encoding and goal-source recipe.
 Observed label masks never supply actuator capabilities or ownership.
 
-Record through `scripts/record_window.py --action-format action-v2 --capture-input`
-or `scripts/legamer_tray.py --action-format action-v2`. Both default to the
+Record through `scripts/record_window.py --capture-input`
+or `scripts/legamer_tray.py`. Both default to the
 shared 448×768 (H×W) letterbox canvas with H264 yuv420p/CRF20. Explicit legacy
 256×256 recipes remain readable.
-The record CLI also accepts explicit `--video-profile lossless_rgb`. V1 remains
-the default for existing public recording/loader/policy consumers (768 aspect-fit
-recordings,63-channel labels, legacy checkpoints); changing them requires explicit
-migration and corresponding trained policies. A dataset root cannot mix recipes.
+The record CLI also accepts explicit `--video-profile lossless_rgb`. A dataset root cannot mix recipes.
 Monitor recordings declare monitor-full-v1; they cannot arm a window-client policy.
 
 The geometry is shared with live RGB capture; H264 decoding is not pixel-identical
@@ -47,8 +44,7 @@ verified migration. Train with the declared recipe and save through the trainer.
 The actual entrypoint remains `python -m legamer.runtime.async_pipeline --config
 host.json`. Copy the recipe from the learned checkpoint's
 `metadata.deployment_contract` into `runtime.deployment_contract`. The training
-dataset's `meta/info.json` contains the same recipe. Choose policy kwargs `action_format:
-action-v2`, `action_profile: ui_client_px`, a matching actuator binding, and the
+dataset's `meta/info.json` contains the same recipe. Choose policy kwargs `action_profile: ui_client_px`, a matching actuator binding, and the
 learned `policy_checkpoint`. The host propagates the same recipe to all factories
 and rejects mismatches. The model and actuator inherit motion settings from
 the recipe when the host does not repeat them. Runtime width and height default to the recipe's

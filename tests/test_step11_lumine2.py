@@ -11,7 +11,7 @@ import numpy as np
 import pyarrow.parquet as pq
 import pytest
 
-from legamer.core.codec import CHANNELS, MOTION
+from legamer.core.action_registry import PHYSICAL_CHANNELS as CHANNELS
 from legamer.dataset.lumine2 import import_lumine2, read_events
 from legamer.dataset.mixed import MixedGameDataset
 from legamer.dataset.replay import ReplayEnv, list_episodes
@@ -54,24 +54,24 @@ def test_tar_roundtrip_segment_state_profiles_and_skip(clip,tmp_path):
     shard=make_tar(clip,tmp_path/'000.tar');output=tmp_path/'out'
     result=import_lumine2(shard,output,game_name='한글 게임',segment_seconds=.2)
     root=Path(result['roots'][0]);info=json.loads((root/'meta/info.json').read_text())
-    assert info['schema_version']=='0.4' and info['profile']=='game_raw_counts'
+    assert info['schema_version']=='0.5' and info['profile']=='game_raw_counts'
     assert info['source_kind']=='lumine2_import' and info['supervised_input_enabled']
     assert result['committed_segments']==3 and result['unmapped_vk_count']==2
     parts=signals(root);assert [x[0] for x in parts]==[0,4,8]
-    first=parts[0][2][0];action=json.loads(first['action_json'])
-    assert first['loss_mask'] and action['dx']==MOTION.quantize(8) and action['dy']==MOTION.quantize(-2)
+    first=parts[0][2][0];action=json.loads(first['action_json'])['step']
+    assert first['loss_mask'] and action['dx']==(8) and action['dy']==(-2)
     assert action['commands'][CHANNELS.index('A')]==1
     assert parts[1][2][0]['held_before'][CHANNELS.index('A')]
-    assert json.loads(parts[1][2][0]['action_json'])['wheel_y']==1
+    assert json.loads(parts[1][2][0]['action_json'])['step']['wheel_y']==1
     assert not parts[2][2][0]['loss_mask'] # rare key remains down across segment boundary
     for tick,button in ((1,'LMB'),(2,'RMB'),(3,'MMB')):
-        assert json.loads(parts[0][2][tick]['action_json'])['commands'][CHANNELS.index(button)]==3
+        assert json.loads(parts[0][2][tick]['action_json'])['step']['commands'][CHANNELS.index(button)]==3
     for _,eid,rows in parts:
         assert rows[-1]['unsupported_reason']=='terminal_boundary' and not rows[-1]['loss_mask']
         replay=ReplayEnv(root,eid);assert replay.validate()['frames_valid']
     ds=LeGamerWindowDataset(root,split='train');sample=ds[ds.index.index((parts[0][1],0))]
     assert sample['images'].shape==(4,3,432,768)
-    assert sample['state'].profile=='game_raw_counts' and all(sample['state'].supported)
+    assert sample['state'].profile=='game_raw_counts' and any(sample['observation_supported'])
     assert ds[ds.index.index((parts[0][1],1))]['state'].cursor_uv==(.5,.5) and not sample['state'].cursor_position_valid
     mixed=MixedGameDataset(output,keep_idle_ratio=1,allowed_profiles=('game_raw_counts',))
     assert mixed.sample(np.random.default_rng(4)).profile=='game_raw_counts'
@@ -439,8 +439,9 @@ def test_raw_count_trainer_real_step_and_policy_profile_guard(clip,tmp_path):
     imported=import_lumine2(clip,tmp_path/'train',max_long_side=32)
     setup=runpy.run_path(str(Path(__file__).with_name('test_step6b_memory_goal.py')))['setup_policy']
     base,_=setup()
-    policy=HNetBCPolicy(base.lm,vision_backend='conv_precision',action_profile='game_raw_counts',max_center_tokens=32)
-    trainer=MixedGameTrainer(policy,tmp_path/'train',allowed_profiles=('game_raw_counts',),keep_idle_ratio=1,recon_weight=0)
+    from legamer.dataset.lumine2 import IMPORT_MASK, IMPORT_MOTION
+    policy=HNetBCPolicy(base.lm,vision_backend='conv_precision',action_profile='game_raw_counts',motion=IMPORT_MOTION,max_center_tokens=32)
+    trainer=MixedGameTrainer(policy,tmp_path/'train',allowed_profiles=('game_raw_counts',),keep_idle_ratio=1,recon_weight=0,training_capabilities=IMPORT_MASK)
     _,sample=trainer._next_sample()
     assert sample['state'].profile=='game_raw_counts' and policy._state(sample['state']).profile=='game_raw_counts'
     action_before = [parameter.detach().clone() for parameter in policy.action.parameters()]

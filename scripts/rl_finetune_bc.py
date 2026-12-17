@@ -2,6 +2,7 @@
 import argparse,json,os,sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 os.environ.setdefault('LEGAMER_HNETS_SOURCE',r'E:\dev\H-nets')
 
 
@@ -11,7 +12,7 @@ def main():
     parser.add_argument('--bc-checkpoint',type=Path,help='learned BC weights only (no lm.*)');parser.add_argument('--lm-checkpoint',type=Path,help='one frozen H-nets LM checkpoint, read-only')
     parser.add_argument('--out-dir',type=Path,required=True);parser.add_argument('--steps',type=int,default=8);parser.add_argument('--kl-coef',type=float,default=.1);parser.add_argument('--beta',type=float,default=1.)
     parser.add_argument('--clip-eps',type=float,default=.2);parser.add_argument('--max-kl',type=float,default=.1);parser.add_argument('--gamma',type=float,default=.95);parser.add_argument('--recon-weight',type=float,default=.05)
-    parser.add_argument('--lr',type=float,default=1e-4);parser.add_argument('--device',default='cpu');parser.add_argument('--num-mem-tokens',type=int,default=0)
+    parser.add_argument('--lr',type=float,default=1e-4);parser.add_argument('--device',default='cpu')
     parser.add_argument('--use-voice-goals',action='store_true');parser.add_argument('--demo-synthetic',action='store_true')
     parser.add_argument('--score-cache', type=Path, help='Local SQLite file for repeated stock CPU policy scores.')
     args=parser.parse_args()
@@ -22,9 +23,23 @@ def main():
         if any(v is None for v in (args.data_root,args.bc_checkpoint,args.lm_checkpoint)):parser.error('offline run requires --data-root --bc-checkpoint --lm-checkpoint')
         import torch
         from legamer.adapters.hnets import HNetBCPolicy
-        policy=HNetBCPolicy.from_checkpoint(args.lm_checkpoint,device=args.device,num_mem_tokens=args.num_mem_tokens)
+        from legamer.core.action import MotionSpec, motion_config_kwargs
         state=torch.load(args.bc_checkpoint,map_location='cpu',weights_only=True)
+        if not isinstance(state,dict) or state.get('format')!='legamer-policy-v2':parser.error('offline RL requires an Action BC checkpoint')
+        meta=state['metadata']
+        architecture=meta['architecture']
+        motion=MotionSpec(**motion_config_kwargs(meta['motion']))
+        options=dict(architecture=architecture,action_format=ACTION_WIRE_FORMAT,action_profile=motion.profile,
+                     motion=motion,vision_cfg=meta['vision_config'],deployment_contract=meta.get('deployment_contract'),
+                     horizon=meta['action_config'].get('horizon',meta.get('horizon',4)))
+        if architecture=='unified_platon':
+            if 'device_adapter' in meta:parser.error('offline RL currently scores keyboard and mouse actions only')
+            options.update(central_every_n_ticks=meta['central_every_n_ticks'],with_audio=meta['with_audio'],
+                           _expected_frozen_lm_sha256=meta.get('frozen_lm_sha256'))
+        policy=HNetBCPolicy.from_checkpoint(args.lm_checkpoint,device=args.device,
+                                          **options)
         policy.load_policy_checkpoint(state)
+        policy.training_capabilities=tuple(meta['training_capabilities'])
         result=finetune_bc_policy_rl(policy,args.data_root,out_dir=args.out_dir,**kwargs)
     print(json.dumps(result))
 

@@ -15,6 +15,7 @@ def main():
     ap.add_argument('--text-weight',type=float,default=1.);ap.add_argument('--steps',type=int,default=4)
     ap.add_argument('--out-dir',type=Path,required=True);ap.add_argument('--demo-synthetic',action='store_true')
     ap.add_argument('--checkpoint',type=Path,help='Explicit frozen native H-nets LM checkpoint')
+    ap.add_argument('--training-capabilities',type=Path,help='JSON array of 112 deployment capability booleans for a new Action policy')
     ap.add_argument('--policy-checkpoint',type=Path,help='Existing learned BC policy (no base lm.*)')
     ap.add_argument('--joint-checkpoint',type=Path,help='Joint learned+LoRA+gate checkpoint; optimizer restarts')
     ap.add_argument('--device',default='cpu');ap.add_argument('--max-bytes',type=int,default=512)
@@ -34,7 +35,9 @@ def main():
         weights=torch.load(args.policy_checkpoint,map_location='cpu',weights_only=True)
         policy.load_policy_checkpoint(weights)
     if args.joint_checkpoint is not None:load_joint_checkpoint(policy,args.joint_checkpoint)
-    trainer=JointDialogueTrainer(policy,args.data_root,dialogue_jsonl=args.dialogue_jsonl,dialogue_targets=args.dialogue_targets,dialogue_ratio=args.dialogue_ratio,lora_rank=args.lora_rank,text_weight=args.text_weight,max_bytes=args.max_bytes,seed=args.seed,lr=args.lr,dialogue_feedback=args.dialogue_feedback,
+    capabilities=None if args.training_capabilities is None else tuple(json.loads(args.training_capabilities.read_text(encoding='utf-8')))
+    if capabilities is None and policy.training_capabilities is None:ap.error('a new Action policy requires --training-capabilities')
+    trainer=JointDialogueTrainer(policy,args.data_root,training_capabilities=capabilities,dialogue_jsonl=args.dialogue_jsonl,dialogue_targets=args.dialogue_targets,dialogue_ratio=args.dialogue_ratio,lora_rank=args.lora_rank,text_weight=args.text_weight,max_bytes=args.max_bytes,seed=args.seed,lr=args.lr,dialogue_feedback=args.dialogue_feedback,
                                  dialogue_advantage_beta=args.dialogue_advantage_beta)
     args.out_dir.mkdir(parents=True,exist_ok=True)
     with (args.out_dir/'train.jsonl').open('x',encoding='utf8') as log:

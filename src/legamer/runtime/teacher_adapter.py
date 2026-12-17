@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import hashlib,json,math
 import numpy as np
 from ..core.writer_lease import open_writer_lease
-from ..core.codec import RawEvent,Event,CHANNELS
+from ..core.codec import RawEvent,Event
+from ..core.action_registry import PHYSICAL_CHANNELS as CHANNELS, PHYSICAL_MOUSE_BUTTONS
 from ..core.schema import EpisodeMeta,FrameRecord,RawInputEvent
 from ..dataset.recorder import EpisodeRecorder
 from ..dataset.video import ffmpeg_path,video_settings,MIN_PSNR_DB
@@ -65,7 +66,7 @@ def smooth_move_events(start_xy,target_xy,*,start_ms,step_ms=50,max_step_px=32.,
 
 def click_at_events(start_xy,target_xy,*,start_ms,button='LMB',step_ms=50,dwell_ms=50,max_step_px=32.,jitter_px=0.,rng=None):
     _clock(start_ms,step_ms)
-    if button not in CHANNELS[:3] or type(dwell_ms) is not int or dwell_ms<1:raise ValueError('mouse button and positive dwell required')
+    if button not in PHYSICAL_MOUSE_BUTTONS or type(dwell_ms) is not int or dwell_ms<1:raise ValueError('mouse button and positive dwell required')
     move=smooth_move_events(start_xy,target_xy,start_ms=start_ms,step_ms=step_ms,max_step_px=max_step_px,jitter_px=jitter_px,rng=rng)
     at=(move[-1].time_ms if move else start_ms)+step_ms
     return move+(RawEvent(at,'down',button),RawEvent(at+dwell_ms,'up',button))
@@ -73,7 +74,7 @@ def click_at_events(start_xy,target_xy,*,start_ms,button='LMB',step_ms=50,dwell_
 
 def key_tap_events(key,*,start_ms,hold_ms=50):
     _clock(start_ms,hold_ms)
-    if key not in CHANNELS[3:]:raise ValueError('canonical keyboard channel required')
+    if key not in CHANNELS or key in PHYSICAL_MOUSE_BUTTONS:raise ValueError('canonical keyboard channel required')
     return (RawEvent(start_ms,'down',key),RawEvent(start_ms+hold_ms,'up',key))
 
 
@@ -172,6 +173,11 @@ class SyntheticUIDiscreteEnv(TeacherGameEnv):
         return self.env.observe().image.copy()
 
 
+from ..core.action import MotionSpec, TRUE112
+from ..core.action_registry import ACTION_WIRE_FORMAT
+from ..core.window_labels import action_label_config, label_config_id
+
+
 class _TeacherRecorder(EpisodeRecorder):
     def __init__(self,root,env,*,dataset_id,adapter,teacher_name,seed,ffmpeg):
         self.root=Path(root).resolve();self.root.mkdir(parents=True,exist_ok=True);self.env=env
@@ -182,7 +188,10 @@ class _TeacherRecorder(EpisodeRecorder):
         profile=adapter.action_space.metadata.get('profile','ui_client_px')
         self.provenance=dict(teacher=teacher_name,action_space=asdict(adapter.action_space),requested_seed=seed)
         self.meta=EpisodeMeta(dataset_id,self.episode_id,uuid4().hex,hashlib.sha256(env.goal_text.encode()).hexdigest()[:24],getattr(env,'seed',seed),getattr(env,'split','train'),'teacher_adapter',profile=profile)
-        self.info=dict(format='legamer-teacher-v1',schema_version='0.5',dataset_id=dataset_id,profile=profile,fps=20,video_codec='h264',labeler_version='teacher-adapter-v1',quality_psnr_min=MIN_PSNR_DB,**self.video)
+        self.motion = MotionSpec('GAME_RAW_COUNTS','raw_count',(256.,256.),'raw-counts:identity-v1') if profile == 'game_raw_counts' else MotionSpec()
+        self.label_mask = TRUE112
+        config = action_label_config(self.motion)
+        self.info=dict(format='legamer-teacher-v1',schema_version='0.5',action_format=ACTION_WIRE_FORMAT,compiler_config=config,compiler_config_id=label_config_id(config),dataset_id=dataset_id,profile=profile,fps=20,video_codec='h264',labeler_version='teacher-action',quality_psnr_min=MIN_PSNR_DB,**self.video)
         self._lock_fd=open_writer_lease(self._lock)
         try:
             self.stage.mkdir(parents=True,exist_ok=False);self._owns_stage=True
@@ -204,7 +213,7 @@ class _TeacherRecorder(EpisodeRecorder):
         self.frames.append(row);self.outcomes.append(dict(frame_id=row['frame_id'],task_done=bool(effect.task_done),state_json=None))
     def _signals(self):
         rows=super()._signals()
-        for r in rows:r.update(labeler_version='teacher-adapter-v1',supported=[True]*63,input_state_known=True)
+        for r in rows:r.update(labeler_version='teacher-action',input_state_known=True)
         return rows
     def finalize(self):
         real=self.env;self.env=SimpleNamespace(goal_text=self._goal_text)

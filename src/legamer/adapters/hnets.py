@@ -1,4 +1,5 @@
 """Explicit opt-in H-nets policy. No fallback model or implicit source checkout."""
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 import os
 import sys
 from pathlib import Path
@@ -22,10 +23,8 @@ if _source:
 try:
     from hnets.model import HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec,StreamingState
     from hnets.vision_hit import VisionHiTConfig,VisionHiTEncoder,CentralPrefixAdapter,VisionPacket
-    from hnets.action_hnet import ActionHNet,ActionHNetConfig
-    from hnets.action_codec import ActionState as HActionState
-    from hnets.action_head_v2 import ActionHNetV2,ActionV2Config
-    from hnets.action_v2 import ActionStateV2 as HActionStateV2,MotionSpec as HMotionSpec
+    from hnets.action_head import ActionHead,ActionHeadConfig
+    from hnets.action import ActionState as HActionState,MotionSpec as HMotionSpec
     from hnets.multimodal_session import MultimodalSession,PlatonSlotFusion,SessionConflict
 except ImportError as exc:
     raise ImportError('H-nets adapter requires torch and an installed H-nets package or LEGAMER_HNETS_SOURCE') from exc
@@ -200,24 +199,21 @@ class HNetBCPolicy(nn.Module):
             return object.__new__(UnifiedPlatonPolicy)
         return super().__new__(cls)
 
-    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None,deployment_contract=None,with_audio=False,audio_cfg=None):
+    def __init__(self,lm,*,horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format=ACTION_WIRE_FORMAT,motion=None,deployment_contract=None,with_audio=False,audio_cfg=None):
         super().__init__()
         if action_profile not in ("ui_client_px","game_raw_counts"):raise ValueError("unknown action profile")
         if architecture not in ('legacy','unified_haru'):raise ValueError('unknown policy architecture')
         self.architecture=architecture
-        if action_format not in ('action-v1','action-v2'):raise ValueError('explicit action format required')
-        if action_format=='action-v2' and architecture!='unified_haru':raise ValueError('action-v2 requires unified_haru')
+        if action_format!=ACTION_WIRE_FORMAT:raise ValueError('explicit action format required')
         from ..core.deployment import DeploymentContract
         self.deployment_contract=DeploymentContract.from_dict(deployment_contract) if deployment_contract is not None else None
         self.successful_updates=0;self.artifact_verified=False;self.state_recipe='confirmed-prior-step-v1'
         self.action_format=action_format
-        if action_format=='action-v2':
-            if motion is None and self.deployment_contract is not None:motion=self.deployment_contract.motion
-            if motion is None and action_profile=='ui_client_px':motion=HMotionSpec()
-            if motion is None:raise ValueError('FPS v2 requires explicit raw-count MotionSpec')
-            if not isinstance(motion,HMotionSpec):motion=HMotionSpec(**vars(motion))
-            if motion.profile!=action_profile or tuple(motion.axis_range)!=(256.,256.):raise ValueError('policy requires matching profile and fixed +/-256 axis range')
-        elif motion is not None:raise ValueError('motion metadata is action-v2 only')
+        if motion is None and self.deployment_contract is not None:motion=self.deployment_contract.motion
+        if motion is None and action_profile=='ui_client_px':motion=HMotionSpec()
+        if motion is None:raise ValueError('raw counts require explicit MotionSpec')
+        if not isinstance(motion,HMotionSpec):motion=HMotionSpec(**vars(motion))
+        if motion.profile!=action_profile or tuple(motion.axis_range)!=(256.,256.):raise ValueError('policy requires matching profile and fixed +/-256 axis range')
         self.motion=motion
         self.training_capabilities=None
         if type(generate_talk) is not bool or type(max_talk_bytes) is not int or not 0<=max_talk_bytes<=256:raise ValueError('bool talk toggle and byte budget0..256 required')
@@ -244,9 +240,7 @@ class HNetBCPolicy(nn.Module):
         self.frame_size=self.vision.cfg.img_hw if vision_backend=='hit' else None
         if self.deployment_contract is not None:self.bind_deployment_contract(self.deployment_contract)
         self.vision_adapter=CentralPrefixAdapter(d,slot_order='row_major' if architecture=='unified_haru' else 'none',keep_first_slot=architecture!='unified_haru')
-        action_cfg=ActionHNetConfig.parallel(d_center=d,hidden_dim=256,horizon=horizon) if architecture=='unified_haru' else ActionHNetConfig(d_center=d,hidden_dim=64,horizon=horizon)
-        if action_profile=="game_raw_counts":action_cfg=replace(action_cfg,profiles=(action_profile,))
-        self.action=ActionHNetV2(ActionV2Config(d_center=d,hidden_dim=256,horizon=horizon)) if action_format=='action-v2' else ActionHNet(action_cfg)
+        self.action=ActionHead(ActionHeadConfig(d_center=d,hidden_dim=256 if architecture=='unified_haru' else 64,horizon=horizon))
         if architecture=='legacy':self.action.decoder.condition=NormalizedCondition(2*d,self.action.cfg.hidden_dim)
         self.fusion=PlatonSlotFusion(d) if architecture=='legacy' else None
         if type(with_audio) is not bool or (audio_cfg is not None and not with_audio):
@@ -347,7 +341,7 @@ class HNetBCPolicy(nn.Module):
         return decision//1_000_000
 
     @classmethod
-    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format='action-v1',motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2,pen_enabled=False,audio_cfg=None,_expected_frozen_lm_sha256=None,_offline_lm_hash_cache=None):
+    def from_checkpoint(cls,path,*,device='cuda',horizon=4,vision_cfg=None,num_mem_tokens=0,max_center_tokens=256,vision_backend=None,architecture='legacy',mem_placement='pre_center',mem_write_mode='broadcast',realtime_accel="auto",action_profile="ui_client_px",generate_talk=False,max_talk_bytes=8,action_format=ACTION_WIRE_FORMAT,motion=None,deployment_contract=None,with_audio=False,central_every_n_ticks=2,pen_enabled=False,audio_cfg=None,_expected_frozen_lm_sha256=None,_offline_lm_hash_cache=None):
         if type(pen_enabled) is not bool or pen_enabled and architecture!='unified_platon':raise ValueError('pen_enabled requires unified_platon architecture')
         frozen_lm_sha256=None
         checkpoint_stamp = None
@@ -390,11 +384,10 @@ class HNetBCPolicy(nn.Module):
         return self
 
     def _state(self,state):
-        if getattr(state,'action_format','action-v1')!=getattr(self,'action_format','action-v1'):raise ValueError('sample/policy action format mismatch; explicit Step B v2 selection required')
+        if getattr(state,'action_format',None)!=ACTION_WIRE_FORMAT:raise ValueError('sample requires Action state')
         if state.profile!=self.input_profile: raise ValueError('sample/policy action profile mismatch')
         values=dict(vars(state))
-        if self.action_format=='action-v1':values['profile']=self.action.cfg.profiles[0]
-        return (HActionStateV2 if self.action_format=='action-v2' else HActionState)(**values)
+        return HActionState(**values)
 
     def _goal_features(self, text, device):
         cacheable = not self.training and not torch.is_grad_enabled()
@@ -461,7 +454,9 @@ class HNetBCPolicy(nn.Module):
         mark=self._clock()
         packet,self._vision_state=self.vision.encode_stream_step(image,self._vision_state,frame_id=at_ms,use_cuda_graph=None if active else False)
         vision_ms=(self._clock()-mark)*1000;mark=self._clock()
-        out=self.session.step_parallel(packet,state,self.session.stamp(at_ms,source='window',frame_seq=at_ms,target_version=sample.get('target_version','')),decode_action=False,action_state_bias=goal,audio_tokens=self._audio_tokens(sample, device))
+        audio=self._audio_tokens(sample, device)
+        out=self.session.step_parallel(packet,state,self.session.stamp(at_ms,source='window',frame_seq=at_ms,target_version=sample.get('target_version','')),
+            decode_action=False,action_state_bias=goal,**({'audio_tokens':audio} if audio is not None else {}))
         self._last_shared_hidden=out['hidden']
         self.last_timings=dict(vision=vision_ms,center=(self._clock()-mark)*1000,memory=0.,action=0.,total=(self._clock()-started)*1000)
         return out['hidden'],state
@@ -569,33 +564,36 @@ class HNetBCPolicy(nn.Module):
         self.mem_state=self.memory.write(base_hidden,self.mem_state)
         return hidden
 
-    def loss(self,sample,*,score_only=False):
-        if self.action_format=='action-v2':
-            from ..core.action_v2 import MotionSpec as RecordMotionSpec
+    def loss(self,sample,*,actor_score=False,score_only=False):
+        if self.action_format==ACTION_WIRE_FORMAT:
+            from ..core.action import MotionSpec as RecordMotionSpec
             observed_motion=sample.get('motion')
             if not isinstance(observed_motion,(RecordMotionSpec,HMotionSpec)) or HMotionSpec(**vars(observed_motion))!=self.motion:raise ValueError('sample/policy MotionSpec mismatch')
             caps=sample.get('training_capabilities')
-            if not isinstance(caps,tuple) or len(caps)!=112 or any(type(v) is not bool for v in caps):raise ValueError('v2 training requires112 explicit independent deployment capability booleans')
+            if not isinstance(caps,tuple) or len(caps)!=112 or any(type(v) is not bool for v in caps):raise ValueError('Action training requires112 explicit independent deployment capability booleans')
         hidden,state=self.features(sample)
         device=hidden.device
         steps=sample['target_steps']
         mask=torch.tensor(sample['action_loss_mask'][None],device=device,dtype=torch.bool)
-        if score_only and self.action_format == 'action-v1' and 'talk_target_ids' not in sample:
-            from ..core.codec import ActionStep
-
-            # The immutable v1 codec labels have already checked all target
-            # ranges, including padding. The native head checks the mask.
-            if len(steps) == self.action.cfg.horizon and all(type(step) is ActionStep for step in steps):
-                return self.action(hidden, [state], mask)
+        first=sample.get('first_executable_action',0)
+        if score_only:
+            from .rl_finetune import first_action_log_score
+            prediction=self.action(hidden,[state],mask)
+            return dict(actor_log_score=first_action_log_score(
+                prediction,sample,self.action,index=first,held=state.held,owned=state.owned))
         targets=dict(dx=torch.tensor([[s.dx for s in steps]],device=device),dy=torch.tensor([[s.dy for s in steps]],device=device),
             channels=torch.tensor([[s.commands for s in steps]],device=device),wheel=torch.tensor([[s.wheel_y for s in steps]],device=device),
             text=torch.tensor([[int(s.text is not None) for s in steps]],device=device))
-        if self.action_format=='action-v2':
-            if 'channel_label_mask' not in sample:raise ValueError('v2 training requires observed channel_label_mask')
+        if self.action_format==ACTION_WIRE_FORMAT:
+            if 'channel_label_mask' not in sample:raise ValueError('Action training requires observed channel_label_mask')
             targets['channel_label_mask']=torch.as_tensor(sample['channel_label_mask'],device=device,dtype=torch.bool).unsqueeze(0)
             targets['training_capabilities']=torch.tensor(caps,device=device,dtype=torch.bool).view(1,1,112).expand(1,len(steps),112)
         result=self.action.compute_action_losses(hidden,[state],targets,valid_steps=mask)
         result['central_hidden']=hidden
+        if actor_score:
+            from .rl_finetune import first_action_log_score
+            result['actor_log_score']=first_action_log_score(
+                result,sample,self.action,index=first,held=state.held,owned=state.owned)
         if self.architecture=='unified_haru':
             result['action_loss']=result['loss']
             if 'talk_target_ids' in sample:
@@ -620,7 +618,7 @@ class HNetBCPolicy(nn.Module):
         mark=self._clock()
         chunk=self.action.generate_action_chunk(hidden,[state],commit_prefix=k,
             first_step_only=k==1 and self.session.accel_active,use_cuda_graph=None if self.session.accel_active else False,
-            **({'bindings':[{'motion':self.motion}]} if self.action_format=='action-v2' else {}))['chunks'][0]
+            bindings=[{'motion':self.motion}])['chunks'][0]
         # Native decoding can return the full horizon even for a shorter prefix.
         chunk=replace(chunk,steps=chunk.steps[:k],profile=sample['state'].profile)
         elapsed=(self._clock()-mark)*1000;self.last_timings['action']=elapsed;self.last_timings['total']+=elapsed
@@ -662,26 +660,22 @@ class HNetBCPolicy(nn.Module):
 
     def checkpoint_metadata(self,training_capabilities):
         from ..core.action_registry import CHANNEL_TABLE_ID,CHANNEL_TABLE_HASH
-        if not isinstance(training_capabilities,(tuple,list)) or len(training_capabilities)!=112 or any(type(v) is not bool for v in training_capabilities):raise ValueError('v2 checkpoint requires declared training capabilities')
+        if not isinstance(training_capabilities,(tuple,list)) or len(training_capabilities)!=112 or any(type(v) is not bool for v in training_capabilities):raise ValueError('Action checkpoint requires declared training capabilities')
         if self.deployment_contract is not None and tuple(training_capabilities)!=self.deployment_contract.capability_limits:raise ValueError('training capabilities must equal deployment capability limits')
-        return json.loads(json.dumps(dict(action_format='action-v2',action_profile=self.input_profile,motion=asdict(self.motion),
+        return json.loads(json.dumps(dict(action_format=ACTION_WIRE_FORMAT,action_profile=self.input_profile,motion=asdict(self.motion),
             channel_table_id=CHANNEL_TABLE_ID,channel_table_hash=CHANNEL_TABLE_HASH,architecture=self.architecture,state_recipe=self.state_recipe,
-            action_config=asdict(self.action.cfg),vision_config=asdict(self.vision.cfg),frame_stack=self.frame_stack,
+            action_config=asdict(self.action.cfg),vision_config=asdict(self.vision.cfg) if hasattr(self.vision,'cfg') else {'backend': self.vision_backend},frame_stack=self.frame_stack,
             deployment_contract=self.deployment_contract.to_dict() if self.deployment_contract else None,successful_updates=self.successful_updates,
             training_capabilities=list(training_capabilities),ownership_assumption='unknown-conservative-false')))
 
     def checkpoint_payload(self,learned=None):
         learned=self.learned_state_dict() if learned is None else learned
-        if self.action_format=='action-v1':return learned
         return dict(format='legamer-policy-v2',metadata=self.checkpoint_metadata(self.training_capabilities),learned=learned)
 
     def unpack_policy_checkpoint(self,payload):
-        if self.action_format=='action-v1':
-            if not isinstance(payload,dict) or payload.get('format')=='legamer-policy-v2':raise ValueError('v1 policy requires a v1 raw learned mapping')
-            return payload
-        if not isinstance(payload,dict) or set(payload)!= {'format','metadata','learned'} or payload['format']!='legamer-policy-v2':raise ValueError('v2 policy checkpoint envelope required')
+        if not isinstance(payload,dict) or set(payload)!= {'format','metadata','learned'} or payload['format']!='legamer-policy-v2':raise ValueError('Action policy checkpoint envelope required')
         metadata=payload['metadata']
-        if not isinstance(metadata,dict):raise ValueError('v2 checkpoint metadata required')
+        if not isinstance(metadata,dict):raise ValueError('Action checkpoint metadata required')
         expected=self.checkpoint_metadata(metadata.get('training_capabilities'))
         if 'frozen_lm_sha256' in metadata:
             actual=getattr(self,'frozen_lm_sha256',None)
@@ -704,21 +698,21 @@ class HNetBCPolicy(nn.Module):
         elif metadata['state_recipe']!=expected['state_recipe']:raise ValueError('unknown state conditioning recipe')
         legacy='deployment_contract' not in metadata
         if legacy:
-            if self.deployment_contract is not None:raise ValueError('legacy v2 recipe unverified; explicit migration/retraining required')
+            if self.deployment_contract is not None:raise ValueError('older Action recipe unverified; explicit migration/retraining required')
             expected.pop('deployment_contract');expected.pop('successful_updates')
         else:
             updates=metadata.get('successful_updates')
             if type(updates) is not int or updates<0:raise ValueError('invalid successful update count')
             expected['successful_updates']=updates
-        if metadata!=expected:raise ValueError('v2 checkpoint profile/MotionSpec/registry/config/deployment mismatch')
-        if torch.is_autocast_enabled('cuda') or torch.is_autocast_enabled('cpu'):raise ValueError('load v2 policy outside autocast before prewarm')
+        if metadata!=expected:raise ValueError('Action checkpoint profile/MotionSpec/registry/config/deployment mismatch')
+        if torch.is_autocast_enabled('cuda') or torch.is_autocast_enabled('cpu'):raise ValueError('load Action policy outside autocast before prewarm')
         return payload['learned']
 
     def _load_policy_tensors(self, learned, *, mismatch='policy checkpoint key/shape/dtype/nonfinite mismatch'):
         expected = self._policy_state_dict()
         if not isinstance(learned, dict) or learned.keys() != expected.keys():
             raise ValueError(mismatch)
-        strict_dtype = self.action_format == 'action-v2'
+        strict_dtype = self.action_format == ACTION_WIRE_FORMAT
         for key, value in learned.items():
             target = expected[key]
             if (not torch.is_tensor(value) or value.shape != target.shape
@@ -729,7 +723,7 @@ class HNetBCPolicy(nn.Module):
 
     def load_policy_checkpoint(self,payload):
         self._load_policy_tensors(self.unpack_policy_checkpoint(payload))
-        if self.action_format=='action-v2':
+        if self.action_format==ACTION_WIRE_FORMAT:
             meta=payload['metadata']
             self.training_capabilities=tuple(meta['training_capabilities'])
             self.state_recipe=meta.get('state_recipe','legacy-zero-v0')
@@ -1415,8 +1409,8 @@ class LearnedHiTPrecisionBridge(HiTPrecisionBridge):
 
 # Unified architecture shares the one explicit torch import boundary.
 import hashlib,codecs
-from hnets.action_v2 import ActionStateV2 as HState,ActionStepV2 as HStep,MotionSpec as HMotion
-from ..core.action_v2 import (MotionSpec, ActionStateV2, ActionStepV2, ActionChunkV2,
+from hnets.action import ActionState as HState,ActionStep as HStep,MotionSpec as HMotion
+from ..core.action import (MotionSpec, ActionState, ActionStep, ActionChunk,
                              create_executor, client_pixel_position, client_pixel_target, quantize_motion)
 from ..core.codec import ActionConflict
 from ..core.action_timing import first_due_index
@@ -1426,17 +1420,17 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
     _frozen_lm_prefix = 'core.lm.'
 
     def __init__(self,lm,*,horizon=4,vision_cfg=None,architecture='unified_platon',with_audio=False,central_every_n_ticks=2,pen_enabled=False,
-                 action_format='action-v2',action_profile='ui_client_px',motion=None,deployment_contract=None,
+                 action_format=ACTION_WIRE_FORMAT,action_profile='ui_client_px',motion=None,deployment_contract=None,
                  realtime_accel='auto',generate_talk=False,max_talk_bytes=8,max_center_tokens=256,vision_backend=None,
                  num_mem_tokens=0,mem_placement='pre_center',mem_write_mode='broadcast',anchor_layout=None):
         from hnets.platon_unified import UnifiedPlatonModel
-        from hnets.action_hnet_v3 import ActionHNetV3Config
+        from hnets.action_hierarchy import HierarchicalActionConfig
         from ..core.vision_geometry import CANVAS_HW
         if vision_cfg is None:
             from hnets.vision_hit import PartialWindowVisionHiTConfig
             vision_cfg=PartialWindowVisionHiTConfig(img_size=CANVAS_HW,t_patch=4,grouping_mode='fixed').to_dict()
         nn.Module.__init__(self)
-        if architecture!='unified_platon' or action_format!='action-v2' or type(horizon) is not int or not 1<=horizon<=4 or num_mem_tokens or vision_backend not in (None,'hit'):raise ValueError('unified_platon requires action-v2 wire, horizon1..4, direct HiT, no extra MEM')
+        if architecture!='unified_platon' or action_format!=ACTION_WIRE_FORMAT or type(horizon) is not int or not 1<=horizon<=4 or num_mem_tokens or vision_backend not in (None,'hit'):raise ValueError('unified_platon requires Action, horizon1..4, direct HiT, no extra MEM')
         if realtime_accel not in ('auto','off'):raise ValueError('invalid acceleration mode')
         self.architecture=architecture;self.action_format=action_format;self.model_variant='action-v3';self.pen_enabled=pen_enabled
         from ..core.deployment import DeploymentContract
@@ -1451,7 +1445,7 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         if type(generate_talk) is not bool or type(max_talk_bytes) is not int or not 0<=max_talk_bytes<=256:raise ValueError('explicit talk toggle and byte budget required')
         self.generate_talk=generate_talk;self.max_talk_bytes=max_talk_bytes
         dims=(lm.cfg.stages[0].dim,lm.cfg.stages[1].dim,lm.cfg.center.dim)
-        ac=ActionHNetV3Config(d_lv1=dims[0],d_lv2=dims[1],d_lv3=dims[2],head_dim=lm.cfg.stages[0].head_dim,motion_axis_range=tuple(self.motion.axis_range),anchor_layout=anchor_layout)
+        ac=HierarchicalActionConfig(d_lv1=dims[0],d_lv2=dims[1],d_lv3=dims[2],head_dim=lm.cfg.stages[0].head_dim,motion_axis_range=tuple(self.motion.axis_range),anchor_layout=anchor_layout)
         self.core=UnifiedPlatonModel(lm.requires_grad_(False).eval(),vision_cfg=vision_cfg,action_cfg=ac,with_audio=with_audio,
             central_every_n_ticks=central_every_n_ticks,action_chunk_horizon=4,max_center_tokens=max_center_tokens,use_cuda_graph=False,pen_enabled=pen_enabled)
         self.frame_size=self.vision.cfg.img_hw;self.deployment_contract=None
@@ -1538,10 +1532,11 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
             from hnets.action_devices import PenValues,NO_PEN
             action_state=PenActionState(state,PenValues.from_dict(sample['pen_state']) if sample.get('pen_state') else PenValues(),tuple(sample.get('pen_observation_mask',NO_PEN)))
         elif any(sample.get('pen_observation_mask',())):raise ValueError('active pen input requires pen_enabled policy')
+        inputs=dict(sample.get('audio_inputs',{}))
+        if enabled and sample.get('_static_clip_content_id') is not None:
+            inputs['_static_clip_content_id']=sample['_static_clip_content_id']
         out=self.core.step(images,torch.tensor([[token]],device=dev),action_state,past,self._state_bundle,text_valid=has_text,
-            action_valid=True,emit_text=self.generate_talk and self.max_talk_bytes>0 and not defer_talk,
-            _static_clip_content_id=sample.get('_static_clip_content_id') if enabled else None,
-            **sample.get('audio_inputs',{}))
+            action_valid=True,emit_text=self.generate_talk and self.max_talk_bytes>0 and not defer_talk,**inputs)
         self._state_bundle=out['state'];self._last_out=out;self._last_shared_hidden=out['memory']
         self._record_talk(out['text_ids'])
         return out['memory'],state
@@ -1573,7 +1568,7 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         out=self._last_out;hand=out['state']['action'];prediction=out['action'];rows=[];states=[];steps=[]
         if self.state_recipe=='observed-state-v2':
             state=replace(state,last_executed=(0.,0.,0.))
-        local=ActionStateV2(**vars(state));motion=MotionSpec(**vars(self.motion))
+        local=ActionState(**vars(state));motion=MotionSpec(**vars(self.motion))
         pending=local.pending_tap;sample_supported=local.supported
         cursor = (client_pixel_position(local.cursor_uv, local.width, local.height)
                   if local.profile == 'ui_client_px' and local.cursor_position_valid else None)
@@ -1582,7 +1577,7 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         # executable deadline. A guaranteed-expired prefix never advances it.
         for i in range(first, count):
             step=self.action.materialize(prediction,[state],motion=self.motion)[0].steps[0]
-            raw_step = replace(ActionStepV2(**vars(step)), step_id=str(i), offset_ms=i*50)
+            raw_step = replace(ActionStep(**vars(step)), step_id=str(i), offset_ms=i*50)
             preview_step = replace(raw_step, offset_ms=0)
             executed = preview_step
             if cursor is not None and (step.dx or step.dy):
@@ -1596,14 +1591,14 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
                         break
                     # Training keeps every readout, with no synthetic effects
                     # from a rejected step.
-                    preview_step = executed = ActionStepV2(preview_step.step_id, 0, kind='PAD')
+                    preview_step = executed = ActionStep(preview_step.step_id, 0, kind='PAD')
                 else:
                     motion_carry = next_carry
                     executed = replace(preview_step, dx=delta[0], dy=delta[1])
             rows.append(prediction);states.append(state);steps.append(raw_step)
             if i+1==count:break
             now=executor.now_ms
-            chunk=ActionChunkV2('preview', (preview_step,),1,profile=local.profile,motion=motion,capabilities=local.supported,start_ms=now,available_at_ms=now)
+            chunk=ActionChunk('preview', (preview_step,),1,profile=local.profile,motion=motion,capabilities=local.supported,start_ms=now,available_at_ms=now)
             executor.submit(chunk);executor.advance(now+50)
             uv = local.cursor_uv if cursor is None else (cursor[0] / max(1, local.width-1), cursor[1] / max(1, local.height-1))
             local=executor.snapshot(cursor_uv=uv,cursor_visible=local.cursor_visible,cursor_position_valid=local.cursor_position_valid,width=local.width,height=local.height,cursor_kind='predicted',last_executed=(executed.dx,executed.dy,executed.wheel_y))
@@ -1619,7 +1614,7 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
             prediction=self.action(out['readout_memory'],[forecast_state],[HStep(**vars(executed))],hand,use_cuda_graph=self.core.use_cuda_graph)
             hand=prediction['state']
         return rows,states,tuple(steps)
-    def loss(self,sample):
+    def loss(self,sample,*,actor_score=False,score_only=False):
         if not self.pen_enabled and any(any(m) for m in sample.get('pen_label_mask',())):raise ValueError('pen labels require pen_enabled policy')
         caps=sample.get('training_capabilities')
         if not isinstance(caps,tuple) or len(caps)!=112 or any(type(v) is not bool for v in caps):raise ValueError('explicit training capabilities required')
@@ -1633,7 +1628,13 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
         targets=sample['target_steps']
         count = min(self.horizon, len(targets))
         first = min(count, max(self.first_action_index, sample.get('first_executable_action', 0)))
-        rows, states, _ = self._forecast(HState(**vars(rollout_state)), count, start_index=first)
+        rows, states, _ = self._forecast(HState(**vars(rollout_state)), min(first+1,count) if score_only else count, start_index=first)
+        if actor_score or score_only:
+            from .rl_finetune import first_action_log_score
+            if not rows:raise ValueError('RL requires a valid first executable action label')
+            logp=first_action_log_score(rows[0],sample,self.action,index=first,
+                                        held=states[0].held,owned=states[0].owned)
+            if score_only:return dict(actor_log_score=logp)
         active = [(i, row, targets[i], state)
                   for i, (row, state) in enumerate(zip(rows, states, strict=True), first)
                   if sample['action_loss_mask'][i]]
@@ -1684,7 +1685,9 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
                 loss=loss+pen_loss(row,torch.tensor([values],device=dev,dtype=row['pen_logits'].dtype),torch.tensor([sample['pen_label_mask'][i]],device=dev,dtype=torch.bool))
             losses.append(loss)
         loss=torch.stack(losses).mean() if losses else self._last_out['action']['raw_channel_logits'].sum()*0
-        return dict(loss=loss,action_loss=loss,central_hidden=self._last_out['memory'])
+        result=dict(loss=loss,action_loss=loss,central_hidden=self._last_out['memory'])
+        if actor_score:result['actor_log_score']=logp
+        return result
     @torch.no_grad()
     def predict_chunk(self,sample,*,commit_prefix=None,generate_talk=None,defer_talk=False,**kwargs):
         count=self.horizon if commit_prefix is None else commit_prefix
@@ -1717,8 +1720,8 @@ class UnifiedPlatonPolicy(HNetBCPolicy):
                 if not steps:
                     return None
                 count = first + len(steps)
-        steps = tuple(ActionStepV2(str(i), i * 50) for i in range(first)) + steps
-        chunk=ActionChunkV2('platon-'+str(sample['decision_ns']),steps,count,profile=self.input_profile,motion=MotionSpec(**vars(self.motion)),capabilities=sample['state'].supported)
+        steps = tuple(ActionStep(str(i), i * 50) for i in range(first)) + steps
+        chunk=ActionChunk('platon-'+str(sample['decision_ns']),steps,count,profile=self.input_profile,motion=MotionSpec(**vars(self.motion)),capabilities=sample['state'].supported)
         if not self.pen_enabled:return chunk
         from ..device_actions import PenActionChunk
         from ..core.action_devices import PenValues

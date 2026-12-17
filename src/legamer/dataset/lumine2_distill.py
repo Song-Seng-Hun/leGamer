@@ -22,7 +22,11 @@ from ..tools.stt_model_hash import file_sha256_read_session
 import numpy as np
 import pyarrow as pa
 from ..core.atomic_json import write_json_atomic
-from ..core.codec import CHANNELS, MOTION, ActionStep
+from ..core.action import ActionStep, MotionSpec, encode_label
+from ..core.action_registry import ACTION_WIRE_FORMAT, PHYSICAL_CHANNELS as CHANNELS, PHYSICAL_MOUSE_BUTTONS
+
+TEACHER_MOTION = MotionSpec('GAME_RAW_COUNTS', 'raw_count', (256., 256.), 'raw-counts:identity-v1')
+TEACHER_MASK = (True,) * len(CHANNELS)
 from ..core.episode_id import validate_episode_id
 from .aligned_label_cache import load_or_compile
 from .decoded_frame_disk_cache import DecodedFrameDiskCache, DEFAULT_FRAME_DISK_BYTES, FRAME_BLOCK_SIZE
@@ -162,46 +166,23 @@ def _names(values, *, mouse=False):
             raise ValueError('channel name or VK integer required')
         if mouse:name=BUTTONS.get(name,name)
         elif type(name) is int:name=VK.get(name,{1:'LMB',2:'RMB',4:'MMB'}.get(name))
-        if name not in CHANNELS or (mouse and name not in CHANNELS[:3]):raise ValueError('unsupported teacher channel')
+        if name not in CHANNELS or (mouse and name not in PHYSICAL_MOUSE_BUTTONS):raise ValueError('unsupported teacher channel')
         if name in result:raise ValueError('duplicate teacher channel')
         result.append(name)
     return result
 
 
-@lru_cache(maxsize=4)
-def _reachable_motion_totals(codebook, steps):
-    """Reachable sums indexed by the number of ticks remaining."""
-    reachable = [frozenset({0})]
-    for _ in range(steps):
-        reachable.append(frozenset(total + value for total in reachable[-1] for value in codebook))
-    return tuple(reachable)
+def _preserve_wheel_detents(values):
+    """Resample four ticks while preserving the exact total detent count."""
+    if all(-1 <= value <= 1 for value in values):
+        return values
+    from itertools import product
 
-
-def _preserve_counts(values,codebook):
-    """Nearest four codebook values constrained to preserve the exact total counts."""
-    if all(value in codebook for value in values):return list(values)
-    return list(_solve_motion_counts(tuple(values), tuple(codebook)))
-
-
-@lru_cache(maxsize=512)
-def _solve_motion_counts(values, codebook):
-    total=sum(values)
-    if abs(total)>4*max(abs(v) for v in codebook):raise ValueError('total exceeds four-step codebook')
-    reachable = _reachable_motion_totals(codebook, len(values))
-    if total not in reachable[-1]:raise ValueError('motion total not representable at 20Hz')
-    states={0:(0,())}
-    for target, remaining in zip(values, reversed(reachable[:-1])):
-        following={}
-        for accumulated,(cost,path) in states.items():
-            for value in codebook:
-                key = accumulated + value
-                if total - key not in remaining:
-                    continue
-                candidate=(cost+(value-target)**2,path+(value,))
-                if key not in following or candidate<following[key]:following[key]=candidate
-        states=following
-    return states[total][1]
-
+    total = sum(values)
+    if abs(total) > len(values):
+        raise ValueError('wheel total exceeds Action chunk range')
+    candidates = (row for row in product((-1, 0, 1), repeat=len(values)) if sum(row) == total)
+    return min(candidates, key=lambda row: sum((candidate-target)**2 for candidate,target in zip(row,values,strict=True)))
 
 def parse_lumine2_response(text, *, reasoning_content=None, held_before=None, target_hz=20, chunk_ms=200):
     if target_hz!=20 or chunk_ms!=200:raise ValueError('only 20Hz / 200ms action chunks supported')
@@ -220,8 +201,8 @@ def parse_lumine2_response(text, *, reasoning_content=None, held_before=None, ta
     except json.JSONDecodeError as exc:raise ValueError('invalid action JSON') from exc
     rows=data.get('steps') if isinstance(data,dict) else data
     if not isinstance(rows,list) or len(rows) not in (4,6):raise ValueError('expected 4 or 6 action steps')
-    held=list(held_before if held_before is not None else (False,)*63)
-    if len(held)!=63 or any(type(x) is not bool for x in held):raise ValueError('63 held booleans required')
+    held=list(held_before if held_before is not None else (False,)*len(CHANNELS))
+    if len(held)!=len(CHANNELS) or any(type(x) is not bool for x in held):raise ValueError('Action held mask required')
     initial=held.copy();edges=[[[] for _ in CHANNELS] for _ in range(4)]
     dx=[0]*4;dy=[0]*4;wheel=[0]*4
     for i,row in enumerate(rows):
@@ -236,19 +217,20 @@ def parse_lumine2_response(text, *, reasoning_content=None, held_before=None, ta
         transitions=[]
         if 'keys_held' in row:
             snapshot=_names(row['keys_held'])
-            if any(n in CHANNELS[:3] for n in snapshot):raise ValueError('mouse state belongs in mouse_buttons')
-            transitions.extend((name,name in snapshot) for name in CHANNELS[3:])
+            if any(n in PHYSICAL_MOUSE_BUTTONS for n in snapshot):raise ValueError('mouse state belongs in mouse_buttons')
+            transitions.extend((name,name in snapshot) for name in CHANNELS if name not in PHYSICAL_MOUSE_BUTTONS)
         if 'mouse_buttons' in row:
             snapshot=_names(row['mouse_buttons'],mouse=True)
-            transitions.extend((name,name in snapshot) for name in CHANNELS[:3])
+            transitions.extend((name,name in snapshot) for name in PHYSICAL_MOUSE_BUTTONS)
         transitions.extend((name,True) for name in _names(row.get('keys_down',[])))
         transitions.extend((name,False) for name in _names(row.get('keys_up',[])))
         for name,down in transitions:
             index=CHANNELS.index(name)
             if held[index]!=down:edges[bucket][index].append(down);held[index]=down
-    wheel=_preserve_counts(wheel,(-1,0,1))
-    xs=[MOTION.quantize(v) for v in _preserve_counts(dx,MOTION.values)]
-    ys=[MOTION.quantize(v) for v in _preserve_counts(dy,MOTION.values)];steps=[];state=initial.copy()
+    wheel=_preserve_wheel_detents(wheel)
+    if any(abs(value) > limit for values, limit in zip((dx, dy), TEACHER_MOTION.axis_range) for value in values):
+        raise ValueError('teacher raw motion exceeds a 50ms tick limit')
+    steps=[];state=initial.copy()
     for i in range(4):
         commands=[]
         for j,sequence in enumerate(edges[i]):
@@ -262,7 +244,7 @@ def parse_lumine2_response(text, *, reasoning_content=None, held_before=None, ta
         taps=[CHANNELS[j] for j,c in enumerate(commands) if c==3]
         if len(taps)>1 and any(n in ('LShift','RShift','LCtrl','RCtrl','LAlt','RAlt') for n in taps):
             raise ValueError('ambiguous modifier tap chord')
-        steps.append(ActionStep(str(i),i*50,xs[i],ys[i],tuple(commands),wheel[i]))
+        steps.append(ActionStep(str(i),i*50,dx[i],dy[i],tuple(commands),wheel[i]))
     return dict(thinking_text=thinking,steps=tuple(steps),held_after=tuple(held),source_hz=len(rows)*5)
 
 
@@ -349,7 +331,7 @@ class _DistillSegment(_VideoSegment):
             provenance=dict(provenance,teacher_model=config.teacher_model,teacher_license=config.teacher_license,
                             ack_teacher_license=True,initial_state_assumption='released-if-source-unknown'),
             info_updates=dict(format='legamer-distill-v1',dataset_id='lumine2-distill',source_kind='lumine2_distill_'+mode,
-                              schema_version='0.4',supervised_input_enabled=True,labeler_version='lumine2-distill-v1'))
+                              supervised_input_enabled=True,labeler_version='lumine2-teacher-action'))
         self.meta=replace(self.meta,dataset_id='lumine2-distill',task_id='lumine2-distill')
         self.mode=mode;self.labels=[];self.thoughts=[];self.trace=[]
 
@@ -362,14 +344,14 @@ class _DistillSegment(_VideoSegment):
         tick=len(self.labels)
         step=replace(step,step_id=str(tick),offset_ms=tick*50)
         self.labels.append(dict(tick_index=tick,decision_ns=tick*TICK,held_before=list(held),input_state_known=valid,
-                               supported=[True]*63,input_epoch=epoch,loss_mask=valid,unsupported_reason=reason,
-                               action_json=json.dumps(asdict(step)) if valid else None))
+                               supported=list(TEACHER_MASK),input_epoch=epoch,loss_mask=valid,unsupported_reason=reason,
+                               action_json=encode_label(step,motion=TEACHER_MOTION,observed_label_mask=TEACHER_MASK) if valid else None))
 
     def _signals(self):
-        rows=self.labels+[dict(tick_index=len(self.labels),decision_ns=len(self.labels)*TICK,held_before=[False]*63,
-                              input_state_known=False,supported=[True]*63,input_epoch=-1,loss_mask=False,
+        rows=self.labels+[dict(tick_index=len(self.labels),decision_ns=len(self.labels)*TICK,held_before=[False]*len(CHANNELS),
+                              input_state_known=False,supported=list(TEACHER_MASK),input_epoch=-1,loss_mask=False,
                               unsupported_reason='terminal_boundary',action_json=None)]
-        for row in rows:row.update(episode_id=self.episode_id,labeler_version='lumine2-distill-v1',raw_begin=0,raw_stop=0,
+        for row in rows:row.update(episode_id=self.episode_id,action_format=ACTION_WIRE_FORMAT,labeler_version='lumine2-teacher-action',raw_begin=0,raw_stop=0,
                                   frame_id=self.frames[row['tick_index']]['frame_id'])
         return rows
 
@@ -683,7 +665,7 @@ def _offline(source,output,teacher,config,mode,windows_for,limit,reuse_video_fro
                     private=Path(temporary).resolve();segment=None
                     frames=_window_ticks(replay,start,end,indexed=mode=='dagger',
                                          frame_disk=cached_disk,ready_times=ready_times)
-                    held=[False]*63;chunk=None;epoch=-1
+                    held=[False]*len(CHANNELS);chunk=None;epoch=-1
                     try:
                         for tick,image,observed_goal in frames:
                             local=tick-start
@@ -824,7 +806,7 @@ def distill_bootstrap_rollout(env,output_game_root,teacher,*,config,episodes=1,m
     for episode_index in range(episodes):
         with TemporaryDirectory(prefix='.'+output.name+'-distill-',dir=output.parent) as temporary:
             image=env.reset();segment=_DistillSegment(Path(temporary).resolve(),image,'bootstrap',config,dict(episode_index=episode_index),exe)
-            held=[False]*63;total=0.;done=False;failed=False
+            held=[False]*len(CHANNELS);total=0.;done=False;failed=False
             try:
                 segment.append_image(image,config.goal_text)
                 for chunk_index in range(max_chunks):

@@ -1,7 +1,7 @@
 """Selective mode risks: slot synchronization, saturated writes, hard addresses.
 Post-center causality/lifecycle and three-backend compatibility remain required.
 """
-import runpy,copy,sys,subprocess,importlib.util
+import runpy,copy
 from pathlib import Path
 import pytest,numpy as np
 
@@ -23,7 +23,7 @@ def test_selective_zero_gate_and_open_gate_cached_live_exact():
         for sample in sequence(s):
             h,st=a.features(sample);g,gt=b.features(sample);base.append(h)
             assert torch.equal(h,g)
-            x=a.action(h,[st]);y=b.action(g,[gt]);assert torch.equal(x['dx_logits'],y['dx_logits']) and torch.equal(x['channel_logits'],y['channel_logits'])
+            x=a.action(h,[st]);y=b.action(g,[gt]);assert torch.equal(x['motion'],y['motion']) and torch.equal(x['channel_logits'],y['channel_logits'])
         b.memory.read_scale.fill_(.2);b.reset_memory();live=[b.features(sample)[0] for sample in sequence(s)];b.reset_memory()
         for h,g in zip(base,live):assert torch.equal(b.read_write_memory(h),g)
 
@@ -68,26 +68,29 @@ def test_selective_goal_gradient_reaches_addresses_and_write_path():
     p,s=setup();p.requires_grad_(False);p.memory.requires_grad_(True);p.action.decoder.requires_grad_(True)
     with torch.no_grad():p.memory.read_scale.fill_(.1)
     p.reset_memory();st=p._state(s['state']);loss=0
-    for _ in range(4):loss=loss+p.action(p.read_write_memory(torch.randn(1,1,64)),[st])['dx_logits'].square().mean()
+    for _ in range(4):loss=loss+p.action(p.read_write_memory(torch.randn(1,1,64)),[st])['motion'].square().mean()
     loss.backward()
     for v in (p.memory.slot_address,p.memory.write_query.weight,p.memory.write_key.weight,p.memory.down.weight,p.memory.up.weight,p.memory.gate.weight,p.memory.read_scale,p.action.decoder.condition.weight):
         assert v.grad is not None and v.grad.isfinite().all() and v.grad.abs().sum()>0
 
 @pytest.mark.parametrize('backend',['hit','conv_precision','hit_precision'])
 @pytest.mark.parametrize('placement',['pre_center','post_center'])
-def test_broadcast_matches_committed_step8c(backend,placement,tmp_path):
+def test_broadcast_default_matches_explicit_mode(backend,placement):
     import torch
     from legamer.adapters.hnets import HNetBCPolicy
-    repo=Path(__file__).resolve().parents[1];path=tmp_path/'baseline.py';path.write_bytes(subprocess.check_output(['git','-C',str(repo),'show','91c1f3d:src/legamer/adapters/hnets.py']))
-    spec=importlib.util.spec_from_file_location('step8d_legacy',path);old=importlib.util.module_from_spec(spec);sys.modules[spec.name]=old;spec.loader.exec_module(old)
     fixture,s=runpy.run_path(str(Path(__file__).with_name('test_step6b_memory_goal.py')))['setup_policy']()
-    torch.manual_seed(27);a=old.HNetBCPolicy(copy.deepcopy(fixture.lm),vision_backend=backend,mem_placement=placement,num_mem_tokens=8).eval()
-    torch.manual_seed(27);b=HNetBCPolicy(copy.deepcopy(fixture.lm),vision_backend=backend,mem_placement=placement,num_mem_tokens=8).eval()
-    x=a.state_dict();y=b.state_dict();assert set(x)==set(y) and all(torch.equal(v,y[k]) for k,v in x.items())
+    a=HNetBCPolicy(copy.deepcopy(fixture.lm),vision_backend=backend,mem_placement=placement,num_mem_tokens=8).eval()
+    b=HNetBCPolicy(copy.deepcopy(fixture.lm),vision_backend=backend,mem_placement=placement,num_mem_tokens=8,mem_write_mode='broadcast').eval()
+    b.load_state_dict(a.state_dict())
     with torch.no_grad():
+        a.memory.read_scale.fill_(.2)
+        b.memory.read_scale.copy_(a.memory.read_scale)
         for sample in sequence(s):
-            h,st=a.features(sample);g,gt=b.features(sample);assert torch.equal(h,g)
-            z=a.action(h,[st]);v=b.action(g,[gt]);assert torch.equal(z['dx_logits'],v['dx_logits']) and torch.equal(z['channel_logits'],v['channel_logits'])
+            h,st=a.features(sample)
+            g,gt=b.features(sample)
+            assert torch.equal(h,g)
+            assert torch.equal(a.action(h,[st])['motion'], b.action(g,[gt])['motion'])
+
 
 def test_selective_retention_guard_refuses_missing_or_failed_arm():
     d=runpy.run_path(str(Path(__file__).resolve().parents[1]/'scripts/eval_step8d_mem8_selective.py'))

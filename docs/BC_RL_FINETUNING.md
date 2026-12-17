@@ -1,12 +1,12 @@
 # BC-initialized policy fine-tuning
 
-Step9E trains a small **game specialist** with its own discrete action space, then translates demonstrations to PC inputs. Step9H collects/scores data and updates through **quality-filtered weighted BC**. Step9I starts from a BC-trained **main HNetBCPolicy** and uses signed reward advantages plus a BC reference proximity constraint. The main policy keeps own `hit_learned` vision; no external judge becomes policy vision.
+This offline fine-tuner starts from a BC-trained keyboard/mouse policy, uses signed reward advantages and anchors updates to the BC reference. It retains the own HiT encoder recorded in the checkpoint.
 
 ## Default offline route: AWR
 ```powershell
 python -I -B scripts/rl_finetune_bc.py --mode awr --data-root E:\datasets\game --lm-checkpoint E:\frozen-lm.pt --bc-checkpoint E:\bc-policy.pt --out-dir E:\runs\rl-01 --steps 8 --kl-coef .1 --max-kl .1
 ```
-`--lm-checkpoint` supplies the single frozen LM read-only; `--bc-checkpoint` supplies **learned policy weights only** (no `lm.*`). The loader refuses a different key contract. Default policy configuration is ownHiT/horizon4/MEM0; `--num-mem-tokens` supports another slot count, while other architecture changes should construct the matching policy through the Python API. This does not migrate incompatible checkpoints or silently choose another architecture. Output paths must be fresh/empty. Local code never overwrites the protected frozen checkpoint.
+The frozen LM is loaded read-only. The BC input and RL output use the same legamer-policy-v2 envelope, which stores learned weights, architecture, motion profile and training capabilities. Use a fresh output directory.
 
 `finetune_bc_policy_rl(policy,data_root,out_dir=...,mode='awr',steps=8,...)` reads supervised train-split PC ticks and optional feedback sidecars. Quality filtering is deliberately **OFF** here: negative-advantage actions must remain available to AWR downweighting/PPO's signed objective. `--use-voice-goals` resolves the existing goal timeline before condition formatting. Condition dropout is fixed0 for consistent old/reference/current scores. Each sampled window resets recurrent memory, following the existing stateless BC training convention; this is not persistent-memory trajectory optimization.
 
@@ -15,9 +15,9 @@ Feedback windows are inclusive like Step9F. `episode_summary` with window0 appli
 AWR uses `clip(exp(advantage/beta),min_weight=.05,max_weight=3) * weighted_BC_action_loss`. Negative advantage downweights rather than removes the action. `beta` controls contrast. Reconstruction (default.05) preserves the existing ownHiT training-only U-Net loss and is added separately. No critic/value model is constructed. Without reward differences AWR reduces to BC plus proximity/reconstruction; it is not evidence of RL improvement.
 
 ## Actor score and ppo_clip limits
-The existing BC `action_loss` averages and weights factor losses; its negative is **not** an exact joint log probability. This implementation instead scores the first executable-prefix label from supported **dx,dy,wheel,channel** categorical heads and the feasible text-commit Bernoulli gate. Physical factors are conditional on no text commit. Unsupported KEEP channels do not contribute; impossible labels raise an error.
+The Action actor scores the first executable slot using the target motion anchor, a fixed unit Gaussian over the cell-normalized continuous residual, the wheel category and the observed, deployment-supported keyboard/mouse categories. Foreign releases are excluded. Haru includes the no-text gate when available. Text injection and pen labels are outside the offline RL actor contract.
 
-This is a head-factor probability score **before** modifier/chord execution repair. It does not include a text payload generator or the probability of the final projected OS program. We optimize the same first-step prefix that `HNetBCPolicy.predict` exposes. It must not be presented as full-action-distribution PPO.
+The score is evaluated before action projection. It defines an offline PPO-style surrogate and a sample proximity measure to the BC reference.
 
 `--mode ppo_clip` freezes `old_logp` for the selected finite iteration's unique windows **before any update**. The clipped surrogate uses `ratio=exp(clamp(new_logp-old_logp,-10,10))` and `-min(ratio*A,clip(ratio,1-eps,1+eps)*A)`. Old scores are not recomputed after each optimizer step. Offline demonstrations/teacher rollouts are not necessarily on-policy samples; this mode is an **experimental offline clipped actor-score surrogate**, not a claim of on-policy PPO guarantees. AWR is the default for offline data. Actual on-policy exploration and matching sampled executable action probabilities remain future work.
 
@@ -48,7 +48,7 @@ LM is frozen/eval throughout; trainable gradients are clipped, nonfinite losses/
 ```powershell
 python -I -B scripts/rl_finetune_bc.py --demo-synthetic --mode ppo_clip --out-dir E:\runs\rl-demo --steps 2
 ```
-The demo creates one tiny ownHiT policy/LM, warms it up with one BC update, then reuses that same object for collect→score→RL update. It uses a scripted synthetic teacher and visible test indicator from Step9H; this is plumbing, not proof of learned rollout quality. It keeps a sibling `<out-dir>.bc-source` dataset and requires both paths fresh.
+The demo creates a small own-HiT policy, warms it up with one BC update, then reuses it for collect, score and RL update. Scripted inputs and a visible indicator exercise the pipeline.
 
 `run_rl_finetune_round(policy,round_dir=...,rollout_fn=...,grade_fn=...,mode=...,steps=...)` reuses Step9H's ownership discipline: synchronous eval/no_grad collection; gradients/state reset and policy CPU offload; score constructs/closes its judge; policy returns to original device; RL update writes learned `rl_policy.pt` and atomic `rl_summary.json` under `update/`, with the root summary including collection/scoring counts. `OfflineGradePhase` owns built-in judge lifecycle. Opaque callbacks must close their game/executor and not capture preloaded GPU judges; hidden external references cannot be audited by this function. No unattended game/OS control loop is added.
 

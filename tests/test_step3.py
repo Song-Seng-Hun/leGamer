@@ -62,6 +62,24 @@ def test_privacy_gate_and_post_capture_race(tmp_path):
     assert observer.resets>=4
 
 
+def test_v2_screen_only_records_without_supervising_actions(tmp_path):
+    clock = FakeClock()
+    backend = FakeBackend(clock)
+    with CaptureSession(tmp_path, 123, backend=backend, clock=clock, action_format='action-v2') as capture:
+        for _ in range(3):
+            assert capture.poll()
+            clock.t += 50_000_000
+    info = json.loads((tmp_path / 'meta' / 'info.json').read_text(encoding='utf-8'))
+    assert info['action_format'] == 'action-v2'
+    replay = ReplayEnv(tmp_path, list_episodes(tmp_path)[0])
+    assert not replay.raw and replay.validate()['frame_count'] == 3
+    dataset = LeGamerWindowDataset(tmp_path, split='train', action_format='action-v2')
+    for sample in dataset:
+        assert len(sample['state'].held) == 112
+        assert not any(sample['state'].supported)
+        assert not sample['action_loss_mask'].any()
+
+
 def test_clock_geometry_drop_and_dataset_bridge(tmp_path):
     c=FakeClock();b=FakeBackend(c)
     with CaptureSession(tmp_path,123,backend=b,clock=c,segment_max_frames=2) as s:

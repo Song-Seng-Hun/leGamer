@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.nn import functional as F
-REPO=Path(r'E:\dev\leGamer');sys.path.insert(0,str(REPO/'scripts'))
+REPO=Path(__file__).resolve().parents[1];sys.path.insert(0,str(REPO/'scripts'))
 import train_step9b3_unet_e2e as t
 import train_step9b3_live_confirm as previous
 ROOT=Path(r'E:\dev\ml_proj\runs\legamer_step9b4_retention_complete')

@@ -6,9 +6,9 @@ import pytest
 from legamer.exec import spline
 from legamer.exec.controller import IntentBinding,SafeExecutionController
 from legamer.exec.driver import RecordingFakeDriver,RecordingRelativeDriver,client_to_absolute
-from legamer.core.action_v2 import ActionStateV2,ActionStepV2,ActionChunkV2,MotionSpec,quantize_motion,TRUE112
+from legamer.core.action import ActionState,ActionStep,ActionChunk,MotionSpec,quantize_motion,TRUE112
 from test_step4 import Backend,Clock
-from test_action_v2_execution import cmds,chunk
+from test_action_execution import cmds,chunk
 
 
 def test_lazy_import_and_built_abi_version():
@@ -60,7 +60,7 @@ def test_planner_rejects_invalid_arguments(kw):
 def make_controller(game=False,mode='pchip'):
     b=Backend();clock=Clock();clock.ms=0;driver=RecordingRelativeDriver() if game else RecordingFakeDriver(action_format='action-v2')
     motion=MotionSpec('GAME_RAW_COUNTS','raw_count',coordinate_transform_id='raw-counts:test') if game else MotionSpec()
-    state=ActionStateV2(cursor_uv=(80/319,60/239),cursor_position_valid=not game,supported=TRUE112,profile=motion.profile)
+    state=ActionState(cursor_uv=(80/319,60/239),cursor_position_valid=not game,supported=TRUE112,profile=motion.profile)
     binding=IntentBinding(123,42,b.state.geometry,'f0',1000,profile=motion.profile,action_format='action-v2',coordinate_transform_id=motion.coordinate_transform_id)
     ctl=SafeExecutionController(binding,backend=b,clock=clock,driver=driver,state=state,motion_interp=mode)
     return ctl,b,clock,driver,motion
@@ -72,7 +72,7 @@ def test_multistep_continuity_and_carry_commit(game,python_only,monkeypatch):
     if python_only:monkeypatch.setenv('LEGAMER_NO_RUST_RT','1')
     c,b,t,d,m=make_controller(game)
     try:
-        assert c.submit(chunk(m,ActionStepV2('0',0,17.3,5.6),ActionStepV2('1',50,4.4,9.2)))
+        assert c.submit(chunk(m,ActionStep('0',0,17.3,5.6),ActionStep('1',50,4.4,9.2)))
         assert c.tick();t.ms=50;assert c.tick()
         assert c._last_motion_delta==(4.4,9.2)
         assert c.carry==pytest.approx((-.3,-.2))
@@ -87,7 +87,7 @@ def test_multistep_continuity_and_carry_commit(game,python_only,monkeypatch):
 def test_midcurve_abort_preserves_partial_receipt_and_releases_owned(reason,game):
     c,b,t,d,m=make_controller(game)
     try:
-        assert c.submit(chunk(m,ActionStepV2('hold',0,commands=cmds('LMB',1)),ActionStepV2('curve',50,90.3,20.2)))
+        assert c.submit(chunk(m,ActionStep('hold',0,commands=cmds('LMB',1)),ActionStep('curve',50,90.3,20.2)))
         assert c.tick() and 'LMB' in d.owned;t.ms=50
         original=d.move_relative if game else d.move_client;count=[0]
         def move(*a):
@@ -108,7 +108,7 @@ def test_midcurve_abort_preserves_partial_receipt_and_releases_owned(reason,game
 
 def test_default_off_retains_single_move_and_stop_event_atomic_hook():
     c,b,t,d,m=make_controller(mode='off')
-    try:assert c.submit(chunk(m,ActionStepV2('one',0,11.,3.))) and c.tick();assert len(d.calls)==1 and d.calls[0]['x']==91
+    try:assert c.submit(chunk(m,ActionStep('one',0,11.,3.))) and c.tick();assert len(d.calls)==1 and d.calls[0]['x']==91
     finally:c.close()
     event=spline.AbortEvent();lib=spline._load_native();flag=C.c_int32()
     event.bind_native(lambda:lib.legamer_rt_request_stop(C.byref(flag)));event.set();assert flag.value==1;event.bind_native(None)
@@ -135,7 +135,7 @@ def test_pause_resets_previous_tangent_and_delayed_tap_keeps_physical_pulse(monk
     def plan(*a,**kw):seen.append(kw.get('prev_d'));return original(*a,**kw)
     monkeypatch.setattr(spline,'plan_substeps',plan)
     try:
-        assert c.submit(chunk(m,ActionStepV2('move',0,10.),ActionStepV2('pause',50),ActionStepV2('after',100,10.)))
+        assert c.submit(chunk(m,ActionStep('move',0,10.),ActionStep('pause',50),ActionStep('after',100,10.)))
         assert c.tick();t.ms=50;assert c.tick() and c._last_motion_delta==(0.,0.)
         t.ms=100;assert c.tick() and seen[-1]==(0.,0.)
     finally:c.close()
@@ -143,7 +143,7 @@ def test_pause_resets_previous_tangent_and_delayed_tap_keeps_physical_pulse(monk
     def delayed(*a):row=move(*a);t.ms=50;return row
     d.move_client=delayed
     try:
-        assert c.submit(chunk(m,ActionStepV2('tap',0,50.,commands=cmds('LMB',3)))) and c.tick()
+        assert c.submit(chunk(m,ActionStep('tap',0,50.,commands=cmds('LMB',3)))) and c.tick()
         assert t.ms==50 and 'LMB' in d.owned
         expiry=t.ms+c.core.pulse_ms
         t.ms=expiry-1;assert c.tick() and 'LMB' in d.owned
@@ -162,7 +162,7 @@ def test_native_route_progress_and_abort_receipts_with_stub_only(monkeypatch,sta
         return dict(status=status,executed=n,cursor=tuple(kw['cursor'][i]+sum(x[i] for x in deltas[:n]) for i in range(2)))
     monkeypatch.setattr(spline,'execute_win32_substeps',execute)
     try:
-        assert c.submit(chunk(m,ActionStepV2('native',0,40.3,20.2)))
+        assert c.submit(chunk(m,ActionStep('native',0,40.3,20.2)))
         ok=c.tick();assert seen and seen[0]['armed'] and seen[0]['stop_event'] is c.stop_event
         assert ok==(status==0)
         rows=[x for r in c.ledger.rows for x in r['driver_calls'] if x.get('backend')=='rust'];assert rows
@@ -177,8 +177,8 @@ def test_noncontiguous_chunk_does_not_reuse_old_motion_tangent(monkeypatch):
     def plan(*a,**kw):seen.append(kw['prev_d']);return original(*a,**kw)
     monkeypatch.setattr(spline,'plan_substeps',plan)
     try:
-        assert c.submit(chunk(m,ActionStepV2('first',0,10.))) and c.tick()
-        t.ms=200;assert c.submit(chunk(m,ActionStepV2('later',0,10.),start=200,name='later')) and c.tick()
+        assert c.submit(chunk(m,ActionStep('first',0,10.))) and c.tick()
+        t.ms=200;assert c.submit(chunk(m,ActionStep('later',0,10.),start=200,name='later')) and c.tick()
         assert seen[-1]==(0.,0.)
     finally:c.close()
 

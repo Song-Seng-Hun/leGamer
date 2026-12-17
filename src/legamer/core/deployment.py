@@ -1,20 +1,21 @@
 """Versioned v2 deployment recipe. No Torch, native APIs or authority inference."""
+from legamer.core.action_registry import ACTION_WIRE_FORMAT
 from dataclasses import dataclass,field,fields,asdict
-from .action_v2 import MotionSpec,motion_config_dict,motion_config_kwargs,state_from_dict
-from .action_registry import CHANNELS_V2,CHANNEL_TABLE_ID,CHANNEL_TABLE_HASH
+from .action import MotionSpec,motion_config_dict,motion_config_kwargs,state_from_dict
+from .action_registry import PHYSICAL_CHANNELS,CHANNEL_TABLE_ID,CHANNEL_TABLE_HASH
 from .codec import SCAN_CODES
-from .native_channels import CAPABILITIES_V2
+from .native_channels import PHYSICAL_CAPABILITIES
 from .schema import ns
 from .vision_geometry import CANVAS_HW,LEGACY_SQUARE_HW,RECIPE
 
-NATIVE_UI_CAPABILITIES=CAPABILITIES_V2
+NATIVE_UI_CAPABILITIES=PHYSICAL_CAPABILITIES
 LEGACY_SPATIAL_RECIPE='full-target-bilinear-square-v1'
 SOURCE_TAG = {'self': '[SELF]', 'sys2': '[SYS2]', 'user': '[USER]'}
 
 @dataclass(frozen=True)
 class DeploymentContract:
     version:str='legamer-deployment-v1'
-    action_format:str='action-v2'
+    action_format:str=ACTION_WIRE_FORMAT
     action_profile:str='ui_client_px'
     motion:MotionSpec=field(default_factory=MotionSpec)
     channel_table_id:str=CHANNEL_TABLE_ID
@@ -35,7 +36,7 @@ class DeploymentContract:
         if self.spatial_recipe is None:
             recipe = LEGACY_SPATIAL_RECIPE if self.frame_size == LEGACY_SQUARE_HW else RECIPE
             object.__setattr__(self, 'spatial_recipe', recipe)
-        if self.version!='legamer-deployment-v1' or self.action_format!='action-v2' or not isinstance(self.motion,MotionSpec) or self.motion.profile!=self.action_profile:raise ValueError('deployment format/profile/MotionSpec mismatch')
+        if self.version!='legamer-deployment-v1' or self.action_format!=ACTION_WIRE_FORMAT or not isinstance(self.motion,MotionSpec) or self.motion.profile!=self.action_profile:raise ValueError('deployment format/profile/MotionSpec mismatch')
         if (self.channel_table_id,self.channel_table_hash)!=(CHANNEL_TABLE_ID,CHANNEL_TABLE_HASH):raise ValueError('deployment registry mismatch')
         if not isinstance(self.capability_limits,tuple) or len(self.capability_limits)!=112 or any(type(x) is not bool for x in self.capability_limits):raise ValueError('deployment capability limits require112 booleans')
         views={'window_client':'window-client-full-v1','monitor':'monitor-full-v1'}
@@ -62,7 +63,7 @@ class DeploymentContract:
         values=dict(binding)
         axes=values.setdefault('axis_range',self.motion.axis_range)
         transform=values.setdefault('coordinate_transform_id',self.motion.coordinate_transform_id)
-        if (values.get('action_format','action-v1')!=self.action_format
+        if (values.get('action_format',ACTION_WIRE_FORMAT)!=self.action_format
                 or values.get('profile','ui_client_px')!=self.action_profile
                 or not isinstance(axes,(tuple,list)) or tuple(axes)!=self.motion.axis_range
                 or transform!=self.motion.coordinate_transform_id):
@@ -109,13 +110,13 @@ class ActuatorSnapshot:
         ns(self.sampled_ns)
         if type(self.valid) is not bool:raise ValueError('state validity must be explicit bool')
         if self.committed_step is not None:
-            from .action_v2 import ActionStepV2
-            if type(self.committed_step) is not ActionStepV2 or getattr(self.state,'action_format','action-v1')!='action-v2':raise ValueError('confirmed microstep requires typed v2 state')
+            from .action import ActionStep
+            if type(self.committed_step) is not ActionStep or getattr(self.state,'action_format',None)!=ACTION_WIRE_FORMAT:raise ValueError('confirmed microstep requires Action state')
         if self.motion_carry is not None and (
-                getattr(self.state, 'action_format', 'action-v1') != 'action-v2'
+                getattr(self.state, 'action_format', None) != ACTION_WIRE_FORMAT
                 or type(self.motion_carry) is not tuple or len(self.motion_carry) != 2
                 or any(type(value) not in (int, float) or not -.5 <= value <= .5 for value in self.motion_carry)):
-            raise ValueError('invalid action-v2 motion carry')
+            raise ValueError('invalid Action motion carry')
     def to_dict(self):
         value=dict(state=asdict(self.state),sampled_ns=self.sampled_ns,state_valid=self.valid)
         if self.motion_carry is not None:value['motion_carry']=self.motion_carry
@@ -127,11 +128,11 @@ class ActuatorSnapshot:
             raise ValueError('timestamped typed actuator snapshot required')
         step=value.get('committed_step')
         if step is not None:
-            from .action_v2 import ActionStepV2
-            step=dict(step);step['commands']=tuple(step['commands']);step=ActionStepV2(**step)
+            from .action import ActionStep
+            step=dict(step);step['commands']=tuple(step['commands']);step=ActionStep(**step)
         carry = value.get('motion_carry')
         if carry is not None:
             if not isinstance(carry, (list, tuple)):
-                raise ValueError('invalid action-v2 motion carry')
+                raise ValueError('invalid Action motion carry')
             carry = tuple(carry)
         return cls(state_from_dict(value['state']),value['sampled_ns'],value['state_valid'],step,carry)

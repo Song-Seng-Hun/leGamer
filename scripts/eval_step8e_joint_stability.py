@@ -8,6 +8,7 @@ REPO=Path(__file__).resolve().parents[1];sys.path[:0]=[str(REPO/'src'),str(REPO/
 os.environ.setdefault('LEGAMER_HNETS_SOURCE',r'E:\dev\H-nets')
 from legamer.adapters.hnets import HNetBCPolicy
 import eval_step8d_mem8_selective as base
+from eval_memory_ablation import first_action_loss
 ab=base.ab;gate=base.gate;CACHE=base.CACHE;WARM=base.WARM;ARMS=base.ARMS
 train_memory=base.base.train_memory;require_retention=base.require_retention
 ROOT=Path(r'E:\dev\ml_proj\runs\legamer_step8e_joint_stability')
@@ -44,10 +45,10 @@ def set_learning_rates(opt,step,steps):
     for group in opt.param_groups:
         start,end=(2e-4,5e-5) if group['name']=='decoder' else (1e-3,2e-4)
         group['lr']=end+(start-end)*factor
-def row_losses(z,t,goal):
-    loss=(F.cross_entropy(z['dx_logits'][:,0].float(),t[:,0],reduction='none')+F.cross_entropy(z['dy_logits'][:,0].float(),t[:,1],reduction='none'))/2+4*F.cross_entropy(z['channel_logits'][:,0,0].float(),t[:,2],reduction='none')
-    if not goal:loss=loss+.25*F.cross_entropy(z['wheel_logits'][:,0].float(),torch.ones(t.size(0),device=t.device,dtype=torch.long),reduction='none')+.1*F.binary_cross_entropy_with_logits(z['text_commit_gate'][:,0].float(),torch.zeros(t.size(0),device=t.device),reduction='none')
-    return loss
+def row_losses(action, hidden, states, targets):
+    return torch.stack([first_action_loss(action, row[None], [state], target[None])
+                        for row,state,target in zip(hidden,states,targets,strict=True)])
+
 def sequence_loss(p,items,goal):
     """Mean episode loss. No optimizer/zero_grad; C state rows never mix."""
     device=next(p.parameters()).device;count=len(items)
@@ -57,7 +58,7 @@ def sequence_loss(p,items,goal):
         for episode,stateless in items:
             rows.extend(episode);weights.extend([(1. if goal or r[3]=='choice' else .25)/(len(episode)*count) for r in episode])
         h=torch.cat([r[0].to(device) for r in rows]);states=[r[1] for r in rows];t=torch.tensor([r[2] for r in rows],device=device)
-        with amp():loss=row_losses(p.action(h,states),t,goal)
+        with amp():loss=row_losses(p.action,h,states,t)
         return (loss*torch.tensor(weights,device=device,dtype=loss.dtype)).sum()
     p.reset_memory();initial=p.memory.reset_state();table=initial.expand(count,-1,-1);losses=[]
     try:
@@ -68,7 +69,7 @@ def sequence_loss(p,items,goal):
             rows=[items[i][0][tick] for i in active];h=torch.cat([r[0].to(device) for r in rows]);states=[r[1] for r in rows];t=torch.tensor([r[2] for r in rows],device=device)
             weights=torch.tensor([(1. if goal or r[3]=='choice' else .25)/(len(items[i][0])*count) for i,r in zip(active,rows)],device=device)
             with amp():
-                hidden=p.read_write_memory(h);z=p.action(hidden,states);loss=row_losses(z,t,goal)
+                hidden=p.read_write_memory(h);loss=row_losses(p.action,hidden,states,t)
             losses.append((loss*weights).sum());table=table.index_copy(0,idx,p.mem_state)
         return torch.stack(losses).sum()
     finally:p.reset_memory()

@@ -92,7 +92,7 @@ class LatencyReplay:
 
     @staticmethod
     def _admit_motion(arrivals, horizon, motion_for_tick):
-        from .action_v2 import quantize_motion
+        from .action import quantize_motion
 
         # The origin cancels in stamp comparisons. History covers observations
         # older than an earlier receipt when actuator delay exceeds model busy time.

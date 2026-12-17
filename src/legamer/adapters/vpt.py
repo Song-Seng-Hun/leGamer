@@ -15,7 +15,10 @@ from inspect import getfile, getsource
 from functools import lru_cache, partial
 import json,os,shutil,sys,math,hashlib
 import numpy as np
-from ..core.codec import ActionStep,MOTION
+from ..core.action import ActionStep, encode_label
+from ..core.action_registry import ACTION_WIRE_FORMAT, PHYSICAL_CHANNELS
+from ..core.action import MotionSpec, motion_config_kwargs
+from ..core.window_labels import action_label_config
 from .checkpoint_io import save_checkpoint_atomic
 from .optimizer_step import optimizer_step
 from ..dataset.decoded_frame_disk_cache import DecodedFrameDiskCache, DEFAULT_FRAME_DISK_BYTES, FRAME_BLOCK_SIZE
@@ -192,8 +195,8 @@ def __getattr__(name):
             if vision_checkpoint is not None:load_vision_checkpoint(self.vision,vision_checkpoint)
             self.vision.requires_grad_(not self.freeze_vision)
             if self.freeze_vision:self.vision.eval()
-            self.head=nn.Sequential(nn.Linear(1602,256),nn.GELU(),nn.Linear(256,33+33+3+63*4))
-            self.register_buffer('command_support',torch.ones(63,dtype=torch.bool))
+            self.head=nn.Sequential(nn.Linear(1602,256),nn.GELU(),nn.Linear(256,4+3+len(PHYSICAL_CHANNELS)*4))
+            self.register_buffer('command_support',torch.ones(len(PHYSICAL_CHANNELS),dtype=torch.bool))
         def train(self,mode=True):
             super().train(mode)
             if self.freeze_vision:self.vision.eval()
@@ -214,7 +217,7 @@ def __getattr__(name):
             dt = torch.full((b,2), .05, **options) if dt_seconds is None else torch.as_tensor(dt_seconds, **options).reshape(b,2)
             if not torch.isfinite(dt).all() or (dt<=0).any():raise ValueError('positive finite frame deltas required')
             x=torch.cat([pooled.flatten(1),pooled[:,1]-pooled[:,0],pooled[:,2]-pooled[:,1],dt],-1)
-            out=self.head(x);return dict(dx=out[:,:33],dy=out[:,33:66],wheel=out[:,66:69],commands=out[:,69:].reshape(b,63,4))
+            out=self.head(x);return dict(motion=out[:,:2].tanh(),log_scale=out[:,2:4].clamp(-6,1),wheel=out[:,4:7],commands=out[:,7:].reshape(b,len(PHYSICAL_CHANNELS),4))
         def prediction_cache_identity(self):
             if self.training or type(self) is not HiTInverseDynamicsModel:
                 return None
@@ -268,21 +271,18 @@ def __getattr__(name):
                             device, read_frames,
                         )
                         out = self.action_logits(pooled, dt_seconds, input_dtype=torch.float32)
-                    axes = ('dx', 'dy', 'wheel')
-                    best = {key: value[0].float().softmax(-1).max(-1) for key, value in out.items()}
-                    commands = best['commands'].indices.masked_fill(~self.command_support, 0)
-                    command_confidence = best['commands'].values.masked_fill(
-                        ~self.command_support, float('inf')
-                    ).amin()
-                    axis_codes = torch.stack([best[key].indices for key in axes])
-                    confidences = torch.stack([*(best[key].values for key in axes), command_confidence])
-                    # Every action ID is exactly representable in FP32. Keep
-                    # Python's original ordered minimum, including NaN behavior.
-                    packed = torch.cat((axis_codes.float(), commands.float(), confidences)).cpu().tolist()
-                    dx, dy, wheel = map(int, packed[:len(axes)])
-                    confidence = min(packed[-4:])
-                    action = ActionStep('idm', 0, dx=dx, dy=dy, wheel_y=wheel-1,
-                                        commands=tuple(map(int, packed[len(axes):-4])))
+                    wheel = out['wheel'][0].float().softmax(-1).max(-1)
+                    buttons = out['commands'][0].float().softmax(-1).max(-1)
+                    commands = buttons.indices.masked_fill(~self.command_support, 0)
+                    button_confidence = buttons.values.masked_fill(~self.command_support, float('inf')).amin()
+                    # Probability mass within eight physical units of the predicted mean.
+                    motion_confidence = torch.erf(8 / (256 * (2 ** .5) * out['log_scale'][0].float().exp())).amin()
+                    confidence = torch.stack((wheel.values, button_confidence, motion_confidence)).amin()
+                    packed = torch.cat((out['motion'][0].float() * 256, wheel.indices.float().reshape(1),
+                                        commands.float(), confidence.reshape(1))).cpu().tolist()
+                    action = ActionStep('idm', 0, dx=packed[0], dy=packed[1], wheel_y=int(packed[2])-1,
+                                        commands=tuple(map(int, packed[3:-1])))
+                    confidence = packed[-1]
                     return action,confidence
             finally:self.train(was)
     globals()[name]=HiTInverseDynamicsModel
@@ -357,7 +357,7 @@ class IDMTrainer:
             raise ValueError('IDM feature and RGB frame caches require distinct paths')
         cls=__getattr__('HiTInverseDynamicsModel') if 'HiTInverseDynamicsModel' not in globals() else globals()['HiTInverseDynamicsModel']
         self.model=cls(dim,vision_checkpoint=vision_checkpoint,freeze_vision=freeze_vision).to(device)
-        self.device=torch.device(device);self.rng=np.random.default_rng(seed);self.refs=[];self.datasets={};profiles=set();support=np.zeros(63,bool)
+        self.device=torch.device(device);self.rng=np.random.default_rng(seed);self.refs=[];self.datasets={};profiles=set();support=np.zeros(len(PHYSICAL_CHANNELS),bool)
         games = (list(_discover_games(data_root)) if isinstance(data_root, (str, Path)) else
                  ((game, root, None) for game, root in dict(data_root).items()))
         cache=DecodedFrameCache(cache_bytes)
@@ -376,13 +376,13 @@ class IDMTrainer:
 
                 def add_reference(tick, row, action, _active):
                     # Do not self-train IDM on its pseudo labels.
-                    if row['labeler_version'] not in ('raw-v1','window-labeled-v1'):
+                    if row['labeler_version'] not in ('synthetic-action', action_label_config(ds.motion)['version']):
                         return
                     if action.text is not None or action.kind!='STATE':
                         return
                     i = int(frame_at_tick[tick])
                     if i > 0 and triplet_mask[i]:
-                        mask = tuple(row.get('supported',(True,)+(False,)*62))
+                        mask = tuple(row.get('supported',(True,)+(False,)*(len(PHYSICAL_CHANNELS)-1)))
                         support[:] |= np.array(mask)
                         profiles.add(ep['replay'].meta.profile)
                         self.refs.append((game,eid,i,action,mask))
@@ -426,20 +426,23 @@ class IDMTrainer:
                     read_frames, _frame_tensor, reader=_feature_reader,
                 )
                 out = self.model.action_logits(pooled, dt, input_dtype=torch.float32)
-            loss=F.cross_entropy(out['dx'].float(),torch.tensor([target.dx],device=self.device))+F.cross_entropy(out['dy'].float(),torch.tensor([target.dy],device=self.device))
+            desired=torch.tensor([[target.dx / 256, target.dy / 256]],device=self.device,dtype=torch.float32)
+            log_scale=out['log_scale'].float()
+            residual=(out['motion'].float()-desired)*(-log_scale).exp()
+            loss=(.5*residual.square()+log_scale).mean()
             loss+=F.cross_entropy(out['wheel'].float(),torch.tensor([target.wheel_y+1],device=self.device))
             channel_loss=F.cross_entropy(out['commands'].float().reshape(-1,4),torch.tensor(target.commands,device=self.device),reduction='none')
             mask=torch.tensor(support,device=self.device);loss+=(channel_loss*mask).sum()/mask.sum().clamp_min(1)
         return optimizer_step(self.model,self.optimizer,self.scaler,loss,5.)
     def save_checkpoint(self,path):
-        return save_checkpoint_atomic(dict(format='legamer-idm-v1',vision_backend='hit_learned',dim=self.model.dim,
+        return save_checkpoint_atomic(dict(format='legamer-idm-action',vision_backend='hit_learned',dim=self.model.dim,
                                        freeze_vision=self.model.freeze_vision,action_profile=self.model.action_profile,state_dict={k:v.detach().cpu() for k,v in self.model.state_dict().items()}),path)
 
 
 def load_idm_checkpoint(path,*,device='cpu'):
     import torch
     payload=torch.load(path,map_location='cpu',weights_only=True)
-    if payload.get('format')!='legamer-idm-v1' or payload.get('vision_backend')!='hit_learned':raise ValueError('invalid IDM checkpoint')
+    if payload.get('format')!='legamer-idm-action' or payload.get('vision_backend')!='hit_learned':raise ValueError('invalid IDM checkpoint')
     cls=getattr(sys.modules[__name__],'HiTInverseDynamicsModel');model=cls(payload['dim'],freeze_vision=payload['freeze_vision'],action_profile=payload['action_profile'])
     model.load_state_dict(payload['state_dict'],strict=True);return model.to(device).eval()
 
@@ -554,9 +557,11 @@ def _idm_decision_key(decisions, signal_checksum):
 
 
 def _idm_label_rows(idm, replay, signals, min_confidence, *, cache_folder=None, cache_key=None, feature_cache=None):
-    held = [False]*63
+    held = [False]*len(PHYSICAL_CHANNELS)
     pending = deque()
-    support = idm.command_support.detach().cpu().tolist() if hasattr(idm, 'command_support') else [True]*63
+    info = json.loads((replay.root/'meta/info.json').read_text(encoding='utf-8'))
+    motion = MotionSpec(**motion_config_kwargs(info['compiler_config']['motion'], require_axis_range=True))
+    support = idm.command_support.detach().cpu().tolist() if hasattr(idm, 'command_support') else [True]*len(PHYSICAL_CHANNELS)
     def predict():
         return _idm_predictions(idm, replay, signals['decision_ns'], feature_cache)
 
@@ -577,7 +582,7 @@ def _idm_label_rows(idm, replay, signals, min_confidence, *, cache_folder=None, 
                     elif code in (2, 3):
                         held[c] = False
             tick = row['tick_index']
-            row.update(labeler_version='idm-pseudo-v1', loss_mask=False, action_json=None,
+            row.update(labeler_version='idm-action', action_format=ACTION_WIRE_FORMAT, loss_mask=False, action_json=None,
                        confidence=None, label_available_ns=None, supported=support,
                        held_before=held.copy(), input_state_known=False)
             if prediction is not None and prediction[0] == tick:
@@ -587,7 +592,7 @@ def _idm_label_rows(idm, replay, signals, min_confidence, *, cache_folder=None, 
                 if confidence >= min_confidence:
                     action = ActionStep(str(tick), tick*50, action.dx, action.dy, action.commands,
                                         action.wheel_y, action.text, action.kind)
-                    row['action_json'] = json.dumps(asdict(action))
+                    row['action_json'] = encode_label(action, motion=motion, observed_label_mask=tuple(support))
                     row['loss_mask'] = True
                     pending.append((future_ns, action))
                 prediction = next(predictions, None)
@@ -677,7 +682,7 @@ def pseudo_label_dataset(idm,input_root,output_root,*,min_confidence=.75,ffmpeg=
         if target.exists() and any(target.iterdir()):raise ValueError('pseudo output game root must be empty')
         target.mkdir(parents=True,exist_ok=True)
         with _lock(target), file_sha256_read_session() as cached:
-            info=json.loads((root/'meta/info.json').read_text(encoding='utf8'));info['labeler_version']='idm-pseudo-v1';write_json(target/'meta/info.json',info)
+            info=json.loads((root/'meta/info.json').read_text(encoding='utf8'));info['labeler_version']='idm-action';write_json(target/'meta/info.json',info)
             if (root/'meta/tasks.parquet').exists():shutil.copy2(root/'meta/tasks.parquet',target/'meta/tasks.parquet')
             for eid,marker in markers:
                 verified_source = _VerifiedSignalAsset(root, eid, marker)
@@ -745,7 +750,7 @@ def pseudo_label_dataset(idm,input_root,output_root,*,min_confidence=.75,ffmpeg=
                 assets[signal_asset] = label_digest if label_hit_used else digest(label_path)
                 marker = dict(replay.marker)
                 marker['assets_json'] = json.dumps(assets)
-                provenance = dict(labeler_version='idm-pseudo-v1', min_confidence=min_confidence,
+                provenance = dict(labeler_version='idm-action', min_confidence=min_confidence,
                                   accepted=kept, total=total)
                 if isinstance(model_key, str) and len(model_key) == 64 and all(c in '0123456789abcdef' for c in model_key):
                     provenance['model_sha256'] = model_key

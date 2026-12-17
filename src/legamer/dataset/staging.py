@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
+from time import sleep
 from stat import S_ISREG
 from uuid import uuid4
 from hashlib import sha256
@@ -614,9 +615,18 @@ def stage_from_archive(archive_root, staging_root, *, seconds_per_game=3600., ga
                     _copy_episode(game,target,episode,shared_digests=shared_digests,asset_cache=asset_cache,
                                   stream_remote=stream_remote)
         _put_bytes(private,'staging_manifest.json',payload)
-        # Refuse replacement of any existing user directory, including an empty one.
-        if staging.exists():raise FileExistsError(staging)
-        os.replace(private,staging)
+        # Windows can briefly deny the directory rename immediately after writes.
+        # Retry the whole-tree publication without rebuilding or exposing partial data.
+        for delay in (.05, .1, .2, None):
+            if staging.exists():
+                raise FileExistsError(staging)
+            try:
+                os.replace(private, staging)
+                break
+            except PermissionError as error:
+                if delay is None or getattr(error, 'winerror', None) not in (5, 32):
+                    raise
+                sleep(delay)
     return dict(root=str(staging),total_bytes=manifest['total_bytes'],manifest_bytes=len(payload),games=manifest['games'])
 
 

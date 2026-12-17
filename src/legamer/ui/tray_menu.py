@@ -57,7 +57,7 @@ class TrayMenu(QMenu):
         """Show the record key next to the toggle it drives; a key that failed to register shows nothing."""
         self.key_text='' if failed else record_key_name(vk);self.set_state(self.state)
     def set_windows(self,windows,target=None):
-        """Show window choices and the separate full-monitor mode for Action V2."""
+        """Show window choices and the separate full-monitor mode for Action."""
         self.windows.clear();group=QActionGroup(self.windows);group.setExclusive(True)
         mode=self.state.get('tracking_mode',self.state.get('target_kind','monitor'))
         follow=self.windows.addAction('최상단 창 (자동)');follow.setCheckable(True)

@@ -9,7 +9,11 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from ..core.writer_lease import close_writer_lease, open_writer_lease
-from ..core.codec import RawEvent, ActionStep, compile_raw_events
+from ..core.action import ActionStep, MotionSpec, compile_continuous, encode_label
+from ..core.action_registry import ACTION_WIRE_FORMAT, PHYSICAL_CHANNELS
+from ..core.codec import RawEvent
+from ..core.window_labels import action_label_config, label_config_id
+from ..envs.synthetic_ui import SYNTHETIC_CAPABILITIES
 from ..core.episode_id import validate_episode_id
 from ..core.frame_stack import iter_label_frames
 from ..core.schema import EpisodeMeta, FrameRecord, RawInputEvent
@@ -80,8 +84,12 @@ class EpisodeRecorder:
             self.stage.mkdir(parents=True,exist_ok=False)
             self.meta=EpisodeMeta(dataset_id,self.episode_id,uuid4().hex,
                 hashlib.sha256(env.goal_text.encode()).hexdigest()[:24],env.seed,env.split,env.task_type)
-            self.info=dict(format='legamer-step1',schema_version='0.2',dataset_id=dataset_id,
-                profile=self.meta.profile,fps=20,video_codec='h264',labeler_version='raw-v1',
+            self.motion = MotionSpec()
+            self.label_mask = SYNTHETIC_CAPABILITIES
+            action_config = action_label_config(self.motion)
+            self.info=dict(format='legamer-step1',schema_version='0.5',dataset_id=dataset_id,
+                action_format=ACTION_WIRE_FORMAT,compiler_config=action_config,compiler_config_id=label_config_id(action_config),
+                profile=self.meta.profile,fps=20,video_codec='h264',labeler_version='synthetic-action',
                 quality_psnr_min=MIN_PSNR_DB,**self.video)
             info=self.root/'meta'/'info.json'
             if info.exists() and json.loads(info.read_text(encoding='utf-8'))!=self.info:
@@ -141,23 +149,23 @@ class EpisodeRecorder:
 
     def _signals(self):
         events=[RawEvent(r.occurred_ns//1_000_000,r.kind,r.channel,r.value) for r in self.raw]
-        compiled=compile_raw_events(events)
+        compiled=compile_continuous(events,motion=self.motion,observed_label_mask=self.label_mask)
         valid={s.offset_ms//50:s for s in compiled.steps}; bad=dict(compiled.unsupported)
-        held=[False]*63; rows=[]; offset=0
-        from ..core.codec import CHANNELS
+        held=[False]*len(PHYSICAL_CHANNELS); rows=[]; offset=0
+        channel_indices={channel: index for index, channel in enumerate(PHYSICAL_CHANNELS)}
         decisions = range(0, self.frames[-1]['available_ns'] + 1, 50_000_000)
         for tick, (lo, frame) in enumerate(iter_label_frames(self.frames, decisions)):
             hi=lo+50_000_000; begin=offset; before=held.copy()
             while offset<len(self.raw) and self.raw[offset].occurred_ns<hi:
                 event=self.raw[offset]
-                if event.kind in ('down','up') and event.channel in CHANNELS:
-                    held[CHANNELS.index(event.channel)]=event.kind=='down'
+                if event.kind in ('down','up') and event.channel in channel_indices:
+                    held[channel_indices[event.channel]]=event.kind=='down'
                 offset+=1
             step=valid.get(tick) if tick in bad else valid.get(tick,ActionStep(str(tick),tick*50))
-            rows.append(dict(episode_id=self.episode_id,tick_index=tick,decision_ns=lo,labeler_version='raw-v1',
-                frame_id=None if frame is None else frame['frame_id'],raw_begin=begin,raw_stop=offset,held_before=before,
+            rows.append(dict(episode_id=self.episode_id,tick_index=tick,decision_ns=lo,labeler_version='synthetic-action',
+                frame_id=None if frame is None else frame['frame_id'],raw_begin=begin,raw_stop=offset,held_before=before, action_format=ACTION_WIRE_FORMAT, supported=list(self.label_mask),
                 loss_mask=tick not in bad,unsupported_reason=bad.get(tick),
-                action_json=json.dumps(asdict(step),ensure_ascii=False) if step else None))
+                action_json=encode_label(step,motion=self.motion,observed_label_mask=self.label_mask) if step else None))
         return rows
 
     def _marker_fields(self):

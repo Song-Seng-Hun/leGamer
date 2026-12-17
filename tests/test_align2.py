@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 from legamer.core.vision_geometry import LetterboxTransform
 from legamer.core.window_labels import compile_window_labels,label_coverage
-from legamer.core.action_v2 import MotionSpec
-from legamer.core.action_registry import CHANNELS_V2
+from legamer.core.action import MotionSpec
+from legamer.core.action_registry import PHYSICAL_CHANNELS
 from legamer.capture.raw_input import RawInputObserver,RawHeader,RawMouse,RawKeyboard
 from legamer.capture.modern import BlackFrameDetector,ModernCaptureBackend
 from test_step3 import FakeClock,FakeBackend
@@ -22,8 +22,8 @@ def test_label_writers_keep_frame_order_for_ties_and_delayed_frames():
     frame_rows = [dict(episode_id='ep', frame_id=str(i), available_ns=ms*1_000_000)
                   for i, ms in enumerate((50, 150, 50, 100, 100, 250))]
     expected = [None, '2', '4', '4', '4', '5']
-    stub = SimpleNamespace(frames=frame_rows, raw=[], episode_id='ep',
-                           meta=SimpleNamespace(start_ns=0), owner=SimpleNamespace(input_enabled=False))
+    stub = SimpleNamespace(frames=frame_rows, raw=[], episode_id='ep', motion=MotionSpec(), label_mask=(False,)*112,
+                           meta=SimpleNamespace(start_ns=0), owner=SimpleNamespace(input_enabled=False,motion=MotionSpec()))
     for rows in (WindowSegment._signals(stub), EpisodeRecorder._signals(stub),
                  compile_window_labels([], frame_rows, start_ns=0, input_enabled=False)):
         assert [row['frame_id'] for row in rows] == expected
@@ -35,7 +35,7 @@ def test_repeat_keeps_raw_but_recovers_held_w_label():
     events=[raw(0,0,'input_state',value=state),raw(1,55,'down','W'),raw(2,60,'down','W')]
     before=tuple(events);rows=compile_window_labels(events,frames(),start_ns=0,input_enabled=True)
     assert rows[1]['loss_mask'] and tuple(events)==before
-    assert json.loads(rows[1]['action_json'])['commands'][25]==0
+    assert json.loads(rows[1]['action_json'])['step']['commands'][25]==0
     assert len(json.loads(rows[1]['ordered_subtick_json']))==2
     stats=label_coverage(rows);assert stats['retained']>0 and stats['drop_reasons']['partial_tick']==1
 
@@ -163,7 +163,7 @@ def test_async_seal_releases_queued_input_objects_and_checks_spool(tmp_path, cor
 
     clock = FakeClock()
     backend = FakeBackend(clock)
-    observer = BufferedInputObserver(123, backend, clock, state_reader=lambda: ([False]*63, [True]*63))
+    observer = BufferedInputObserver(123, backend, clock, state_reader=lambda: ([False]*112, [True]*112))
     session = CaptureSession(tmp_path, 123, backend=backend, clock=clock, observer=observer,
                              segment_max_frames=2, async_seal=True)
     session.segment_class = Segment
@@ -202,9 +202,9 @@ def test_async_seal_releases_queued_input_objects_and_checks_spool(tmp_path, cor
 
 def test_native_packets_support112_relative_and_stop_chord_without_dispatch():
     from legamer.exec.driver import Win32SendInputDriver
-    from legamer.core.native_channels import SCANS_V2,CAPABILITIES_V2
-    driver=object.__new__(Win32SendInputDriver);driver.action_format='action-v2';driver.scan_codes=SCANS_V2;driver.mouse_channels=('LMB','RMB','MMB','X1','X2')
-    assert all(CAPABILITIES_V2)
+    from legamer.core.native_channels import PHYSICAL_SCAN_CODES,PHYSICAL_CAPABILITIES
+    driver=object.__new__(Win32SendInputDriver);driver.action_format='action-v2';driver.scan_codes=PHYSICAL_SCAN_CODES;driver.mouse_channels=('LMB','RMB','MMB','X1','X2')
+    assert all(PHYSICAL_CAPABILITIES)
     assert driver._physical_packet('X2',False).mi.mouseData==2 and driver._physical_packet('X2',True).mi.dwFlags==0x100
     assert driver._physical_packet('Esc',False).ki.wScan==1
     assert driver._physical_packet('NumpadEnter',False).ki.dwFlags&1
@@ -216,7 +216,7 @@ def test_native_packets_support112_relative_and_stop_chord_without_dispatch():
         held={0x1b}
         def MapVirtualKeyW(self,*args):return 0
         def GetAsyncKeyState(self,vk):return 0x8000 if vk in self.held else 0
-    driver.api=Keys();driver.backend=FakeBackend(FakeClock());driver.hwnd=123;driver.channels=CHANNELS_V2
+    driver.api=Keys();driver.backend=FakeBackend(FakeClock());driver.hwnd=123;driver.channels=PHYSICAL_CHANNELS
     assert not driver.physical_snapshot()['escape']  # compatibility field now means host STOP
     driver.api.held={0x11,0x12,0x13}
     assert driver.physical_snapshot()['escape'] and driver.physical_snapshot()['stop_binding']=='Ctrl+Alt+Pause'
