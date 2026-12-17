@@ -15,7 +15,7 @@ from ..core.frame_stack import RecentFrameStack,FRAME_PERIOD_NS,resize_frame
 from ..core.action_timing import LatencyReplay, OBSERVATION_DEADMAN_MS, resolve_plan_lead_ms
 from ..core.runtime_tuning import runtime_tuning
 from ..core.action_v2 import button_state_stamp, client_pixel_position
-from ..core.codec import ActionState,ActionChunk,encode_chunk,decode_chunk
+from ..core.codec import ActionState,ActionChunk,chunk_json_value,chunk_from_json_value,decode_chunk
 from .chunk_runner import plan_phase
 from ..core.vision_geometry import CANVAS_HW
 
@@ -472,7 +472,7 @@ def _model_loop(backend,config,slots,stop,ready,events,counters):
                     observed_motion = (*client_pixel_position(state.cursor_uv, state.width, state.height),
                                        *snapshot.motion_carry)
             produced = time.monotonic_ns()
-            plans.write(json.dumps(dict(chunk=encode_chunk(proposal),instruction_version=instruction['instruction_version'],goal_text=goal,produced_ns=produced,state_sampled_ns=sample['state_sampled_ns'],state_valid=sample['state_valid'],deployment_contract=wire_contract,observation_capture_ns=sample['observation_capture_ns'],action_anchor_ns=sample['capture_decision_ns'],model_started_ns=started,frame_seq=sample['frame_seq'],target_version=config.target_version,forecast_start_index=forecast_start,observed_buttons=observed_buttons,observed_motion=observed_motion,boundary_releases=getattr(backend,'boundary_releases',None)),allow_nan=False).encode())
+            plans.write(json.dumps(dict(chunk=chunk_json_value(proposal),instruction_version=instruction['instruction_version'],goal_text=goal,produced_ns=produced,state_sampled_ns=sample['state_sampled_ns'],state_valid=sample['state_valid'],deployment_contract=wire_contract,observation_capture_ns=sample['observation_capture_ns'],action_anchor_ns=sample['capture_decision_ns'],model_started_ns=started,frame_seq=sample['frame_seq'],target_version=config.target_version,forecast_start_index=forecast_start,observed_buttons=observed_buttons,observed_motion=observed_motion,boundary_releases=getattr(backend,'boundary_releases',None)),allow_nan=False).encode())
             _emit(events,'model','plan',frame_seq=sample['frame_seq'],produced_ns=produced,
                   forecast_start_index=forecast_start, start_to_forecast_ns=start_to_forecast_ns,
                   started_ns=started,previous_frame_seq=previous_frame_seq,previous_busy_ns=previous_busy_ns)
@@ -504,7 +504,9 @@ def _actuator_loop(backend,config,slots,stop,ready,events,counters):
             _emit(events,'actuator','instruction_cleared',**live_instruction)
         ticked=False
         if item is not None:
-            seq,payload=item;data=json.loads(payload);proposal=decode_chunk(data['chunk'])
+            seq,payload=item;data=json.loads(payload)
+            chunk = data['chunk']
+            proposal = decode_chunk(chunk) if isinstance(chunk, str) else chunk_from_json_value(chunk)
             now=time.monotonic_ns()  # A plan can be published during the SHM read.
             if data.get('deployment_contract')!=wire_contract or data.get('state_valid') is not True or type(data.get('state_sampled_ns')) is not int or not 0<=data['state_sampled_ns']<=data['produced_ns']:raise ValueError('plan deployment/state timestamp mismatch')
             action_anchor_ns=data['action_anchor_ns']

@@ -189,13 +189,31 @@ def encode_chunk(chunk: ActionChunk) -> str:
 
 
 def decode_chunk(payload: str) -> ActionChunk:
-    obj=json.loads(payload)
+    return chunk_from_json_value(json.loads(payload), pen_payload=payload)
+
+
+def chunk_json_value(chunk: ActionChunk):
+    """JSON-ready payload for the internal shared-memory plan mailbox."""
+    if getattr(chunk, 'schema', None) != 'action-v2':
+        return encode_chunk(chunk)
+    from dataclasses import fields
+
+    value = {field.name: getattr(chunk, field.name) for field in fields(chunk)}
+    value['steps'] = [{field.name: getattr(step, field.name) for field in fields(step)}
+                      for step in chunk.steps]
+    value['motion'] = asdict(chunk.motion)
+    return value
+
+
+def chunk_from_json_value(obj, *, pen_payload=None) -> ActionChunk:
     if isinstance(obj,dict) and obj.get('format')=='kbm-pen-v1':
         from ..device_actions import decode_pen_chunk
-        return decode_pen_chunk(payload)
+        if pen_payload is None:
+            raise ValueError('pen chunk requires its explicit wire format')
+        return decode_pen_chunk(pen_payload)
     if isinstance(obj,dict) and obj.get('action_format')=='action-v2':
-        from .action_v2 import decode_v2_chunk
-        return decode_v2_chunk(payload)
+        from .action_v2 import v2_chunk_from_json_value
+        return v2_chunk_from_json_value(obj)
     from dataclasses import fields
     if not isinstance(obj,dict) or set(obj)!={f.name for f in fields(ActionChunk)}:
         raise ValueError('unknown/missing chunk fields')
